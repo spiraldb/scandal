@@ -34,17 +34,29 @@ pub(crate) type Shared = (Arc<dyn AnyCell>, Slot<plan::Value>);
 
 // Only intern on a hit when pricing. A declined cold offer owns nothing.
 fn reuse(
-    cache: Option<(&Arc<crate::values::Store>, crate::values::Key)>,
+    cache: Option<(&Arc<crate::values::Store>, &crate::values::Key)>,
     slot: impl FnOnce() -> Arc<Shared>,
 ) -> Option<Arc<Shared>> {
     let (store, key) = cache?;
-    let value = store.get(&key)?;
+    let value = store.get(key)?;
     let slot = slot();
     let Ok(_) = slot.1.try_make(|| {
         crate::scan::profile::Event::store_hits.add(1);
         Ok::<_, std::convert::Infallible>(Some(value))
     });
     Some(slot)
+}
+
+/// A keyed conversion owns the cost of its reads.
+#[derive(Default)]
+enum Reuse {
+    #[default]
+    Local,
+    Parsed {
+        bytes: usize,
+        trips: f64,
+        cpu: u64,
+    },
 }
 
 /// What a take can see. It collects the spans it lacks, and the take runs again when they are there.
@@ -146,52 +158,58 @@ impl<'a, W> Arrived<'a, W> {
         self.held.borrow_mut().extend(plan.held().iter().cloned())
     }
 
+    fn bytes(&self, scope: &Scope<W>, addr: &Address) -> VortexResult<Option<Bytes>> {
+        let span = addr.span;
+        (self.read)(addr)
+            .transpose()?
+            .or_else(|| scope.lend(addr))
+            .or_else(|| {
+                self.held
+                    .borrow()
+                    .iter()
+                    .find_map(|c| c.ready()?.downcast_ref::<plan::Retained>()?.lend(span))
+                    .map(|b| Bytes::new(b, 0.))
+                    .filter(|_| self.scope.bind(span) == *addr)
+            })
+            .map(Ok)
+            .or_else(|| scope.extend(addr, self.read))
+            .transpose()
+    }
+
     fn inputs(
         &self,
         scope: &Scope<W>,
         needs: &[Need],
         args: &mut SmallVec<[Input; 2]>,
-        mut cost: Option<&mut (usize, f64, u64)>,
+        reuse: &mut Reuse,
+        object: Option<u32>,
     ) -> VortexResult<bool> {
         let mut all = true;
         for need in needs {
             let input = match need {
                 Need::Bytes(span) => {
+                    vortex_ensure!(
+                        object.is_none_or(|id| id == span.object),
+                        "indexed read outside its file"
+                    );
                     let mut addr = scope.bind(*span);
-                    addr.shared = cost.is_some();
-                    (self.read)(&addr)
-                        .transpose()?
-                        .or_else(|| scope.lend(&addr))
-                        .or_else(|| {
-                            self.held
-                                .borrow()
-                                .iter()
-                                .find_map(|c| {
-                                    c.ready()?.downcast_ref::<plan::Retained>()?.lend(*span)
-                                })
-                                .map(|b| Bytes::new(b, 0.))
-                                .filter(|_| self.scope.bind(*span) == addr)
-                        })
-                        .map(Ok)
-                        .or_else(|| scope.extend(&addr, self.read))
-                        .transpose()?
-                        .map(|b| {
-                            if b.1 > 0.
-                                && let Some(work) = cost.as_deref_mut()
-                            {
-                                work.0 += b.0.len();
-                                work.1 += b.1;
+                    addr.shared = !matches!(reuse, Reuse::Local);
+                    match reuse {
+                        Reuse::Local => self.bytes(scope, &addr)?.map(|b| b.input(false)),
+                        Reuse::Parsed { bytes, trips, .. } => self.bytes(scope, &addr)?.map(|b| {
+                            if b.1 > 0. {
+                                *bytes += b.len();
+                                *trips += b.1;
                             }
-                            b.input(addr.shared)
-                        })
-                        .or_else(|| {
-                            self.missing.borrow_mut().push(addr);
-                            None
-                        })
+                            b.input(true)
+                        }),
+                    }
+                    .or_else(|| {
+                        self.missing.borrow_mut().push(addr);
+                        None
+                    })
                 }
-                Need::Value(cell) => self
-                    .resolve(scope, cell, cost.as_deref_mut())?
-                    .map(Input::Value),
+                Need::Value(cell) => self.resolve(scope, cell, object)?.map(Input::Value),
             };
             all &= input.is_some();
             args.extend(input);
@@ -206,7 +224,7 @@ impl<'a, W> Arrived<'a, W> {
         parse: impl Fn(&Inputs) -> VortexResult<Step<plan::Value>>,
     ) -> VortexResult<Option<plan::Value>> {
         let (mut args, mut more) = (SmallVec::new(), Cow::Borrowed(needs));
-        while self.inputs(scope, &more, &mut args, None)? {
+        while self.inputs(scope, &more, &mut args, &mut Reuse::Local, None)? {
             match parse(&Inputs(&args))? {
                 Step::Ready(value, weight) => {
                     if let Some(bill) = self.storage
@@ -242,21 +260,26 @@ impl<'a, W> Arrived<'a, W> {
         &self,
         scope: &Scope<W>,
         cell: &Arc<dyn AnyCell>,
-        parent: Option<&mut (usize, f64, u64)>,
+        object: Option<u32>,
     ) -> VortexResult<Option<plan::Value>> {
+        // Validate even a resident dependency before accepting a hit.
+        if let Some(id) = object
+            && let Some(other) = cell
+                .recipe()
+                .map(|(id, _)| id)
+                .or_else(|| cell.requests().1)
+        {
+            vortex_ensure!(id == other, "indexed read outside its file");
+        }
         if let Some(value) = cell.ready() {
             return Ok(Some(value));
         }
-        let (owner, shared) = match scope.find(cell) {
-            Some(found) if self.storage.is_none() && cell.recipe().is_none() => found,
-            // Another gather block may release its last reference before
-            // our children finish using this layout.
-            found => {
-                let pair = found.unwrap_or_else(|| (scope, scope.intern(cell.clone())));
-                self.cells.borrow_mut().push(pair.1.clone());
-                pair
-            }
-        };
+        let (owner, shared, fresh) = scope.acquire(cell);
+        // Another gather block may release its last reference before
+        // our children finish using this layout.
+        if fresh || self.storage.is_some() || cell.recipe().is_some() {
+            self.cells.borrow_mut().push(Arc::clone(&shared));
+        }
         if let Some(value) = shared.1.get() {
             return Ok(Some(value.clone()));
         }
@@ -270,15 +293,19 @@ impl<'a, W> Arrived<'a, W> {
         // walks entering a cycle from opposite ends must be able to report it.
         let answer = (|| {
             let mut args = SmallVec::new();
-            let cache = owner.store.as_ref().zip(owner.key(cell));
-            let mut needs = Cow::Borrowed(cell.inputs());
-            // Attribute direct input work to the nearest cacheable
-            // ancestor. Independently keyed dependencies price themselves.
-            let mut own = (0, 0., 0u64);
-            let mut cost = if cell.recipe().is_some() {
-                Some(&mut own)
+            let cache_key = owner.key(cell);
+            let cache = owner.store.as_ref().zip(cache_key.as_ref());
+            let (inputs, indexed) = cell.requests();
+            let object = indexed.or(object);
+            let mut needs = Cow::Borrowed(inputs);
+            let mut reuse_inputs = if cell.recipe().is_some() {
+                Reuse::Parsed {
+                    bytes: 0,
+                    trips: 0.,
+                    cpu: 0,
+                }
             } else {
-                parent
+                Reuse::Local
             };
             loop {
                 let hit = || {
@@ -286,19 +313,19 @@ impl<'a, W> Arrived<'a, W> {
                         .1
                         .get()
                         .cloned()
-                        .or_else(|| reuse(cache.clone(), || shared.clone())?.1.get().cloned())
+                        .or_else(|| reuse(cache, || shared.clone())?.1.get().cloned())
                 };
                 if let Some(value) = hit() {
                     return Ok(Some(value));
                 }
-                if !self.inputs(owner, &needs, &mut args, cost.as_deref_mut())? {
+                if !self.inputs(owner, &needs, &mut args, &mut reuse_inputs, object)? {
                     break;
                 }
                 if let Some(value) = hit() {
                     return Ok(Some(value));
                 }
                 let mut made = None;
-                let start = cost.as_ref().map(|_| (owner.clock)());
+                let start = matches!(reuse_inputs, Reuse::Parsed { .. }).then(|| (owner.clock)());
                 self.parsing.set(needs.iter().find_map(|n| match n {
                     Need::Bytes(s) => Some(s.object),
                     Need::Value(child) => child.recipe().map(|(object, _)| object),
@@ -319,25 +346,26 @@ impl<'a, W> Arrived<'a, W> {
                         }
                     }
                 })?;
-                if let (Some(start), Some(work)) = (start, cost.as_deref_mut()) {
-                    work.2 = work.2.saturating_add((owner.clock)().saturating_sub(start));
+                if let (Some(start), Reuse::Parsed { cpu, .. }) = (start, &mut reuse_inputs) {
+                    *cpu = cpu.saturating_add((owner.clock)().saturating_sub(start));
                 }
                 if let Some(value) = value {
                     // The store budgets shared values. A gather worker may
                     // park for private buffers, never for a published slot.
                     if let Some(weight) = made
+                        && let Reuse::Parsed { bytes, trips, cpu } = reuse_inputs
                         && let Some((store, key)) = cache
                         && let Some(link) = &owner.link
                     {
                         let estimate = link.estimate();
-                        let remake = estimate.cost_ns(own.0 as f64, own.1, 0, own.2 as f64);
-                        let shared_wait =
-                            (own.0 == 0).then(|| link.gap(link.flying().saturating_add(1)));
-                        store.insert(key, value.clone(), weight, remake, shared_wait);
+                        let remake = estimate.cost_ns(bytes as f64, trips, 0, cpu as f64);
+                        let shared_wait = (bytes == 0 && indexed.is_none())
+                            .then(|| link.gap(link.flying().saturating_add(1)));
+                        store.insert(key.clone(), value.clone(), weight, remake, shared_wait);
                     }
                     return Ok(Some(value.clone()));
                 }
-                if cell.indexed() {
+                if indexed.is_some() && !args.is_empty() {
                     let Input::Value(file) = &args[1] else {
                         unreachable!()
                     };
@@ -620,9 +648,9 @@ impl<'a, W> Arrived<'a, W> {
             Shape::Dict { codes, values } => {
                 let entries = self.value(&values.entries().erase())?;
                 let encoded;
-                let demand = if wanted.histogram.is_some() {
+                let demand = if wanted.histogram.is_some() && !wanted.prefer_encoded {
                     encoded = lists::Wanted {
-                        prefer_encoded_codes: true,
+                        prefer_encoded: true,
                         ..wanted.clone()
                     };
                     &encoded
@@ -667,7 +695,12 @@ impl<'a, W> Arrived<'a, W> {
                         codes = codes.take(PrimitiveArray::from_iter(indices).into_array())?;
                     }
                 }
-                let selected = dict.bind_with_histogram(codes, wanted.histogram, ctx)?;
+                let selected = dict.bind_for_page(
+                    codes,
+                    wanted.histogram,
+                    wanted.prefer_encoded && wanted.histogram.is_none(),
+                    ctx,
+                )?;
                 self.dictionary.set(Some(dict));
                 Some(selected)
             }
@@ -690,7 +723,13 @@ impl<'a, W> Arrived<'a, W> {
                     // Gather missing prerequisites together, but don't inflate
                     // pages that cannot contribute to a result this turn.
                     if !ready && whole.is_none() {
-                        self.inputs(self.scope, leaf.inputs(), &mut SmallVec::new(), None)?;
+                        self.inputs(
+                            self.scope,
+                            leaf.inputs(),
+                            &mut SmallVec::new(),
+                            &mut Reuse::Local,
+                            None,
+                        )?;
                         continue;
                     }
                     let opened = match whole {
@@ -722,7 +761,7 @@ impl<'a, W> Arrived<'a, W> {
                 crate::counters::codec();
                 let array = first.codec().decode_erased_with_preference(
                     &pieces,
-                    wanted.prefer_encoded_codes,
+                    wanted.prefer_encoded,
                     ctx,
                 )?;
                 vortex_ensure!(
@@ -730,7 +769,7 @@ impl<'a, W> Arrived<'a, W> {
                     "invalid decoded page"
                 );
                 Some(
-                    if anywhere || wanted.validity_only || wanted.prefer_encoded_codes {
+                    if anywhere || wanted.validity_only || wanted.prefer_encoded {
                         array
                     } else {
                         array.execute::<Canonical>(ctx)?.into_array()

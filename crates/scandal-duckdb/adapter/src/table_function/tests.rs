@@ -170,3 +170,40 @@ fn replay_rebinds_computed_order_and_preserves_boundary_ties() -> VortexResult<(
     assert_eq!(top.keys[0].expr, gt(col("a"), lit(3i32)).bind(&bind.dtype)?);
     Ok(())
 }
+
+#[test]
+fn float_reassociation_follows_scalar_and_grouped_avg_binding() -> VortexResult<()> {
+    for grouped in [false, true] {
+        let mut bind = BindState::empty();
+        bind.dtype = DType::struct_(
+            [
+                ("x", DType::Primitive(PType::F64, Nullability::Nullable)),
+                ("k", DType::Primitive(PType::I32, Nullability::NonNullable)),
+            ],
+            Nullability::NonNullable,
+        );
+        bind.columns = extract_schema_from_dtype(&bind.dtype)?;
+        let (keys, measures) = if grouped {
+            let x = col("x").serialize_proto()?;
+            let measures = ["sum", "count"].map(|kind| Measure {
+                kind: kind.into(),
+                expr: Some(x.clone()),
+                column: None,
+            });
+            (vec![col("k").serialize_proto()?], measures)
+        } else {
+            let measures = ["sum", "mean"].map(|kind| Measure {
+                kind: kind.into(),
+                expr: None,
+                column: Some(0),
+            });
+            (vec![], measures)
+        };
+        assert!(Reduction::new(&bind, keys, measures.into(), None)?.bind(&mut bind)?);
+        let emit = super::init::bind_aggregates(&bind)?;
+        let requests = emit.aggregates();
+        assert!(requests[0].allows_float_reassociation());
+        assert_eq!(requests[1].allows_float_reassociation(), !grouped);
+    }
+    Ok(())
+}

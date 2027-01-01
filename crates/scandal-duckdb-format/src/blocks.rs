@@ -57,13 +57,20 @@ impl Blocks {
         id: i64,
     ) -> VortexResult<Cell<ByteBuffer>> {
         let span = span(object, store, id)?;
-        let store = store.clone();
-        Ok(Cell::read(span, move |bytes| {
-            let block = ByteBuffer::from(store.verify(id, bytes.clone().into_bytes())?);
-            let weight = block.len();
-            Ok(Step::Ready(block, weight))
-        })
-        .keyed_range::<Blocks>(span, 0))
+        Ok(Cell::keyed_range(
+            span,
+            (id, span.offset, span.len),
+            |bytes, &(id, offset, len)| {
+                let block = ByteBuffer::from(MetadataBlockStore::verify_at(
+                    id,
+                    offset,
+                    len,
+                    bytes.clone().into_bytes(),
+                )?);
+                let weight = block.len();
+                Ok(Step::Ready(block, weight))
+            },
+        ))
     }
 }
 

@@ -69,6 +69,7 @@ impl WorkerTotals {
     }
 }
 
+#[cfg(any(test, feature = "counters"))]
 fn indexed(name: &'static str, values: &[u64]) -> impl Iterator<Item = (Cow<'static, str>, u64)> {
     values
         .iter()
@@ -80,7 +81,7 @@ impl Stats {
     /// Counters, gauges and indexed work in display order. Omit absent
     /// optional work and test order when there is no choice of order.
     pub fn metrics(&self) -> impl Iterator<Item = (Cow<'static, str>, u64)> {
-        [
+        let metrics = [
             ("files", self.files),
             ("files_opened", self.files_opened),
             ("files_excluded", self.files_excluded),
@@ -129,18 +130,24 @@ impl Stats {
             ("bytes_bridged".into(), self.bytes_bridged),
             ("bytes_overlapping".into(), self.bytes_overlapping),
             ("needs_withdrawn".into(), self.needs_withdrawn),
-            ("late_rejections".into(), self.late_rejections),
-            ("max_pages_per_column".into(), self.max_pages_per_column),
             ("files_visited".into(), self.files_visited),
-        ])
-        .chain(indexed("rows_decoded", &self.rows_decoded))
-        .chain(indexed("late_tests", &self.late_tests))
-        .chain(self.column_work.iter().enumerate().flat_map(|(i, column)| {
-            column
-                .iter()
-                .enumerate()
-                .map(move |(j, &n)| (format!("column_work_{i}_{j}").into(), n))
-        }))
-        .chain(indexed("aggregate_work", &self.aggregate_work))
+        ]);
+
+        #[cfg(any(test, feature = "counters"))]
+        let metrics = metrics
+            .chain([
+                ("late_rejections".into(), self.late_rejections),
+                ("max_pages_per_column".into(), self.max_pages_per_column),
+            ])
+            .chain(indexed("rows_decoded", &self.rows_decoded))
+            .chain(indexed("late_tests", &self.late_tests))
+            .chain(self.column_work.iter().enumerate().flat_map(|(i, column)| {
+                column
+                    .iter()
+                    .enumerate()
+                    .map(move |(j, &n)| (format!("column_work_{i}_{j}").into(), n))
+            }))
+            .chain(indexed("aggregate_work", &self.aggregate_work));
+        metrics
     }
 }

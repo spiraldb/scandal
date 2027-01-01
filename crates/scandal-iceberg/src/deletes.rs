@@ -10,26 +10,25 @@ use roaring::RoaringTreemap;
 use scandal::condition::{Zone, ZoneTable};
 use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
-use scandal::plan::{Cell, ColumnPlan, Need, Plan, Shape, Span, Step};
-use vortex_array::ExecutionCtx;
+use scandal::plan::{Cell, ColumnPlan, Indexed, Plan, Shape, Span, Step};
 use vortex_array::arrays::{PrimitiveArray, VarBinViewArray};
 use vortex_array::dtype::{DType, PType};
+use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
 #[derive(Clone)]
 pub struct Positions {
     pub rows: u64,
-    file: Cell<Arc<Plan>>,
     pub index: Cell<Vec<Arc<Column>>>,
 }
 
 pub struct Column(Vec<Page>);
 
-struct Page {
+struct Page<V = Cell<Values>> {
     rows: Range<u64>,
     zone: Zone,
-    values: Cell<Values>,
+    values: V,
 }
 
 enum Values {
@@ -37,13 +36,14 @@ enum Values {
     Positions { array: Vec<i64>, sorted: bool },
 }
 
+type Layout = Vec<Page<Arc<ColumnPlan>>>;
+
 fn column(
     group: &Plan,
     field: usize,
     start: u64,
-    names: bool,
     session: &VortexSession,
-) -> VortexResult<Cell<Column>> {
+) -> VortexResult<Cell<Layout>> {
     let plan = group.field(field)?;
     let zones = plan.zone_sources().find_map(|get| get(&[])).or_else(|| {
         group
@@ -78,85 +78,54 @@ fn column(
                     None => Zone::default(),
                 };
                 let rows = base..start + end;
-                // Equal inclusive bounds with no nulls determine every path.
-                let values = if names
-                    && zone.null_count == Some(0)
-                    && let (Some(lo), Some(hi)) = (&zone.min, &zone.upper)
-                    && lo == &hi.0
-                    && let Some(name) = lo.as_utf8().value()
-                {
-                    Cell::ready(Values::Paths(vec![(rows.clone(), name.to_string())]))
-                } else {
-                    values(&page, base, names, session.clone())?
-                };
-                pages.push(Page { rows, zone, values });
+                pages.push(Page {
+                    rows,
+                    zone,
+                    values: page,
+                });
                 base = start + end;
             }
-            Ok(Step::Ready(Column(pages), ends.len() * size_of::<Page>()))
+            let weight = size_of_val(pages.as_slice());
+            Ok(Step::Ready(pages, weight))
         },
     ))
 }
 
-fn values(
-    page: &ColumnPlan,
+fn decode(
+    array: &ArrayRef,
     base: u64,
     names: bool,
-    session: VortexSession,
-) -> VortexResult<Cell<Values>> {
-    // The page's data (or codes) locate its physical values in this
-    // immutable file. The dictionary is fixed by the same footer.
-    fn data(plan: &ColumnPlan) -> Option<Span> {
-        let direct = |inputs: &[Need]| {
-            inputs.iter().find_map(|n| match n {
-                Need::Bytes(span) => Some(*span),
-                Need::Value(_) => None,
-            })
-        };
-        match plan.shape() {
-            Shape::Leaf(leaf) => direct(leaf.inputs()),
-            Shape::Packed(cell) => direct(cell.erase().inputs()),
-            Shape::Dict { codes, .. } => data(codes),
-            _ => None,
-        }
+    session: &VortexSession,
+) -> VortexResult<Step<Values, Vec<Cell<ArrayRef>>>> {
+    let mut ctx = ExecutionCtx::new(session.clone());
+    vortex_ensure!(array.all_valid(&mut ctx)?, "null position delete");
+    if !names {
+        let array = array.clone().execute::<PrimitiveArray>(&mut ctx)?;
+        let array = array.as_slice::<i64>().to_vec();
+        let sorted = array.is_sorted();
+        let weight = size_of_val(&array[..]);
+        return Ok(Step::Ready(Values::Positions { array, sorted }, weight));
     }
-    let cell = Cell::read(page.array_value()?, move |array| {
-        let mut ctx = ExecutionCtx::new(session.clone());
-        vortex_ensure!(array.all_valid(&mut ctx)?, "null position delete");
-        if !names {
-            let array = array.as_ref().clone().execute::<PrimitiveArray>(&mut ctx)?;
-            let array = array.as_slice::<i64>().to_vec();
-            let sorted = array.is_sorted();
-            let weight = size_of_val(&array[..]);
-            return Ok(Step::Ready(Values::Positions { array, sorted }, weight));
+    // Keep one name per run. A shared page can serve thousands of files.
+    let paths = array.clone().execute::<VarBinViewArray>(&mut ctx)?;
+    let mut runs = vec![];
+    let mut i = 0;
+    let mut weight = 0;
+    while i < array.len() {
+        let path = paths.bytes_at(i);
+        let mut j = i + 1;
+        while j < array.len() && paths.bytes_at(j) == path {
+            j += 1;
         }
-        // Keep one name per run. A shared page can serve thousands of files.
-        let paths = array
-            .as_ref()
-            .clone()
-            .execute::<VarBinViewArray>(&mut ctx)?;
-        let mut runs = vec![];
-        let mut i = 0;
-        let mut weight = 0;
-        while i < array.len() {
-            let path = paths.bytes_at(i);
-            let mut j = i + 1;
-            while j < array.len() && paths.bytes_at(j) == path {
-                j += 1;
-            }
-            weight += size_of::<(Range<u64>, String)>() + path.len();
-            let name = std::str::from_utf8(path.as_slice())
-                .map_err(|e| vortex_err!("invalid file path: {e}"))?;
-            runs.push((base + i as u64..base + j as u64, name.to_owned()));
-            i = j;
-        }
-        // Stable so repeated runs of one path retain delete-file order.
-        runs.sort_by(|a, b| a.1.cmp(&b.1));
-        Ok(Step::Ready(Values::Paths(runs), weight))
-    });
-    Ok(match data(page) {
-        Some(span) => cell.keyed_range::<Values>(span, usize::from(names)),
-        None => cell,
-    })
+        weight += size_of::<(Range<u64>, String)>() + path.len();
+        let name = std::str::from_utf8(path.as_slice())
+            .map_err(|e| vortex_err!("invalid file path: {e}"))?;
+        runs.push((base + i as u64..base + j as u64, name.to_owned()));
+        i = j;
+    }
+    // Stable so repeated runs of one path retain delete-file order.
+    runs.sort_by(|a, b| a.1.cmp(&b.1));
+    Ok(Step::Ready(Values::Paths(runs), weight))
 }
 
 pub fn positions(
@@ -166,58 +135,98 @@ pub fn positions(
     format: Arc<dyn scandal::format::FileFormat>,
     session: &VortexSession,
 ) -> VortexResult<Positions> {
-    let file = format.open(Span::trailer(object, size), session);
-    let session = session.clone();
-    let columns = Cell::read(file.clone(), move |plan| {
-        vortex_ensure!(plan.rows() == count, "position delete count mismatch");
-        let fields = plan.dtype().as_struct_fields();
-        let field = |name: &str| {
-            fields
-                .names()
-                .iter()
-                .position(|n| n.as_ref() == name)
-                .ok_or_else(|| vortex_err!("missing {name}"))
-        };
-        let path = field("file_path")?;
-        let pos = field("pos")?;
-        vortex_ensure!(
-            matches!(fields.field_by_index(path), Some(DType::Utf8(_)))
-                && matches!(
-                    fields.field_by_index(pos),
-                    Some(DType::Primitive(PType::I64, _))
-                ),
-            "invalid position columns"
-        );
-        let mut columns = Vec::new();
-        let mut pending = vec![(0, Arc::clone(plan.as_ref()))];
-        while let Some((start, group)) = pending.pop() {
-            if let Shape::Concat { row_ends, .. } = group.shape() {
-                for i in (0..row_ends.len()).rev() {
-                    let offset = if i == 0 { 0 } else { row_ends[i - 1] };
-                    pending.push((start + offset, group.get(i)?));
+    let pages = Indexed::new(
+        Span::trailer(object, size),
+        format,
+        session,
+        count,
+        |file, &count, session| {
+            let session = session.clone();
+            let columns = Cell::read(file, move |plan| {
+                vortex_ensure!(plan.rows() == count, "position delete count mismatch");
+                let fields = plan.dtype().as_struct_fields();
+                let field = |name: &str| {
+                    fields
+                        .names()
+                        .iter()
+                        .position(|n| n.as_ref() == name)
+                        .ok_or_else(|| vortex_err!("missing {name}"))
+                };
+                let path = field("file_path")?;
+                let pos = field("pos")?;
+                vortex_ensure!(
+                    matches!(fields.field_by_index(path), Some(DType::Utf8(_)))
+                        && matches!(
+                            fields.field_by_index(pos),
+                            Some(DType::Primitive(PType::I64, _))
+                        ),
+                    "invalid position columns"
+                );
+                let mut columns = Vec::new();
+                let mut pending = vec![(0, Arc::clone(plan.as_ref()))];
+                while let Some((start, group)) = pending.pop() {
+                    if let Shape::Concat { row_ends, .. } = group.shape() {
+                        for i in (0..row_ends.len()).rev() {
+                            let offset = if i == 0 { 0 } else { row_ends[i - 1] };
+                            pending.push((start + offset, group.get(i)?));
+                        }
+                    } else {
+                        columns.push(column(&group, path, start, &session)?);
+                        columns.push(column(&group, pos, start, &session)?);
+                    }
                 }
-            } else {
-                columns.push(column(&group, path, start, true, &session)?);
-                columns.push(column(&group, pos, start, false, &session)?);
+                let weight = size_of_val(columns.as_slice());
+                Ok(Step::Ready(columns, weight))
+            });
+            Cell::read((columns, Vec::<Cell<Layout>>::new()), |(columns, parts)| {
+                if parts.len() == 0 && !columns.is_empty() {
+                    return Ok(Step::More(columns.as_ref().clone()));
+                }
+                let parts = parts.collect::<Vec<_>>();
+                let weight = parts.iter().map(|c| size_of_val(c.as_slice())).sum();
+                Ok(Step::Ready(parts, weight))
+            })
+        },
+    );
+    // Share each page across all the target data files, independently
+    // of which paths and live rows a scan selects.
+    let index = Cell::read(pages.cell(), move |parts| {
+        let mut columns = Vec::new();
+        let mut weight = 0;
+        for (c, column) in parts.iter().enumerate() {
+            let mut values = Vec::new();
+            let names = c.is_multiple_of(2);
+            for (i, page) in column.iter().enumerate() {
+                let zone = &page.zone;
+                // Equal inclusive bounds with no nulls determine every path.
+                let cell = if names
+                    && zone.null_count == Some(0)
+                    && let (Some(lo), Some(hi)) = (&zone.min, &zone.upper)
+                    && lo == &hi.0
+                    && let Some(name) = lo.as_utf8().value()
+                {
+                    Cell::ready(Values::Paths(vec![(page.rows.clone(), name.to_string())]))
+                } else {
+                    pages.read((c, i), |parts, &(c, i), mut found, session| {
+                        let page = &parts[c][i];
+                        let Some(array) = found.next() else {
+                            return Ok(Step::More(vec![page.values.array_value()?]));
+                        };
+                        decode(&array, page.rows.start, c.is_multiple_of(2), session)
+                    })
+                };
+                values.push(Page {
+                    rows: page.rows.clone(),
+                    zone: page.zone.clone(),
+                    values: cell,
+                });
             }
+            weight += size_of_val(values.as_slice());
+            columns.push(Arc::new(Column(values)));
         }
-        let weight = columns.len() * size_of::<Cell<Column>>();
         Ok(Step::Ready(columns, weight))
     });
-    let index = Cell::indexed(columns, file.clone(), |columns, parts| {
-        if parts.len() == 0 && !columns.is_empty() {
-            return Ok(Step::More(columns.as_ref().clone()));
-        }
-        Ok(Step::Ready(
-            parts.collect(),
-            columns.len() * size_of::<Arc<Column>>(),
-        ))
-    });
-    Ok(Positions {
-        rows: count,
-        file,
-        index,
-    })
+    Ok(Positions { rows: count, index })
 }
 
 impl Page {
@@ -294,10 +303,9 @@ fn candidates<'a>(index: &'a [Arc<Column>], path: &str, live: &RowSet, rows: u64
 
 impl Positions {
     fn selected(&self, path: Arc<str>, rows: u64, live: RowSet) -> Cell<RowSet> {
-        Cell::indexed(
-            self.index.clone(),
-            self.file.clone(),
-            move |index, values| {
+        Cell::read(
+            (self.index.clone(), Vec::<Cell<Values>>::new()),
+            move |(index, values)| {
                 let wanted = candidates(&index, &path, &live, rows);
                 if values.len() == 0 && !wanted.is_empty() {
                     return Ok(Step::More(
@@ -380,12 +388,11 @@ pub fn for_file(
             len: u32::try_from(dv.length)?,
         };
         let deleted = dv.row_count;
-        let parsed = Cell::read(span, move |bytes| {
+        let parsed = Cell::keyed_range(span, (), |bytes, _| {
             let set = PuffinDv::parse(bytes)?;
             let weight = set.memory_bytes();
             Ok(Step::Ready(set, weight))
-        })
-        .keyed_range::<PuffinDv>(span, 0);
+        });
         return ColumnPlan::checked_flags(rows, parsed, Some(deleted), session).map(Arc::new);
     }
     if positions.is_empty() {
@@ -443,13 +450,6 @@ mod tests {
         };
         let source = Positions {
             rows: 1,
-            file: Cell::ready(Arc::new(Plan::concat(
-                DType::Struct(
-                    Default::default(),
-                    vortex_array::dtype::Nullability::NonNullable,
-                ),
-                vec![],
-            )?)),
             index: Cell::ready(vec![
                 page(Values::Paths(vec![(0..1, "a".into())])),
                 page(Values::Positions {

@@ -12,33 +12,38 @@ use vortex_buffer::Buffer;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
-use crate::kernel::float_sum::sum_slice_as_f64;
-use crate::plan::{AccumulatorRef, Reduction, SumKind};
+use crate::plan::{AccumulatorRef, AggRequest, Reduction, SumKind};
 
 /// Returns the inner integer expression when `expr` is an infallible widening
 /// `Cast(int_expr, Float64)` whose validity is identical to `int_expr`.
 pub(crate) fn unwrap_int_to_f64_cast(expr: &BoundExpression) -> Option<&BoundExpression> {
-    if !matches!(expr.dtype(), DType::Primitive(PType::F64, _)) {
-        return None;
-    }
-    if !expr.is::<Cast>() || expr.children().len() != 1 {
-        return None;
-    }
-    let inner = &expr.children()[0];
-    // Casting nullable ints to non-nullable f64 fails when nulls are present;
-    // only unwrap when nullability cannot introduce a runtime cast error.
-    if inner.dtype().is_nullable() && !expr.dtype().is_nullable() {
-        return None;
-    }
-    inner.dtype().is_int().then_some(inner)
+    AggRequest::numeric_f64_source(expr).filter(|inner| inner.dtype().is_int())
 }
 
-impl Reduction {
-    pub(super) fn supports_widened_cast(self) -> bool {
-        matches!(
-            self,
-            Self::Sum(SumKind::Legacy | SumKind::SumV2 { .. }) | Self::Count { .. } | Self::Nulls
-        )
+impl AggRequest {
+    /// Peeling a numeric promotion for COUNT must preserve validity and cast errors.
+    pub(crate) fn numeric_f64_source(expr: &BoundExpression) -> Option<&BoundExpression> {
+        if !matches!(expr.dtype(), DType::Primitive(PType::F64, _)) {
+            return None;
+        }
+        if !expr.is::<Cast>() || expr.children().len() != 1 {
+            return None;
+        }
+        let inner = &expr.children()[0];
+        if inner.dtype().is_nullable() && !expr.dtype().is_nullable() {
+            return None;
+        }
+        (inner.dtype().is_int() || inner.dtype().is_float()).then_some(inner)
+    }
+
+    pub(super) fn widened_input(&self) -> Option<&BoundExpression> {
+        match self.reduction() {
+            Reduction::Count { .. } | Reduction::Nulls => {}
+            Reduction::Sum(SumKind::Legacy { .. } | SumKind::SumV2 { .. })
+                if self.allows_float_reassociation() => {}
+            _ => return None,
+        }
+        unwrap_int_to_f64_cast(self.input()?)
     }
 }
 
@@ -79,7 +84,7 @@ pub(super) fn accumulate_widened(
         let v_f64 = match_each_integer_ptype!(p.ptype(), |T| {
             p.as_::<T>().map(|v| v as f64).unwrap_or(0.0)
         });
-        let total = sum_constant_f64(v_f64, n);
+        let total = v_f64 * n as f64;
         return feed_f64_sum(acc, total, target_dtype, ctx);
     }
 
@@ -88,41 +93,21 @@ pub(super) fn accumulate_widened(
     } else {
         inner.clone().execute::<PrimitiveArray>(ctx)?
     };
-    let validity = prim.validity()?;
-    let maybe_total = match validity {
-        Validity::AllInvalid => None,
-        Validity::NonNullable | Validity::AllValid => {
-            let total = match_each_integer_ptype!(prim.ptype(), |T| {
-                sum_slice_as_f64(prim.as_slice::<T>(), |v| v as f64)
-            });
-            Some(total)
-        }
-        Validity::Array(_) => match validity.execute_mask(n, ctx)? {
+    let valid = prim.validity()?.execute_mask(n, ctx)?;
+    let maybe_total = match_each_integer_ptype!(prim.ptype(), |T| {
+        let data = prim.as_slice::<T>();
+        match &valid {
             Mask::AllFalse(_) => None,
-            Mask::AllTrue(_) => {
-                let total = match_each_integer_ptype!(prim.ptype(), |T| {
-                    sum_slice_as_f64(prim.as_slice::<T>(), |v| v as f64)
-                });
-                Some(total)
-            }
-            Mask::Values(vals) => {
-                let slices = vals.slices();
-                if slices.is_empty() {
-                    None
-                } else {
-                    let total = match_each_integer_ptype!(prim.ptype(), |T| {
-                        let data = prim.as_slice::<T>();
-                        let mut acc_sum = 0.0_f64;
-                        for &(start, end) in slices {
-                            acc_sum += sum_slice_as_f64(&data[start..end], |v| v as f64);
-                        }
-                        acc_sum
-                    });
-                    Some(total)
-                }
-            }
-        },
-    };
+            Mask::AllTrue(_) => Some(data.iter().map(|&v| v as f64).sum()),
+            Mask::Values(bits) => Some(
+                bits.slices()
+                    .iter()
+                    .flat_map(|&(start, end)| &data[start..end])
+                    .map(|&v| v as f64)
+                    .sum(),
+            ),
+        }
+    });
     if let Some(total) = maybe_total {
         feed_f64_sum(acc, total, target_dtype, ctx)?;
     }
@@ -142,12 +127,6 @@ fn feed_f64_sum(
     };
     let single = PrimitiveArray::new(Buffer::from_iter([total]), validity).into_array();
     acc.accumulate(&single, ctx)
-}
-
-#[inline]
-fn sum_constant_f64(v: f64, len: usize) -> f64 {
-    // Fast O(1) constant fold; `len` fits losslessly in f64 for any realistic batch size.
-    v * (len as f64)
 }
 
 #[cfg(test)]
@@ -173,6 +152,10 @@ mod tests {
     use crate::plan::AggRequest;
 
     fn check_widened_oracle(col: ArrayRef) -> VortexResult<()> {
+        check_cast_oracle(col, true)
+    }
+
+    fn check_cast_oracle(col: ArrayRef, reassociate: bool) -> VortexResult<()> {
         let mut ctx = ExecutionCtx::new(VortexSession::empty());
         let n = col.len();
         let batch = StructArray::try_new(
@@ -186,10 +169,15 @@ mod tests {
         let f64_dt = DType::Primitive(PType::F64, x_expr.dtype().nullability());
         let cast_expr = BoundExpression::try_new(Cast.bind(f64_dt.clone()), [x_expr])?;
         let opts = NumericalAggregateOpts::default();
+        let sum = AggRequest::expr(cast_expr.clone(), SumV2.bind(opts));
         let reqs = [
             AggRequest::expr(cast_expr.clone(), Count.bind(opts)),
-            AggRequest::expr(cast_expr.clone(), NullCount.bind(EmptyOptions)),
-            AggRequest::expr(cast_expr, SumV2.bind(opts)),
+            AggRequest::expr(cast_expr, NullCount.bind(EmptyOptions)),
+            if reassociate {
+                sum.with_float_reassociation()
+            } else {
+                sum
+            },
         ];
         let mut actual = AccumulatorSet::try_new(&reqs)?;
         actual.accumulate_batch(&reqs, &batch, &mut ctx)?;
@@ -202,7 +190,14 @@ mod tests {
         let mut s_acc = SumV2.bind(opts).accumulator(&f64_dt)?;
         c_acc.accumulate(&expected_f64, &mut ctx)?;
         nc_acc.accumulate(&expected_f64, &mut ctx)?;
-        s_acc.accumulate(&expected_f64, &mut ctx)?;
+        if reassociate {
+            s_acc.accumulate(&expected_f64, &mut ctx)?;
+        } else {
+            // A whole primitive batch can use independent summation lanes.
+            for row in 0..n {
+                s_acc.accumulate(&expected_f64.slice(row..row + 1)?, &mut ctx)?;
+            }
+        }
         assert_eq!(actual_out[0], c_acc.finish()?);
         assert_eq!(actual_out[1], nc_acc.finish()?);
         assert_eq!(actual_out[2], s_acc.finish()?);
@@ -210,9 +205,16 @@ mod tests {
     }
 
     #[test]
+    fn strict_widening_preserves_row_order() -> VortexResult<()> {
+        let mut values = [1_i64; 32];
+        values[0] = 1 << 60;
+        values[2] = -values[0];
+        check_cast_oracle(PrimitiveArray::from_iter(values).into_array(), false)
+    }
+
+    #[test]
     fn widened_int_to_f64_sum_and_count_match_cast_oracle_across_types_and_nulls()
     -> VortexResult<()> {
-        // Cover <16, 16, >16 lane boundaries, signed/unsigned, nullable, all-null, empty, constant.
         check_widened_oracle(PrimitiveArray::from_iter(Vec::<i64>::new()).into_array())?;
         check_widened_oracle(PrimitiveArray::from_option_iter([None::<i64>; 32]).into_array())?;
         check_widened_oracle(ConstantArray::new(Scalar::from(42_i64), 73).into_array())?;

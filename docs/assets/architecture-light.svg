@@ -1,129 +1,74 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="628" viewBox="0 0 1180 628" role="img" aria-labelledby="t d">
-<title id="t">ScanDAL architecture: N + M columnar scanning</title>
-<desc id="d">Comparison of N by M bespoke readers against ScanDAL's N + M sans-I/O scan core connecting DataFusion, DuckDB, Python Polars, and custom Rust hosts to Delta Lake, Iceberg, Lance tables, Parquet, Vortex, Lance files, Arrow IPC, DuckDB files, and custom formats.</desc>
-<defs>
-<marker id="arr-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1 L 9 5 L 1 9 z" fill="#1d4ed8"/></marker>
-<marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1 L 9 5 L 1 9 z" fill="#0f766e"/></marker>
-</defs>
-<rect x="0.5" y="0.5" width="1179" height="627" rx="14" fill="#ffffff" stroke="#e2e8f0"/>
-<text x="28.0" y="36.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#1d4ed8" text-anchor="start" letter-spacing="1.1">ScanDAL · THE SCANNING DATA ACCESS LAYER</text>
-<text x="28.0" y="64.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#0f172a" text-anchor="start">One shared scan engine turns N × M readers into N + M adapters</text>
-<rect x="28" y="86" width="224" height="514" rx="12" fill="#f8fafc" stroke="#cbd5e1"/>
-<rect x="44" y="102" width="64" height="22" rx="11" fill="#fff7ed" stroke="#fdba74"/>
-<text x="76.0" y="117.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#c2410c" text-anchor="middle">N × M</text>
-<text x="44.0" y="150.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#0f172a" text-anchor="start">Bespoke readers</text>
-<text x="44.0" y="169.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#475569" text-anchor="start">One implementation per pair</text>
-<path d="M 90 216 C 140 216, 140 202, 190 202" fill="none" stroke="#c2410c" stroke-opacity="0.48" stroke-width="1.4"/>
-<path d="M 90 216 C 140 216, 140 242, 190 242" fill="none" stroke="#c2410c" stroke-opacity="0.48" stroke-width="1.4"/>
-<path d="M 90 216 C 140 216, 140 282, 190 282" fill="none" stroke="#c2410c" stroke-opacity="0.48" stroke-width="1.4"/>
-<path d="M 90 216 C 140 216, 140 322, 190 322" fill="none" stroke="#c2410c" stroke-opacity="0.48" stroke-width="1.4"/>
-<path d="M 90 266 C 140 266, 140 202, 190 202" fill="none" stroke="#c2410c" stroke-opacity="0.48" stroke-width="1.4"/>
-<path d="M 90 266 C 140 266, 140 242, 190 242" fill="none" stroke="#c2410c" stroke-opacity="0.48" stroke-width="1.4"/>
-<path d="M 90 266 C 140 266, 140 282, 190 282" fill="none" stroke="#c2410c" stroke-opacity="0.48" stroke-width="1.4"/>
-<path d="M 90 266 C 140 266, 140 322, 190 322" fill="none" stroke="#c2410c" stroke-opacity="0.48" stroke-width="1.4"/>
-<path d="M 90 316 C 140 316, 140 202, 190 202" fill="none" stroke="#c2410c" stroke-opacity="0.48" stroke-width="1.4"/>
-<path d="M 90 316 C 140 316, 140 242, 190 242" fill="none" stroke="#c2410c" stroke-opacity="0.48" stroke-width="1.4"/>
-<path d="M 90 316 C 140 316, 140 282, 190 282" fill="none" stroke="#c2410c" stroke-opacity="0.48" stroke-width="1.4"/>
-<path d="M 90 316 C 140 316, 140 322, 190 322" fill="none" stroke="#c2410c" stroke-opacity="0.48" stroke-width="1.4"/>
-<rect x="46" y="204" width="44" height="24" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
-<text x="68.0" y="220.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="600" fill="#0f172a" text-anchor="middle">DF</text>
-<rect x="46" y="254" width="44" height="24" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
-<text x="68.0" y="270.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="600" fill="#0f172a" text-anchor="middle">DK</text>
-<rect x="46" y="304" width="44" height="24" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
-<text x="68.0" y="320.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="600" fill="#0f172a" text-anchor="middle">...</text>
-<rect x="190" y="190" width="44" height="24" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
-<text x="212.0" y="206.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="600" fill="#0f172a" text-anchor="middle">PQ</text>
-<rect x="190" y="230" width="44" height="24" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
-<text x="212.0" y="246.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="600" fill="#0f172a" text-anchor="middle">VX</text>
-<rect x="190" y="270" width="44" height="24" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
-<text x="212.0" y="286.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="600" fill="#0f172a" text-anchor="middle">LN</text>
-<rect x="190" y="310" width="44" height="24" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
-<text x="212.0" y="326.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="600" fill="#0f172a" text-anchor="middle">ICE</text>
-<line x1="44" y1="364" x2="236" y2="364" stroke="#cbd5e1"/>
-<text x="44.0" y="390.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#475569" text-anchor="start">Pruning, predicate order,</text>
-<text x="44.0" y="410.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#475569" text-anchor="start">late materialization, I/O</text>
-<text x="44.0" y="430.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#475569" text-anchor="start">coalescing, and caching get</text>
-<text x="44.0" y="450.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#475569" text-anchor="start">rebuilt per pair — or</text>
-<text x="44.0" y="470.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#475569" text-anchor="start">skipped on secondary</text>
-<text x="44.0" y="490.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#475569" text-anchor="start">formats.</text>
-<circle cx="272" cy="343" r="14" fill="#ffffff" stroke="#cbd5e1"/>
-<path d="M 268 337 L 275 343 L 268 349" fill="none" stroke="#1d4ed8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
-<rect x="292" y="86" width="860" height="514" rx="12" fill="#f8fafc" stroke="#cbd5e1"/>
-<rect x="310" y="102" width="64" height="22" rx="11" fill="#eff6ff" stroke="#93c5fd"/>
-<text x="342.0" y="117.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#1d4ed8" text-anchor="middle">N + M</text>
-<text x="386.0" y="118.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a" text-anchor="start">One sans-I/O scan core shared across query engines, table formats, and file formats</text>
-<text x="310.0" y="152.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f172a" text-anchor="start">Hosts (N)</text>
-<text x="310.0" y="169.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">Workers, I/O, pushdowns</text>
-<rect x="558" y="188" width="286" height="356" rx="12" fill="#1e293b" stroke="#0f172a" stroke-width="1.5"/>
-<text x="574.0" y="216.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#f8fafc" text-anchor="start">ScanDAL Core (sans-I/O)</text>
-<text x="574.0" y="234.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="400" fill="#cbd5e1" text-anchor="start">scandal · scandal-core</text>
-<rect x="572" y="252" width="258" height="48" rx="8" fill="#293548" stroke="#475569"/>
-<text x="582.0" y="272.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f8fafc" text-anchor="start">Evidence lattice</text>
-<text x="582.0" y="289.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#cbd5e1" text-anchor="start">Rows in, out or maybe, per condition</text>
-<rect x="572" y="308" width="258" height="48" rx="8" fill="#293548" stroke="#475569"/>
-<text x="582.0" y="328.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f8fafc" text-anchor="start">Time-based cost model</text>
-<text x="582.0" y="345.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#cbd5e1" text-anchor="start">Live Link, predicate order, read-ahead</text>
-<rect x="572" y="364" width="258" height="48" rx="8" fill="#293548" stroke="#475569"/>
-<text x="582.0" y="384.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f8fafc" text-anchor="start">Pull-read scheduler</text>
-<text x="582.0" y="401.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#cbd5e1" text-anchor="start">Coalescing, cancel, steady roles</text>
-<rect x="572" y="420" width="258" height="48" rx="8" fill="#293548" stroke="#475569"/>
-<text x="582.0" y="440.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f8fafc" text-anchor="start">Soft Memory &amp; Store</text>
-<text x="582.0" y="457.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#cbd5e1" text-anchor="start">Shared budget + metadata cache</text>
-<rect x="572" y="476" width="258" height="48" rx="8" fill="#293548" stroke="#475569"/>
-<text x="582.0" y="496.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f8fafc" text-anchor="start">Scan &amp; Gather</text>
-<text x="582.0" y="513.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#cbd5e1" text-anchor="start">Streaming scans + random-access</text>
-<rect x="310" y="190" width="210" height="76" rx="9" fill="#ffffff" stroke="#cbd5e1"/>
-<text x="322.0" y="214.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a" text-anchor="start">Apache DataFusion</text>
-<text x="322.0" y="233.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="400" fill="#1d4ed8" text-anchor="start">scandal-datafusion</text>
-<text x="322.0" y="251.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#475569" text-anchor="start">SQL UDTFs, ScandalTable, rules</text>
-<path d="M 520 228 C 538 228, 540 366, 556 366" fill="none" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arr-accent)"/>
-<rect x="310" y="280" width="210" height="76" rx="9" fill="#ffffff" stroke="#cbd5e1"/>
-<text x="322.0" y="304.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a" text-anchor="start">DuckDB</text>
-<text x="322.0" y="323.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="400" fill="#1d4ed8" text-anchor="start">scandal-duckdb</text>
-<text x="322.0" y="341.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#475569" text-anchor="start">scandal_* scans &amp; take</text>
-<path d="M 520 318 C 538 318, 540 366, 556 366" fill="none" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arr-accent)"/>
-<rect x="310" y="370" width="210" height="76" rx="9" fill="#ffffff" stroke="#cbd5e1"/>
-<text x="322.0" y="394.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a" text-anchor="start">Python Polars</text>
-<text x="322.0" y="413.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="400" fill="#1d4ed8" text-anchor="start">scandal-polars</text>
-<text x="322.0" y="431.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#475569" text-anchor="start">LazyFrame scan_* sources</text>
-<path d="M 520 408 C 538 408, 540 366, 556 366" fill="none" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arr-accent)"/>
-<rect x="310" y="460" width="210" height="76" rx="9" fill="#ffffff" stroke="#cbd5e1"/>
-<text x="322.0" y="484.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a" text-anchor="start">Custom Rust host</text>
-<text x="322.0" y="503.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="400" fill="#1d4ed8" text-anchor="start">Scan + Gather</text>
-<text x="322.0" y="521.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#475569" text-anchor="start">Any runtime or storage layer</text>
-<path d="M 520 498 C 538 498, 540 366, 556 366" fill="none" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arr-accent)"/>
-<text x="882.0" y="152.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f172a" text-anchor="start">Table &amp; file formats (M)</text>
-<text x="882.0" y="169.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">Declarative Plan + pure Codec</text>
-<rect x="882" y="178" width="252" height="192" rx="10" fill="#f0fdfa" stroke="#5eead4" stroke-dasharray="5 3"/>
-<text x="894.0" y="198.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="700" fill="#0f766e" text-anchor="start" letter-spacing="0.8">TABLE FORMATS</text>
-<text x="894.0" y="214.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#475569" text-anchor="start">Compose over registered FileFormats</text>
-<rect x="892" y="224" width="232" height="40" rx="6" fill="#ffffff" stroke="#5eead4"/>
-<text x="900.0" y="240.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" text-anchor="start">Delta Lake</text>
-<text x="900.0" y="255.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#475569" text-anchor="start">logs, checkpoints, deletion vectors</text>
-<rect x="892" y="270" width="232" height="40" rx="6" fill="#ffffff" stroke="#5eead4"/>
-<text x="900.0" y="286.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" text-anchor="start">Iceberg v2 / v3</text>
-<text x="900.0" y="301.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#475569" text-anchor="start">manifests, pruning, deletes &amp; DVs</text>
-<rect x="892" y="316" width="232" height="40" rx="6" fill="#ffffff" stroke="#5eead4"/>
-<text x="900.0" y="332.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" text-anchor="start">Lance tables</text>
-<text x="900.0" y="347.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#475569" text-anchor="start">manifests, fragments, deletion bitmaps</text>
-<line x1="950.0" y1="370" x2="950.0" y2="394" stroke="#0f766e" stroke-width="1.8" marker-end="url(#arr-teal)"/>
-<text x="960.0" y="386.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#0f766e" text-anchor="start">e.g. Vortex inside Iceberg</text>
-<rect x="882" y="396" width="252" height="124" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
-<text x="894.0" y="416.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="700" fill="#1d4ed8" text-anchor="start" letter-spacing="0.6">FILE FORMATS (Formats)</text>
-<rect x="894" y="426" width="108" height="24" rx="6" fill="#f8fafc" stroke="#cbd5e1"/>
-<text x="948.0" y="442.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" text-anchor="middle">Parquet</text>
-<rect x="1014" y="426" width="108" height="24" rx="6" fill="#f8fafc" stroke="#cbd5e1"/>
-<text x="1068.0" y="442.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" text-anchor="middle">Vortex</text>
-<rect x="894" y="457" width="108" height="24" rx="6" fill="#f8fafc" stroke="#cbd5e1"/>
-<text x="948.0" y="473.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" text-anchor="middle">Lance</text>
-<rect x="1014" y="457" width="108" height="24" rx="6" fill="#f8fafc" stroke="#cbd5e1"/>
-<text x="1068.0" y="473.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" text-anchor="middle">Arrow IPC</text>
-<rect x="894" y="488" width="228" height="24" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-dasharray="4 3"/>
-<text x="1008.0" y="504.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" text-anchor="middle">Custom FileFormat</text>
-<rect x="882" y="532" width="252" height="46" rx="9" fill="#ffffff" stroke="#cbd5e1"/>
-<text x="894.0" y="552.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#0f172a" text-anchor="start">.duckdb files</text>
-<text x="894.0" y="568.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#475569" text-anchor="start">Checkpointed flat tables</text>
-<path d="M 844 366 C 862 366, 864 274, 880 274" fill="none" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arr-accent)"/>
-<path d="M 844 366 C 862 366, 864 458, 880 458" fill="none" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arr-accent)"/>
-<path d="M 844 366 C 862 366, 864 555, 880 555" fill="none" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arr-accent)"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="450" viewBox="0 0 760 450" role="img" aria-labelledby="t d">
+<title id="t">ScanDAL between an engine and its files</title>
+<desc id="d">The host hands ScanDAL a query and the bytes it asked for, and gets read requests and batches back. Formats hand over plans, statistics and decoders. Inside ScanDAL the evidence passes undecided rows to the cost model, which passes the next task to a worker. Tasks return verdicts to the evidence, and timings and selectivity to the cost model.</desc>
+<defs><marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1 L 9 5 L 1 9 z" fill="#94a3b8"/></marker></defs><defs><marker id="out" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1 L 9 5 L 1 9 z" fill="#1d4ed8"/></marker></defs>
+<rect x="10.0" y="10.0" width="740.0" height="62.0" rx="4" fill="#f8fafc" stroke="#cbd5e1"/>
+<text x="24.0" y="35.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#0f172a" text-anchor="start">Host</text>
+<text x="24.0" y="54.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#475569" text-anchor="start">threads run the tasks</text>
+<rect x="170.0" y="28.0" width="80.0" height="26.0" rx="4" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="210.0" y="45.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#0f172a" text-anchor="middle">DataFusion</text>
+<rect x="258.0" y="28.0" width="62.0" height="26.0" rx="4" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="289.0" y="45.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#0f172a" text-anchor="middle">DuckDB</text>
+<rect x="328.0" y="28.0" width="56.0" height="26.0" rx="4" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="356.0" y="45.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#0f172a" text-anchor="middle">Polars</text>
+<rect x="392.0" y="28.0" width="84.0" height="26.0" rx="4" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="434.0" y="45.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#0f172a" text-anchor="middle">your engine</text>
+<text x="556.0" y="45.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#475569" text-anchor="end">reads from</text>
+<rect x="566.0" y="28.0" width="78.0" height="26.0" rx="4" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="605.0" y="45.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#0f172a" text-anchor="middle">local files</text>
+<rect x="652.0" y="28.0" width="90.0" height="26.0" rx="4" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="697.0" y="45.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#0f172a" text-anchor="middle">object stores</text>
+<path d="M 109 74 V 123" fill="none" stroke="#94a3b8" stroke-width="1.6" marker-end="url(#arr)"/>
+<text x="118.0" y="104.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#0f172a" text-anchor="start">query, runtime filters</text>
+<path d="M 380 126 V 77" fill="none" stroke="#1d4ed8" stroke-width="1.6" marker-end="url(#out)"/>
+<text x="389.0" y="104.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#1d4ed8" text-anchor="start">batches</text>
+<path d="M 590 126 V 77" fill="none" stroke="#1d4ed8" stroke-width="1.6" marker-end="url(#out)"/>
+<text x="599.0" y="104.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#1d4ed8" text-anchor="start">read requests</text>
+<path d="M 700 74 V 123" fill="none" stroke="#94a3b8" stroke-width="1.6" marker-end="url(#arr)"/>
+<text x="709.0" y="104.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#0f172a" text-anchor="start">bytes</text>
+<rect x="10.0" y="128.0" width="740.0" height="194.0" rx="4" fill="#1e293b" stroke="#0f172a"/>
+<text x="24.0" y="152.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#f8fafc" text-anchor="start">ScanDAL</text>
+<rect x="24.0" y="166.0" width="170.0" height="76.0" rx="4" fill="#293548" stroke="#475569"/>
+<text x="38.0" y="189.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#f8fafc" text-anchor="start">Evidence</text>
+<text x="38.0" y="209.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#cbd5e1" text-anchor="start">each row is in, out or</text>
+<text x="38.0" y="226.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#cbd5e1" text-anchor="start">maybe, per condition</text>
+<rect x="295.0" y="166.0" width="170.0" height="76.0" rx="4" fill="#293548" stroke="#475569"/>
+<text x="309.0" y="189.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#f8fafc" text-anchor="start">Cost model</text>
+<text x="309.0" y="209.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#cbd5e1" text-anchor="start">index or whole column?</text>
+<text x="309.0" y="226.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#cbd5e1" text-anchor="start">which filter first?</text>
+<rect x="566.0" y="166.0" width="170.0" height="76.0" rx="4" fill="#293548" stroke="#475569"/>
+<text x="580.0" y="189.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#f8fafc" text-anchor="start">Tasks</text>
+<text x="580.0" y="209.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#cbd5e1" text-anchor="start">request bytes, decode,</text>
+<text x="580.0" y="226.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#cbd5e1" text-anchor="start">test, aggregate</text>
+<path d="M 196 204 H 291" fill="none" stroke="#94a3b8" stroke-width="1.6" marker-end="url(#arr)"/>
+<text x="243.0" y="196.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#cbd5e1" text-anchor="middle">undecided rows</text>
+<path d="M 467 204 H 562" fill="none" stroke="#94a3b8" stroke-width="1.6" marker-end="url(#arr)"/>
+<text x="514.0" y="196.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#cbd5e1" text-anchor="middle">next task</text>
+<path d="M 606 244 V 272 H 380 V 247" fill="none" stroke="#94a3b8" stroke-width="1.6" marker-end="url(#arr)"/>
+<text x="493.0" y="266.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#cbd5e1" text-anchor="middle">time taken, rows kept</text>
+<path d="M 696 244 V 304 H 109 V 247" fill="none" stroke="#94a3b8" stroke-width="1.6" marker-end="url(#arr)"/>
+<text x="402.0" y="298.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#cbd5e1" text-anchor="middle">verdicts on the rows tested</text>
+<path d="M 380 376 V 327" fill="none" stroke="#94a3b8" stroke-width="1.6" marker-end="url(#arr)"/>
+<text x="389.0" y="356.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#0f172a" text-anchor="start">plan, statistics, decoders</text>
+<rect x="10.0" y="378.0" width="740.0" height="62.0" rx="4" fill="#f8fafc" stroke="#cbd5e1"/>
+<text x="24.0" y="403.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#0f172a" text-anchor="start">Formats</text>
+<text x="24.0" y="422.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#475569" text-anchor="start">no I/O, no threads</text>
+<text x="172.0" y="413.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#475569" text-anchor="end">files</text>
+<rect x="180.0" y="396.0" width="54.0" height="26.0" rx="4" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="207.0" y="413.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#0f172a" text-anchor="middle">Parquet</text>
+<rect x="242.0" y="396.0" width="50.0" height="26.0" rx="4" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="267.0" y="413.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#0f172a" text-anchor="middle">Vortex</text>
+<rect x="300.0" y="396.0" width="46.0" height="26.0" rx="4" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="323.0" y="413.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#0f172a" text-anchor="middle">Lance</text>
+<rect x="354.0" y="396.0" width="54.0" height="26.0" rx="4" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="381.0" y="413.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#0f172a" text-anchor="middle">DuckDB</text>
+<rect x="416.0" y="396.0" width="46.0" height="26.0" rx="4" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="439.0" y="413.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#0f172a" text-anchor="middle">Arrow</text>
+<text x="566.0" y="413.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#475569" text-anchor="end">tables of files</text>
+<rect x="580.0" y="396.0" width="56.0" height="26.0" rx="4" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="608.0" y="413.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#0f172a" text-anchor="middle">Iceberg</text>
+<rect x="644.0" y="396.0" width="44.0" height="26.0" rx="4" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="666.0" y="413.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#0f172a" text-anchor="middle">Delta</text>
+<rect x="696.0" y="396.0" width="46.0" height="26.0" rx="4" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="719.0" y="413.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#0f172a" text-anchor="middle">Lance</text>
 </svg>

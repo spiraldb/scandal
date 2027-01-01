@@ -12,6 +12,7 @@ use crate::pages::{PageRangePlanner, ParquetPageDecoder};
 use bytes::Bytes;
 use parquet::basic::{Compression, Encoding, PageType, Type as PhysicalType};
 use parquet::file::metadata::ColumnChunkMetaData;
+use parquet::file::statistics::Statistics;
 use parquet::schema::types::ColumnDescPtr;
 use scandal::plan::{
     Bound, Buffer, Cell, Codec, ColumnPlan as Plan, Opening, Piece, Run, Shape, Span, Step,
@@ -19,12 +20,14 @@ use scandal::plan::{
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::memory::MemorySessionExt;
+use vortex_array::stats::{Precision, Stat};
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexExpect, VortexResult, vortex_ensure, vortex_err};
 
 use crate::dictionary::{CodeRun, Dictionary};
 use crate::footer::Footer;
+use crate::stats::ParquetStatsExtractor;
 
 #[derive(Clone)]
 pub(crate) struct Chunk {
@@ -66,11 +69,6 @@ pub(crate) struct Pages {
 }
 
 impl Chunk {
-    // The descriptor for this chunk is fixed by the same pinned footer.
-    pub(crate) fn ordinal(&self) -> usize {
-        self.footer.ordinal(self.group, self.leaf)
-    }
-
     pub fn try_new(
         footer: &Arc<Footer>,
         group: usize,
@@ -129,6 +127,37 @@ impl Chunk {
             .vortex_expect("validated chunk")
     }
 
+    fn narrow_bounds(&self) -> Option<(i32, i32)> {
+        let DType::Primitive(ptype, _) = self.dtype else {
+            return None;
+        };
+        let Statistics::Int32(stats) = self.meta().statistics()? else {
+            return None;
+        };
+        let (lo, hi) = (*stats.min_opt()?, *stats.max_opt()?);
+        if !Self::fits_narrow(ptype, lo, hi)
+            || !ParquetStatsExtractor::has_sound_bounds(
+                &self.footer.schema,
+                &self.footer.metadata,
+                self.leaf,
+            )
+        {
+            return None;
+        }
+        Some((lo, hi))
+    }
+
+    fn fits_narrow(ptype: PType, lo: i32, hi: i32) -> bool {
+        lo <= hi
+            && match ptype {
+                PType::I8 => i8::try_from(lo).is_ok() && i8::try_from(hi).is_ok(),
+                PType::I16 => i16::try_from(lo).is_ok() && i16::try_from(hi).is_ok(),
+                PType::U8 => lo >= 0 && u8::try_from(hi).is_ok(),
+                PType::U16 => lo >= 0 && u16::try_from(hi).is_ok(),
+                _ => false,
+            }
+    }
+
     pub fn holding(&self, plan: Plan) -> VortexResult<Plan> {
         match (plan.shape(), &self.dictionary) {
             (Shape::Dict { .. }, _) | (_, None) => Ok(plan),
@@ -150,7 +179,6 @@ impl Chunk {
             let dictionary = Dictionary::new(
                 span,
                 None,
-                self.ordinal(),
                 self.meta(),
                 &self.dtype,
                 &self.output,
@@ -236,8 +264,7 @@ impl Chunk {
                 vortex_ensure!(dict.is_none() && rows == 0, "unexpected dictionary page");
                 dict = Some(Dictionary::new(
                     self.footer.need(&(start..start + raw.len() as u64))?,
-                    Some(Cell::ready((head, raw))),
-                    self.ordinal(),
+                    Some(raw),
                     self.meta(),
                     &self.dtype,
                     &self.output,
@@ -497,11 +524,26 @@ impl Codec for Pages {
                 codes.append(&page, filter)?;
                 continue;
             }
-            if selected == mask.true_count()
-                && filter.is_none()
-                && let Some(a) = page.try_borrow(layout, &chunk.dtype)?
-            {
-                return chunk.promote(a);
+            if selected == mask.true_count() && filter.is_none() {
+                if let Some(a) = page.try_borrow(layout, &chunk.dtype)? {
+                    return chunk.promote(a);
+                }
+                if matches!(layout, PageLayout::NarrowInt32(_))
+                    && encoding == Encoding::PLAIN
+                    && run.prefer_encoded()
+                    && run.all_selected()
+                    && let Some((lo, hi)) = chunk.narrow_bounds()
+                    && let Some(words) = page.try_borrow(
+                        PageLayout::Fixed4,
+                        &DType::Primitive(PType::I32, chunk.dtype.nullability()),
+                    )?
+                {
+                    // Chunk bounds prove the cast is lossless, but a page slice
+                    // need not contain either extreme.
+                    words.statistics().set(Stat::Min, Precision::inexact(lo));
+                    words.statistics().set(Stat::Max, Precision::inexact(hi));
+                    return chunk.promote(words.cast(chunk.dtype.clone())?);
+                }
             }
             acc.get_or_insert_with(|| PageAccumulator::new(layout, selected, ctx.allocator()))
                 .append_page(&page, filter)?;

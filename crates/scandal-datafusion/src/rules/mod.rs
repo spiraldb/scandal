@@ -4,7 +4,6 @@ use std::any::Any;
 use std::sync::Arc;
 
 pub mod aggregate;
-pub mod fetch;
 mod projection;
 pub mod unnest;
 

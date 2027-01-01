@@ -3,7 +3,7 @@ use crate::fields::Field;
 use crate::kernel::AccumulatorSet;
 use crate::kernel::group_by::group_by_field_names;
 use crate::plan::{AggRequest, Plan, Reduction, SumKind};
-use crate::query::{BoundQuery, Output};
+use crate::query::{BoundQuery, Output, StateLayout};
 use crate::scan::{Query, Wanted};
 use std::ops::Range;
 use vortex_array::scalar::Scalar;
@@ -21,6 +21,7 @@ pub(crate) fn uses_stats(req: &AggRequest) -> bool {
     req.pure_field_path()
         .is_some_and(|path| path.parts().len() == 1)
         && match req.reduction() {
+            Reduction::Sum(_) if req.allows_float_reassociation() => true,
             Reduction::Sum(SumKind::Mean { .. }) => false,
             Reduction::Sum(_) => !crate::condition::is_float(&req.input_dtype()),
             _ => true,
@@ -134,9 +135,29 @@ impl Plan {
         requests: &[AggRequest],
         ctx: &mut ExecutionCtx,
     ) -> Option<ArrayRef> {
-        self.scalar_state(requests, ctx, None)?
+        if requests
+            .iter()
+            .filter_map(AggRequest::input)
+            .any(|e| !e.is_root_bound_to(self.dtype()))
+        {
+            return None;
+        }
+        let mut physical = requests.to_vec();
+        let layout = StateLayout::bind(&[], &mut physical).ok()?;
+        let (partial, _) = self.bound_scalar_partial(&physical, ctx)?;
+        layout.assemble(&partial).ok()
+    }
+
+    pub(crate) fn bound_scalar_partial(
+        &self,
+        requests: &[AggRequest],
+        ctx: &mut ExecutionCtx,
+    ) -> Option<(ArrayRef, u64)> {
+        let (mut state, rows) = self.scalar_state(requests, ctx, None)?;
+        let partial = state
             .flush_partials(group_by_field_names(0, requests.len()))
-            .ok()
+            .ok()?;
+        Some((partial, rows))
     }
 
     pub(crate) fn scalar_state(
@@ -144,7 +165,7 @@ impl Plan {
         requests: &[AggRequest],
         ctx: &mut ExecutionCtx,
         known: Option<u64>,
-    ) -> Option<AccumulatorSet> {
+    ) -> Option<(AccumulatorSet, u64)> {
         let rows = if self.is_dense() {
             self.rows()
         } else if requests.iter().all(AggRequest::is_row_count) {
@@ -185,7 +206,7 @@ impl Plan {
                 return None;
             }
         }
-        Some(fold.state)
+        Some((fold.state, rows))
     }
 }
 

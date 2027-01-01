@@ -1,5 +1,7 @@
 //! Bind scalar and grouped measures and convert scalar states for DataFusion.
 mod distinct;
+#[cfg(test)]
+mod tests;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -24,10 +26,7 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::{
-    ScalarFnVTableExt,
-    builtin::{cast::Cast, get_item::GetItem},
-};
+use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_arrow::ExecuteArrowExt;
 use vortex_expr::Expression;
@@ -103,8 +102,6 @@ pub enum ScandalAggExpr {
     AvgPartial {
         /// Open Vortex scalar expression in `table_schema` coordinates.
         expr: Expression,
-        /// Whether the input expression is provably non-nullable (`COUNT(*)` fast path).
-        non_null: bool,
         /// Target Arrow sum state type (`Float64` or the host decimal accumulator type).
         sum_data_type: DataType,
     },
@@ -112,8 +109,6 @@ pub enum ScandalAggExpr {
     AvgSingle {
         /// Open Vortex scalar expression in `table_schema` coordinates.
         expr: Expression,
-        /// Whether the input expression is provably non-nullable (`COUNT(*)` fast path).
-        non_null: bool,
     },
 }
 
@@ -124,190 +119,91 @@ impl ScandalAggExpr {
         match self {
             Self::AvgPartial {
                 expr,
-                non_null,
                 sum_data_type: DataType::Float64,
-            } => Self::AvgSingle { expr, non_null },
+            } => Self::AvgSingle { expr },
             other => other,
         }
     }
 
     /// Appends one or two [`AggRequest`]s (`AVG` expands to `[COUNT, SUM]`) onto `out`.
     pub fn push_agg_requests(&self, root_dtype: &DType, out: &mut Vec<AggRequest>) -> DFResult<()> {
-        match self {
-            Self::CountStar => out.push(AggRequest::row_count()),
+        let opts = NumericalAggregateOpts { skip_nans: false };
+        let bind = |expr: &Expression| {
+            expr.bind(root_dtype)
+                .and_then(|b| b.optimize_recursive())
+                .map_err(to_df)
+        };
+        let field =
+            |col: &FieldOrdinal, func| AggRequest::top_field(root_dtype, *col, func).map_err(to_df);
+        let request = match self {
+            Self::CountStar => AggRequest::row_count(),
             Self::DistinctKey { .. } => {
                 return Err(DataFusionError::Internal(
                     "a DISTINCT key must be bound with the grouping keys".into(),
                 ));
             }
-            Self::DistinctInt64 { col } => {
-                out.push(
-                    AggRequest::top_field(
-                        root_dtype,
-                        *col,
-                        DistinctCount.bind(AggregateEmptyOptions),
-                    )
-                    .map_err(to_df)?,
-                );
+            Self::DistinctInt64 { col } => field(col, DistinctCount.bind(AggregateEmptyOptions))?,
+            Self::CountCol { col } => field(col, VxCount.bind(opts))?,
+            Self::CountExpr { expr } => AggRequest::expr(bind(expr)?, VxCount.bind(opts)),
+            Self::Min { col, data_type } | Self::Max { col, data_type } => field(
+                col,
+                bind_extremum_fn(data_type, matches!(self, Self::Max { .. })),
+            )?,
+            Self::MinExpr { expr, data_type } | Self::MaxExpr { expr, data_type } => {
+                AggRequest::expr(
+                    bind(expr)?,
+                    bind_extremum_fn(data_type, matches!(self, Self::MaxExpr { .. })),
+                )
             }
-            Self::CountCol { col } => {
-                out.push(
-                    AggRequest::top_field(
-                        root_dtype,
-                        *col,
-                        VxCount.bind(NumericalAggregateOpts { skip_nans: false }),
-                    )
-                    .map_err(to_df)?,
-                );
+            Self::Sum { col, data_type } => field(col, bind_sum_fn(data_type)?)?,
+            Self::SumExpr { expr, data_type } => {
+                AggRequest::expr(bind(expr)?, bind_sum_fn(data_type)?)
             }
-            Self::CountExpr { expr, .. } => {
-                let bound = expr
-                    .bind(root_dtype)
-                    .and_then(|b| b.optimize_recursive())
-                    .map_err(to_df)?;
-                out.push(AggRequest::expr(
-                    bound,
-                    VxCount.bind(NumericalAggregateOpts { skip_nans: false }),
-                ));
+            Self::AvgPartial { expr, .. } | Self::AvgSingle { expr } => {
+                let input = bind(expr)?;
+                let sum_dtype = match self {
+                    Self::AvgPartial { sum_data_type, .. } if sum_data_type.is_decimal() => {
+                        input.dtype().clone()
+                    }
+                    _ => DType::Primitive(PType::F64, input.dtype().nullability()),
+                };
+                out.extend(AggRequest::average(input, sum_dtype, opts).map_err(to_df)?);
+                return Ok(());
             }
-            Self::Min { col, data_type } => {
-                out.push(
-                    AggRequest::top_field(root_dtype, *col, bind_extremum_fn(data_type, false))
-                        .map_err(to_df)?,
-                );
-            }
-            Self::MinExpr {
-                expr, data_type, ..
-            } => {
-                let bound = expr
-                    .bind(root_dtype)
-                    .and_then(|b| b.optimize_recursive())
-                    .map_err(to_df)?;
-                out.push(AggRequest::expr(bound, bind_extremum_fn(data_type, false)));
-            }
-            Self::Max { col, data_type } => {
-                out.push(
-                    AggRequest::top_field(root_dtype, *col, bind_extremum_fn(data_type, true))
-                        .map_err(to_df)?,
-                );
-            }
-            Self::MaxExpr {
-                expr, data_type, ..
-            } => {
-                let bound = expr
-                    .bind(root_dtype)
-                    .and_then(|b| b.optimize_recursive())
-                    .map_err(to_df)?;
-                out.push(AggRequest::expr(bound, bind_extremum_fn(data_type, true)));
-            }
-            Self::Sum { col, data_type } => {
-                out.push(
-                    AggRequest::top_field(root_dtype, *col, bind_sum_fn(data_type)?)
-                        .map_err(to_df)?,
-                );
-            }
-            Self::SumExpr {
-                expr, data_type, ..
-            } => {
-                let bound = expr
-                    .bind(root_dtype)
-                    .and_then(|b| b.optimize_recursive())
-                    .map_err(to_df)?;
-                out.push(AggRequest::expr(bound, bind_sum_fn(data_type)?));
-            }
-            Self::AvgPartial {
-                expr,
-                non_null,
-                sum_data_type,
-                ..
-            } => {
-                let bound = expr
-                    .bind(root_dtype)
-                    .and_then(|b| b.optimize_recursive())
-                    .map_err(to_df)?;
-                let opts = NumericalAggregateOpts { skip_nans: false };
-                let count_bound = peel_f64_numeric_cast(&bound);
-                out.push(if *non_null {
-                    AggRequest::row_count()
-                } else if let Some(col) = top_field_ordinal(&count_bound, root_dtype) {
-                    AggRequest::top_field(root_dtype, col, VxCount.bind(opts)).map_err(to_df)?
-                } else {
-                    AggRequest::expr(count_bound, VxCount.bind(opts))
-                });
-                if matches!(
-                    sum_data_type,
-                    DataType::Decimal64(_, _)
-                        | DataType::Decimal128(_, _)
-                        | DataType::Decimal256(_, _)
-                ) {
-                    push_direct_sum(bound, root_dtype, opts, out)?;
-                } else {
-                    push_f64_sum(bound, root_dtype, opts, out)?;
-                }
-            }
-            Self::AvgSingle { expr, non_null, .. } => {
-                let bound = expr
-                    .bind(root_dtype)
-                    .and_then(|b| b.optimize_recursive())
-                    .map_err(to_df)?;
-                let opts = NumericalAggregateOpts { skip_nans: false };
-                let count_bound = peel_f64_numeric_cast(&bound);
-                out.push(if *non_null {
-                    AggRequest::row_count()
-                } else if let Some(col) = top_field_ordinal(&count_bound, root_dtype) {
-                    AggRequest::top_field(root_dtype, col, VxCount.bind(opts)).map_err(to_df)?
-                } else {
-                    AggRequest::expr(count_bound, VxCount.bind(opts))
-                });
-                push_f64_sum(bound, root_dtype, opts, out)?;
-            }
+        };
+        out.push(request);
+        Ok(())
+    }
+
+    pub(crate) const fn output_width(&self) -> usize {
+        self.outputs().len()
+    }
+
+    pub(super) const fn outputs(&self) -> &'static [Output] {
+        match self {
+            Self::CountStar | Self::CountCol { .. } | Self::CountExpr { .. } => &[Output::Count],
+            Self::DistinctInt64 { .. } => &[Output::DistinctInt64],
+            Self::DistinctKey { .. } => &[Output::DistinctKey],
+            Self::AvgPartial { .. } => &[Output::AvgCount, Output::Value],
+            Self::AvgSingle { .. } => &[Output::AvgSingle],
+            Self::Min { .. }
+            | Self::MinExpr { .. }
+            | Self::Max { .. }
+            | Self::MaxExpr { .. }
+            | Self::Sum { .. }
+            | Self::SumExpr { .. } => &[Output::Value],
         }
-        Ok(())
     }
 }
 
-fn peel_f64_numeric_cast(bound: &BoundExpression) -> BoundExpression {
-    if bound.as_opt::<Cast>().is_some()
-        && matches!(bound.dtype(), DType::Primitive(PType::F64, _))
-        && bound.children().len() == 1
-        && (bound.child(0).dtype().is_int() || bound.child(0).dtype().is_float())
-    {
-        bound.child(0).clone()
-    } else {
-        bound.clone()
-    }
-}
-
-fn push_direct_sum(
-    bound: BoundExpression,
-    root_dtype: &DType,
-    opts: NumericalAggregateOpts,
-    out: &mut Vec<AggRequest>,
-) -> DFResult<()> {
-    if let Some(col) = top_field_ordinal(&bound, root_dtype) {
-        out.push(AggRequest::top_field(root_dtype, col, SumV2.bind(opts)).map_err(to_df)?);
-    } else {
-        out.push(AggRequest::expr(bound, SumV2.bind(opts)));
-    }
-    Ok(())
-}
-
-fn push_f64_sum(
-    bound: BoundExpression,
-    root_dtype: &DType,
-    opts: NumericalAggregateOpts,
-    out: &mut Vec<AggRequest>,
-) -> DFResult<()> {
-    let target = DType::Primitive(PType::F64, bound.dtype().nullability());
-    if bound.dtype() == &target {
-        push_direct_sum(bound, root_dtype, opts, out)
-    } else {
-        let sum_input = BoundExpression::try_new(Cast.bind(target), [bound])
-            .and_then(|b| b.optimize_recursive())
-            .map_err(to_df)?;
-        out.push(AggRequest::expr(sum_input, SumV2.bind(opts)));
-        Ok(())
-    }
+/// DataFusion fields in schema order. AVG uses a nullable count in partial mode.
+pub(super) enum Output {
+    Count,
+    Value,
+    AvgCount,
+    AvgSingle,
+    DistinctInt64,
+    DistinctKey,
 }
 
 pub(super) fn top_field_ordinal(
@@ -373,7 +269,7 @@ impl AggregateEmit {
     }
 
     pub fn accepts_parallel(req: &AggRequest) -> bool {
-        req.func().is::<DistinctCount>() || req.is_floating_sum()
+        req.func().is::<DistinctCount>()
     }
 
     pub fn bind(dtype: &DType, aggs: &[ScandalAggExpr], keys: &[Expression]) -> DFResult<Emit> {
@@ -381,14 +277,20 @@ impl AggregateEmit {
         for agg in aggs {
             agg.push_agg_requests(dtype, &mut requests)?;
         }
-        for req in &mut requests {
-            if let Some(opts) = req.func().as_opt::<SumV2>()
-                && let Some(input) = req.input()
-                && (!keys.is_empty() || input.dtype().is_decimal())
-            {
-                *req = AggRequest::expr(input.clone(), scandal::plan::NullableSum.bind(*opts));
-            }
-        }
+        let requests = requests
+            .into_iter()
+            .map(|req| {
+                if let Some(opts) = req.func().as_opt::<SumV2>()
+                    && let Some(input) = req.input()
+                    && (!keys.is_empty() || input.dtype().is_decimal())
+                {
+                    AggRequest::expr(input.clone(), scandal::plan::NullableSum.bind(*opts))
+                } else {
+                    req
+                }
+            })
+            .map(AggRequest::with_float_reassociation)
+            .collect();
         if keys.is_empty() {
             Ok(Emit::scalar_aggregate(requests))
         } else {
@@ -469,48 +371,39 @@ pub fn output_agg_batch(
             .next()
             .ok_or_else(|| DataFusionError::Internal("Missing aggregate slot".into()))
     };
-    for agg in aggs {
+    for output in aggs.iter().flat_map(ScandalAggExpr::outputs) {
         let value = next()?;
         let target = output_schema
             .fields()
             .get(columns.len())
             .ok_or_else(|| DataFusionError::Internal("Missing aggregate output field".into()))?
             .data_type();
-        match agg {
-            ScandalAggExpr::DistinctKey { .. } => {
+        match output {
+            Output::DistinctKey => {
                 return Err(DataFusionError::Internal(
                     "a DISTINCT key requires a grouped partial".into(),
                 ));
             }
-            ScandalAggExpr::DistinctInt64 { .. } => {
+            Output::DistinctInt64 => {
                 let state = value
                     .ok_or_else(|| DataFusionError::Internal("Missing DISTINCT state".into()))?;
                 columns.push(DistinctCount::arrow_state(&state, target)?);
             }
-            ScandalAggExpr::CountStar
-            | ScandalAggExpr::CountCol { .. }
-            | ScandalAggExpr::CountExpr { .. } => {
+            Output::Count => {
                 let count = i64::try_from(count_value(value.as_ref())?)
                     .map_err(|_| DataFusionError::Execution("COUNT overflowed i64".into()))?;
                 columns.push(Arc::new(Int64Array::from(vec![count])));
             }
-            ScandalAggExpr::Min { .. }
-            | ScandalAggExpr::MinExpr { .. }
-            | ScandalAggExpr::Max { .. }
-            | ScandalAggExpr::MaxExpr { .. }
-            | ScandalAggExpr::Sum { .. }
-            | ScandalAggExpr::SumExpr { .. } => {
+            Output::Value => {
                 columns.push(output_array(ctx, value.as_ref(), target)?);
             }
-            ScandalAggExpr::AvgPartial { sum_data_type, .. } => {
+            Output::AvgCount => {
                 let count = count_value(value.as_ref())?;
-                let sum = output_array(ctx, next()?.as_ref(), sum_data_type)?;
                 columns.push(Arc::new(UInt64Array::from(vec![
                     (count != 0).then_some(count),
                 ])));
-                columns.push(sum);
             }
-            ScandalAggExpr::AvgSingle { .. } => {
+            Output::AvgSingle => {
                 let count = count_value(value.as_ref())?;
                 let sum = output_scalar(ctx, next()?.as_ref(), &DataType::Float64)?;
                 let avg = match sum {

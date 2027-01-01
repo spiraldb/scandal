@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
 members = [
+    "examples/file-format",
+    "examples/engine",
+    "examples/table-format",
     "python/scandal",
     "crates/scandal-polars",
     "crates/scandal-snappy",
@@ -42,6 +45,7 @@ vortex-buffer = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae
 vortex-datafusion = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-error = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-expr = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-fastlanes = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-file = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-functions = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-io = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
@@ -53,6 +57,7 @@ vortex-row = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba
 vortex-scan = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-sequence = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-session = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-sparse = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-temporal = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-zstd = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-uuid = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
@@ -66,9 +71,9 @@ arrow-row = "60.2"
 arrow-schema = "60.2"
 arrow-select = "60.2"
 parquet = { version = "60.2", default-features = false, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd", "base64", "simdutf8"] }
-datafusion = { version = "56.0.0", default-features = false, features = ["nested_expressions", "unicode_expressions", "regex_expressions", "datetime_expressions", "compression", "crypto_expressions"] }
-datafusion-functions = "56.0.0"
-datafusion-physical-expr-common = "56.0.0"
+datafusion = { version = "56.1.0", default-features = false, features = ["nested_expressions", "unicode_expressions", "regex_expressions", "datetime_expressions", "compression", "crypto_expressions"] }
+datafusion-functions = "56.1.0"
+datafusion-physical-expr-common = "56.1.0"
 
 # Lance 14 uses Arrow 58 and DataFusion 54.
 lance = { version = "=14.0.3", default-features = false }

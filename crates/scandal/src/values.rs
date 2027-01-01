@@ -2,7 +2,8 @@
 //! budget. Only an individual execution owns waiters and work in progress.
 #[cfg(all(scandal_loom, feature = "loom"))]
 use loom::sync::atomic::{AtomicU64, AtomicUsize};
-use std::any::TypeId;
+use std::any::{Any, TypeId};
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -24,15 +25,86 @@ pub(crate) fn lock<T>(shard: &Mutex<T>) -> MutexGuard<'_, T> {
     shard.lock()
 }
 
-/// A format names a physical interpretation. Resolve the local number
-/// in the declaring scope, before comparing keys.
-#[derive(Clone, Copy, Hash, PartialEq, Eq, Ord, PartialOrd)]
+/// The parser type identifies a function item or closure, even when two
+/// functions have the same signature or the linker merges their code.
+#[derive(Clone, PartialEq, Eq, Ord, PartialOrd)]
 pub struct Recipe {
     pub(crate) offset: u64,
-    pub(crate) len: u64,
-    codec: TypeId,
-    result: TypeId,
-    part: usize,
+    len: u64,
+    parser: TypeId,
+    hash: u64,
+    options: Option<Arc<dyn Options>>,
+}
+
+trait Options: Any + Send + Sync {
+    fn compare(&self, other: &dyn Any) -> Ordering;
+}
+
+impl<O: Ord + Send + Sync + 'static> Options for O {
+    fn compare(&self, other: &dyn Any) -> Ordering {
+        self.cmp(other.downcast_ref().expect("same parser and option type"))
+    }
+}
+
+impl Ord for dyn Options {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.type_id()
+            .cmp(&other.type_id())
+            .then_with(|| self.compare(other))
+    }
+}
+
+impl PartialOrd for dyn Options {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for dyn Options {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for dyn Options {}
+
+impl Hash for Recipe {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.offset.hash(state);
+        self.len.hash(state);
+        self.parser.hash(state);
+        self.hash.hash(state);
+    }
+}
+
+impl Recipe {
+    pub(crate) fn end(&self) -> u64 {
+        self.offset + self.len
+    }
+    pub(crate) fn bytes(span: crate::plan::Span) -> Self {
+        Self {
+            offset: span.offset,
+            len: span.len.into(),
+            parser: TypeId::of::<vortex_buffer::ByteBuffer>(),
+            hash: 0,
+            options: None,
+        }
+    }
+
+    pub(crate) fn new<F: 'static, T: 'static, O: Ord + Hash + Send + Sync + 'static>(
+        range: std::ops::Range<u64>,
+        options: &Arc<O>,
+    ) -> Self {
+        let mut hash = rustc_hash::FxHasher::default();
+        options.hash(&mut hash);
+        Self {
+            offset: range.start,
+            len: range.end - range.start,
+            parser: TypeId::of::<(F, T, O)>(),
+            hash: hash.finish(),
+            options: (size_of::<O>() != 0).then(|| Arc::clone(options) as _),
+        }
+    }
 }
 
 pub(crate) type Key = (Arc<Object>, Recipe);
@@ -206,15 +278,10 @@ impl Store {
     }
 }
 
+#[cfg(test)]
 impl Recipe {
-    pub(crate) fn file<C: 'static, T: 'static>(len: u64, part: usize) -> Self {
-        Self {
-            offset: 0,
-            len,
-            codec: TypeId::of::<C>(),
-            result: TypeId::of::<T>(),
-            part,
-        }
+    fn fixture<T: 'static>(len: u32, option: usize) -> Self {
+        Self::new::<(), T, _>(0..len.into(), &Arc::new(option))
     }
 }
 
@@ -239,10 +306,10 @@ mod models {
             let count = Arc::new(AtomicUsize::new(0));
             let want = move || {
                 let scope = crate::decode::scope::Scope::below(&root);
-                let cell = crate::plan::Cell::read(None::<crate::plan::Span>, |_| {
-                    Ok(crate::plan::Step::Ready(42u32, 0))
-                })
-                .keyed::<()>(0, 1, 0);
+                let cell =
+                    crate::plan::Cell::keyed_range(crate::plan::Span::trailer(0, 1), (), |_, _| {
+                        Ok(crate::plan::Step::Ready(42u32, 0))
+                    });
                 let slot = scope.intern(cell.erase());
                 slot.1
                     .try_make(|| {
@@ -263,10 +330,9 @@ mod models {
         loom::model(|| {
             let root = Arc::new(crate::decode::scope::Scope::<()>::default());
             let make = || {
-                crate::plan::Cell::read(None::<crate::plan::Span>, |_| {
+                crate::plan::Cell::keyed_range(crate::plan::Span::trailer(0, 1), (), |_, _| {
                     Ok(crate::plan::Step::Ready(1u32, 0))
                 })
-                .keyed::<()>(0, 1, 0)
                 .erase()
             };
             let mut first = crate::decode::scope::Scope::below(&root);
@@ -293,7 +359,7 @@ mod models {
                         name: vec![id],
                         revision: vec![],
                     }),
-                    Recipe::file::<(), u32>(1, 0),
+                    Recipe::fixture::<u32>(1, 0),
                 )
             };
             store.insert(key(0), Arc::new(0), 1, 1., None);
@@ -322,6 +388,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_amount_read_ahead_does_not_identify_a_footer() {
+        let footer = |offset, end: u32| {
+            let span = crate::plan::Span {
+                object: 0,
+                offset,
+                len: end - offset as u32,
+            };
+            crate::plan::Cell::keyed(span, (), |_, _, _| Ok(crate::plan::Step::Ready(1u32, 1)))
+                .erase()
+        };
+        let (suffix, whole, other) = (footer(90, 100), footer(0, 100), footer(0, 90));
+        assert!(suffix.recipe() == whole.recipe());
+        assert!(suffix.recipe() != other.recipe());
+    }
+
+    #[test]
     fn an_expansion_returns_its_buffer_until_another_consumer_makes_it() {
         let store = Store::new(1 << 20);
         let key = |i| {
@@ -330,7 +412,7 @@ mod tests {
                     name: vec![i],
                     revision: vec![],
                 }),
-                Recipe::file::<(), usize>(64, 0),
+                Recipe::fixture::<usize>(64, 0),
             )
         };
         let large = Arc::new(42usize);
@@ -355,7 +437,7 @@ mod tests {
                     name: vec![i],
                     revision: vec![],
                 }),
-                Recipe::file::<(), usize>(64, 0),
+                Recipe::fixture::<usize>(64, 0),
             );
             store.insert(key.clone(), Arc::new(42usize), weight, 100., wait);
             assert!(store.get(&key).is_some());
@@ -372,7 +454,7 @@ mod tests {
                     name: i.to_le_bytes().to_vec(),
                     revision: vec![1],
                 };
-                let key = (Arc::new(file), Recipe::file::<(), usize>(1, 0));
+                let key = (Arc::new(file), Recipe::fixture::<usize>(1, 0));
                 store.insert(key.clone(), Arc::new(i), 1, 1., None);
                 key
             })
@@ -427,7 +509,7 @@ mod tests {
                     name: vec![],
                     revision: vec![],
                 }),
-                Recipe::file::<(), usize>(1, part),
+                Recipe::fixture::<usize>(1, part),
             )
         };
         let other = (1..)
@@ -459,7 +541,7 @@ mod tests {
                     name: vec![],
                     revision: vec![],
                 }),
-                Recipe::file::<(), usize>(1, part),
+                Recipe::fixture::<usize>(1, part),
             )
         };
         let put = |part, cost| store.insert(key(part), Arc::new(part), size, cost, None);

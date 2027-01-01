@@ -4,16 +4,16 @@ use std::sync::Arc;
 
 use crate::pages::ParquetDictDecoder;
 use crate::pages::array_reader::decode_payload;
-use crate::pages::decompress::{FastPageDecompressor, PageHead};
+use crate::pages::decompress::FastPageDecompressor;
 use crate::pages::vortex_page::PageValues;
 use crate::pages::vortex_page::decode::{PageLayout, finalize_validity};
 use crate::pages::vortex_page::dict_array::append_dict_codes;
 use bytes::Bytes;
-use parquet::basic::Encoding;
+use parquet::basic::{CompressionCodec, Encoding};
 use parquet::column::page::Page;
 use parquet::file::metadata::ColumnChunkMetaData;
 use scandal::kernel::FILTER_SLACK_BYTES;
-use scandal::plan::{Buffer, Cell, ColumnPlan, Span, Step};
+use scandal::plan::{Cell, ColumnPlan, Span, Step};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::builtins::ArrayBuiltins;
@@ -90,8 +90,7 @@ impl Dictionary {
 
     pub fn new(
         span: Span,
-        embedded: Option<Cell<(PageHead, Bytes)>>,
-        ordinal: usize,
+        embedded: Option<Bytes>,
         meta: &ColumnChunkMetaData,
         dtype: &DType,
         output: &DType,
@@ -99,31 +98,26 @@ impl Dictionary {
     ) -> Self {
         // A whole chunk already paid for the bytes. Its dictionary
         // has the same physical identity as a separately read page.
-        let input = embedded.map_or(Buffer::Read(span), Buffer::Shared);
-        let compression = meta.compression();
-        let allocator = session.allocator();
-        let page = Cell::read(input, move |input| {
-            let parsed;
-            let (head, bytes) = match &input {
-                Buffer::Read(b) => {
-                    parsed = FastPageDecompressor::page_head(b)
-                        .ok_or_else(|| vortex_err!("malformed dictionary at {}", span.offset))?;
-                    (&parsed, (*b).clone().into_bytes())
+        let page = Cell::keyed_range_in(
+            span,
+            embedded.map(Into::into),
+            (span.offset, CompressionCodec::from(meta.compression())),
+            |input, &(offset, compression), allocator| {
+                let head = FastPageDecompressor::page_head(input)
+                    .ok_or_else(|| vortex_err!("malformed dictionary at {offset}"))?;
+                let bytes = input.clone().into_bytes();
+                let mut page = head.decode(&bytes, offset, compression.into(), allocator)?;
+                // A compressed page owns its output. An uncompressed page
+                // can point into a larger paid read.
+                if let Page::DictionaryPage { buf, .. } = &mut page
+                    && bytes.as_ptr_range().contains(&buf.as_ptr())
+                {
+                    *buf = allocator.copy_from(buf.as_ref()).freeze().into_bytes();
                 }
-                Buffer::Shared(data) => (&data.0, data.1.clone()),
-            };
-            let mut page = head.decode(&bytes, span.offset, compression, &allocator)?;
-            // A compressed page owns its output. An uncompressed page
-            // can point into a larger paid read.
-            if let Page::DictionaryPage { buf, .. } = &mut page
-                && bytes.as_ptr_range().contains(&buf.as_ptr())
-            {
-                *buf = allocator.copy_from(buf.as_ref()).freeze().into_bytes();
-            }
-            let weight = page.buffer().len();
-            Ok(Step::Ready(page, weight))
-        });
-        let page = page.keyed_range::<Page>(span, ordinal);
+                let weight = page.buffer().len();
+                Ok(Step::Ready(page, weight))
+            },
+        );
         Self::from_page(page, meta, dtype, output, session)
     }
 
@@ -270,7 +264,6 @@ mod tests {
         let dictionary = Dictionary::new(
             span,
             None,
-            0,
             meta,
             &ty,
             &ty,

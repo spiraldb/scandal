@@ -82,6 +82,7 @@ impl File {
         // to discard this attempt and repeat the piece.
         let op = (self.g, Goal::Reduce(index, lanes));
         let mut ctx = program.ctx.clone();
+        let mut assembled = rows.len();
         let mut emitted = 0;
         let mut resume = Some(park);
         let mut values = |child: &ArrayRef, ctx: &mut ExecutionCtx| {
@@ -129,36 +130,67 @@ impl File {
             Evaluated::new(child, ctx).map_err(Some)
         };
         match out {
-            Output::Aggregate { requests, .. } if let Some(serial) = &d.serial => {
-                let mut state = serial.lock();
-                state.accumulate_batch(requests, &batch, &mut ctx)?;
-                program.publish_extrema(&state);
-            }
             Output::Aggregate { keys, requests, .. } if keys.is_empty() => {
-                // Reserve the batch when it first has rows. At the end a zero
-                // sequence then proves that even undrained seats are empty.
-                let (_, acc) = match &mut seat.0 {
-                    Some(state) => state,
-                    slot => slot.insert((
-                        d.sequence.fetch_add(1, Relaxed),
-                        AccumulatorSet::try_new(requests)?,
-                    )),
+                let mut accumulate = |acc: &mut AccumulatorSet| -> VortexResult<()> {
+                    if let Some((_, filter)) = self.strip(index).bins.get() {
+                        debug_assert!(spans.is_empty());
+                        assembled = filter.rows;
+                        acc.add_row_count(filter.rows)?;
+                    } else {
+                        acc.accumulate_batch(requests, &batch, &mut ctx)?;
+                    }
+                    program.publish_extrema(acc);
+                    Ok(())
                 };
-                acc.accumulate_batch(requests, &batch, &mut ctx)?;
-                program.publish_extrema(acc);
+                if let Some(serial) = &d.serial {
+                    accumulate(&mut serial.lock())?;
+                } else {
+                    // Reserve the batch when it first has rows. At the end a zero
+                    // sequence then proves that even undrained seats are empty.
+                    let (_, acc) = match &mut seat.0 {
+                        Some(state) => state,
+                        slot => slot.insert((
+                            d.sequence.fetch_add(1, Relaxed),
+                            AccumulatorSet::try_new(requests)?,
+                        )),
+                    };
+                    accumulate(acc)?;
+                }
             }
             Output::Aggregate { keys, requests, .. } => {
                 let started = now();
+                let bins = self.strip(index).bins.get();
+                #[cfg(test)]
+                if bins.is_some() && super::tests::DROP_HISTOGRAM.take() {
+                    histogram = None;
+                }
                 let array = if let Some(counts) = histogram
                     && let Some(partial) = crate::kernel::group_by::count_partial(
-                        &batch, &keys[0], requests, &counts, &mut ctx,
+                        &batch,
+                        &keys[0],
+                        requests,
+                        &counts,
+                        bins.map(|(_, filter)| filter),
+                        &mut ctx,
                     )? {
                     partial
                 } else {
+                    // If evaluating the key changed its encoding, the batch
+                    // still contains the original rows. Apply the exact test.
+                    let selected;
+                    let batch = if let Some((id, _)) = bins {
+                        let test = program.query.conditions.get(*id);
+                        let mask = test.filter(&batch, &mut ctx)?;
+                        Event::values_tested.add(batch.len() as u64);
+                        selected = batch.filter(mask)?;
+                        &selected
+                    } else {
+                        &batch
+                    };
                     match d.grouping.partials_with(
-                        &batch,
+                        batch,
                         keys,
-                        requests,
+                        (requests, program.plan.rows()),
                         &mut seat.1,
                         &mut ctx,
                         &mut values,
@@ -176,8 +208,10 @@ impl File {
                 if let Some(groups) = &program.query.groups {
                     groups.observe(&array, &mut ctx)?;
                 }
-                d.grouping
-                    .observe_morsel(batch.len() as u64, array.len() as u64);
+                if let Some((_, filter)) = bins {
+                    assembled = filter.rows;
+                }
+                d.grouping.observe_morsel(assembled, array.len() as u64);
                 d.records.group(array.len(), elapsed);
                 emitted = array.len() as u64;
                 d.enqueue(
@@ -254,7 +288,7 @@ impl File {
             }
         }
         let elapsed = now().saturating_sub(begin);
-        program.rates[&Work(Goal::Groups)].assembled(rows.len(), emitted, elapsed);
+        program.rates[&Work(Goal::Groups)].assembled(assembled, emitted, elapsed);
         d.records.handoff(elapsed);
         Ok(true)
     }

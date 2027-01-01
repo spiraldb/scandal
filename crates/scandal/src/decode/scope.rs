@@ -314,7 +314,7 @@ impl<W> Scope<W> {
         if object.revision.is_empty() {
             return None;
         }
-        Some((object, recipe))
+        Some((object, recipe.clone()))
     }
 
     /// A miss names the scope that owns the cell's inputs.
@@ -326,7 +326,7 @@ impl<W> Scope<W> {
         let owner = owner.unwrap_or(self);
         let slot = match found {
             Some(slot) if slot.1.get().is_some() => slot,
-            other => super::reuse(self.store.as_ref().zip(self.key(cell)), || {
+            other => super::reuse(self.store.as_ref().zip(self.key(cell).as_ref()), || {
                 other.unwrap_or_else(|| self.intern(cell.clone()))
             })
             .ok_or(owner)?,
@@ -341,7 +341,7 @@ impl<W> Scope<W> {
     fn id(&self, cell: &Arc<dyn AnyCell>) -> Id {
         if let Some((number, recipe)) = cell.recipe() {
             let source = self.names.source(number);
-            Id::Physical(source, recipe)
+            Id::Physical(source, recipe.clone())
         } else {
             Id::Local(Arc::as_ptr(cell).cast::<()>() as usize)
         }
@@ -364,28 +364,35 @@ impl<W> Scope<W> {
     }
 
     pub(crate) fn intern(&self, cell: Arc<dyn AnyCell>) -> Arc<Shared> {
-        let id = self.id(&cell);
-        let owner = match id {
+        self.acquire(&cell).1
+    }
+
+    // Find or publish the slot in one visit. Physical cells share the root
+    // map but always resolve their numbered inputs in the caller's scope.
+    pub(super) fn acquire(&self, cell: &Arc<dyn AnyCell>) -> (&Self, Arc<Shared>, bool) {
+        let id = self.id(cell);
+        let slots = match id {
             Id::Physical(..) => self.root(),
             Id::Local(_) => {
-                if let Some((_, slot)) = self.above.as_ref().and_then(|a| a.local(&id)) {
-                    return slot;
+                if let Some((owner, slot)) = self.above.as_ref().and_then(|a| a.local(&id)) {
+                    return (owner, slot, false);
                 }
                 self
             }
         };
-        let mut made = lock(owner.slots(&id));
+        let mut made = lock(slots.slots(&id));
         if made.len() == made.capacity() {
             made.retain(|_, v| v.strong_count() > 0);
             let live = made.len();
             made.reserve(live);
         }
         let entry = made.entry(id).or_default();
-        entry.upgrade().unwrap_or_else(|| {
-            let shared = Arc::new((cell, Slot::new(0..0)));
-            *entry = Arc::downgrade(&shared);
-            shared
-        })
+        if let Some(slot) = entry.upgrade() {
+            return (self, slot, false);
+        }
+        let shared = Arc::new((Arc::clone(cell), Slot::new(0..0)));
+        *entry = Arc::downgrade(&shared);
+        (self, shared, true)
     }
 
     pub(crate) fn share(&self, cells: Vec<Arc<dyn AnyCell>>) -> Vec<Arc<Shared>> {
@@ -552,8 +559,9 @@ fn distinct_handles_share_ranges_and_decodes_only_with_a_revision() {
                 offset: 0,
                 len: 10,
             };
-            let cell = crate::plan::Cell::read(span, |_| Ok(crate::plan::Step::Ready(1u32, 0)))
-                .keyed::<()>(object, 10, 0);
+            let cell = crate::plan::Cell::keyed_range(span, (), |_, _| {
+                Ok(crate::plan::Step::Ready(1u32, 0))
+            });
             (scope.bind(span), scope.intern(cell.erase()))
         };
         let (a, x) = get(0);
@@ -649,9 +657,7 @@ mod tests {
             offset: 1,
             len: 1,
         };
-        let cell = Cell::read(span, |_| Ok(Step::Ready(42usize, 1)))
-            .keyed_range::<()>(span, 0)
-            .erase();
+        let cell = Cell::keyed_range(span, (), |_, _| Ok(Step::Ready(42usize, 1))).erase();
         let key = scope.key(&cell).unwrap();
         store.insert(key.clone(), Arc::new(42usize), 600, 1., None);
         let mut spans = vec![];

@@ -627,13 +627,10 @@ impl ExecutionPlan for ScandalExec {
         &self,
         order: &[PhysicalSortExpr],
     ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
-        // The hook can remove a global sort. Per-partition ordering alone
-        // still needs a merge, which DataFusion plans from the properties.
-        if self.partitions() == 1
-            && self
-                .properties
-                .eq_properties
-                .ordering_satisfy(order.iter().cloned())?
+        if self
+            .properties
+            .eq_properties
+            .ordering_satisfy(order.iter().cloned())?
         {
             Ok(SortOrderPushdownResult::Exact {
                 inner: Arc::new(self.fresh()),

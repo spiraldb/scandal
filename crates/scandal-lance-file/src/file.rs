@@ -225,10 +225,7 @@ fn footer<T: Send + Sync + 'static>(
     let session = session.clone();
     let object = tail.object;
     let len = tail.offset + u64::from(tail.len);
-    let parsed = Cell::read((tail, Vec::<Span>::new()), move |inputs| {
-        parse(object, len, inputs)
-    })
-    .keyed::<Parsed>(object, len, 0);
+    let parsed = Cell::keyed(tail, len, |inputs, &len, _| parse(0, len, inputs));
     Cell::read(parsed, move |parsed| {
         let file = Arc::new(File {
             object,
@@ -312,7 +309,7 @@ impl File {
             .get(&root.id)
             .ok_or_else(|| vortex_err!("no Lance column {name}"))?;
         let (file, typed) = (Arc::clone(self), dtype.clone());
-        let refine = Cell::read(self.metadata_cell(field, column)?, move |info| {
+        let refine = Cell::read(self.metadata_cell(column)?, move |info| {
             let field = Field::new(
                 "",
                 file.arrow.field(field).data_type().clone(),
@@ -363,7 +360,7 @@ impl File {
             }
             return Ok(None);
         };
-        let (root, field) = file
+        let (_, field) = file
             .leaves
             .get(column)
             .ok_or_else(|| vortex_err!("missing Lance leaf {column}"))?;
@@ -388,36 +385,31 @@ impl File {
                 dtype: stored.with_nullability(ty.nullability()),
                 session: file.session.clone(),
             },
-            metadata: file.metadata_cell(*root, column)?,
+            metadata: file.metadata_cell(column)?,
             sizes: Vec::new(),
         }))
     }
 
-    fn metadata_cell(
-        self: &Arc<Self>,
-        field: usize,
-        column: usize,
-    ) -> VortexResult<Cell<Arc<ColumnInfo>>> {
+    fn metadata_cell(&self, column: usize) -> VortexResult<Cell<Arc<ColumnInfo>>> {
         let range = self
             .metadata
             .get(column)
             .ok_or_else(|| vortex_err!("missing Lance column {column}"))?;
         let span = span(self.object, range.clone())?;
-        let file = Arc::clone(self);
-        Ok(Cell::read(span, move |input| {
+        let version = self.version.to_embedded_footer_numbers();
+        Ok(Cell::keyed_range(span, version, |message, &version| {
             Ok(Step::Ready(
-                file.column(field, column, input.clone().into_bytes())?,
-                4 * input.len(),
+                Self::column(version, message)?,
+                4 * message.len(),
             ))
-        })
-        .keyed_range::<ColumnInfo>(span, column))
+        }))
     }
 
     /// Lance's parser of column metadata only takes whole files, so this wraps one message in a file
     /// without data. The offsets in it are still those of the real file.
-    fn column(&self, field: usize, column: usize, message: Bytes) -> VortexResult<Arc<ColumnInfo>> {
+    fn column((major, minor): (u16, u16), message: &[u8]) -> VortexResult<Arc<ColumnInfo>> {
         let mut file = BytesMut::with_capacity(message.len() + 64);
-        file.extend_from_slice(&message);
+        file.extend_from_slice(message);
         let offsets = file.len() as u64;
         file.put_u64_le(0);
         file.put_u64_le(offsets);
@@ -427,19 +419,16 @@ impl File {
             .for_each(|at| file.put_u64_le(at));
         file.put_u32_le(0);
         file.put_u32_le(1);
-        let (major, minor) = self.version.to_embedded_footer_numbers();
         file.put_u16_le(major);
         file.put_u16_le(minor);
         file.extend_from_slice(MAGIC);
-        let schema = Schema {
-            fields: vec![self.schema.fields[field].clone()],
-            metadata: Default::default(),
-        };
-        let batch = EncodedBatch::try_from_mini_lance(file.freeze(), &schema).map_err(external)?;
+        // Only the projection uses the schema. The page table depends on the version and message.
+        let batch = EncodedBatch::try_from_mini_lance(file.freeze(), &Schema::default())
+            .map_err(external)?;
         batch
             .page_table
             .into_iter()
             .next()
-            .ok_or_else(|| vortex_err!("no metadata for Lance column {column}"))
+            .ok_or_else(|| vortex_err!("no metadata for Lance column"))
     }
 }

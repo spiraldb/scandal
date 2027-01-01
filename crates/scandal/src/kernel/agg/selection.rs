@@ -10,7 +10,10 @@ impl AggRequest {
     pub(crate) fn conditional(&self) -> Option<(&BoundExpression, &BoundExpression, bool)> {
         let expr = self.input()?;
         let case = expr.as_opt::<CaseWhen>()?;
-        if case.num_when_then_pairs != 1 || self.is_floating_sum() || is_dynamic(expr) {
+        if case.num_when_then_pairs != 1
+            || self.is_floating_sum() && !self.allows_float_reassociation()
+            || is_dynamic(expr)
+        {
             return None;
         }
         let zero = match case.has_else.then(|| expr.child(2)) {

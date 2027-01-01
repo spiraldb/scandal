@@ -1,10 +1,13 @@
 //! From the end of a file to its plan.
 
-mod compact;
+pub(crate) mod compact;
 mod groups;
 mod index;
+#[cfg(test)]
+mod tests;
 
-use scandal::condition::ZoneTable;
+use arc_swap::ArcSwapWeak;
+use std::any::Any;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 use vortex_buffer::ByteBuffer;
@@ -12,9 +15,11 @@ use vortex_buffer::ByteBuffer;
 use crate::ParquetSchemaMap;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::{ColumnChunkMetaData, FooterTail, ParquetMetaData, RowGroupMetaData};
+use scandal::condition::ZoneTable;
 use scandal::plan::{Cell, Plan, Span, Step};
-use vortex_error::{VortexResult, vortex_err};
-use vortex_session::VortexSession;
+use vortex_array::memory::MemorySessionExt;
+use vortex_error::{VortexExpect, VortexResult, vortex_err};
+use vortex_session::{SessionExt, SessionVar, VortexSession};
 
 use crate::file::File;
 
@@ -23,19 +28,132 @@ pub(crate) struct Footer {
     pub object: u32,
     pub len: u64,
     pub parsed: Arc<Parsed>,
-    fallback: OnceLock<VortexResult<ParquetMetaData>>,
-    columns: Vec<OnceLock<VortexResult<index::Column>>>,
     pub session: VortexSession,
+    pub dtype: vortex_array::dtype::DType,
+    pub schema: Arc<ParquetSchemaMap>,
+}
+
+type Zones = Arc<[OnceLock<Cell<ZoneTable>>]>;
+
+struct Trailer {
+    parsed: Arc<Parsed>,
+    payload: Option<(u64, ByteBuffer)>,
+    zones: OnceLock<Zones>,
 }
 
 pub(crate) struct Parsed {
     pub index: Option<index::Index>,
     pub metadata: Arc<ParquetMetaData>,
-    pub schema: ParquetSchemaMap,
-    pub zones: Arc<[OnceLock<Arc<ZoneTable>>]>,
-    payload: Option<(u64, ByteBuffer)>,
+    schema: OnceLock<VortexResult<Arc<ParquetSchemaMap>>>,
+    pub groups: Arc<[usize]>,
+    pub row_ends: Arc<[u64]>,
+    fallback: OnceLock<VortexResult<ParquetMetaData>>,
+    columns: Vec<OnceLock<VortexResult<index::Column>>>,
     metadata_start: u64,
     boundaries: OnceLock<Option<Vec<u64>>>,
+}
+
+// Borrow only from an indexed footer still held by the engine.
+#[derive(Debug, Default)]
+struct Peer {
+    footer: ArcSwapWeak<Parsed>,
+    statistics: OnceLock<VortexSession>,
+}
+
+impl SessionVar for Peer {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+impl Peer {
+    fn borrow(&self) -> Option<Arc<Parsed>> {
+        self.footer.load().upgrade()
+    }
+
+    fn bind<'a>(&self, parsed: &'a Arc<Parsed>) -> VortexResult<&'a Arc<ParquetSchemaMap>> {
+        let schema = parsed
+            .schema
+            .get_or_init(|| {
+                let file = parsed.metadata.file_metadata();
+                if let Some(peer) = self.borrow()
+                    && std::ptr::eq(
+                        file.schema_descr(),
+                        peer.metadata.file_metadata().schema_descr(),
+                    )
+                    && file.key_value_metadata()
+                        == peer.metadata.file_metadata().key_value_metadata()
+                {
+                    return Ok(peer.schema().for_writer(&parsed.metadata));
+                }
+                ParquetSchemaMap::try_new(&parsed.metadata, ArrowReaderOptions::new()).map(Arc::new)
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        if parsed.index.is_some()
+            && schema.plain()
+            && !self
+                .borrow()
+                .is_some_and(|p| Arc::ptr_eq(p.schema().arrow_schema(), schema.arrow_schema()))
+        {
+            self.footer.store(Arc::downgrade(parsed));
+        }
+        Ok(schema)
+    }
+}
+
+impl Parsed {
+    fn schema(&self) -> &Arc<ParquetSchemaMap> {
+        self.schema
+            .get()
+            .and_then(|result| result.as_ref().ok())
+            .vortex_expect("published schema")
+    }
+
+    fn new(
+        metadata: ParquetMetaData,
+        index: Option<index::Index>,
+        metadata_start: u64,
+    ) -> VortexResult<Arc<Self>> {
+        let file = metadata.file_metadata();
+        let mut groups = vec![];
+        let mut row_ends = vec![];
+        let mut rows = 0;
+        let count = index
+            .as_ref()
+            .map_or_else(|| metadata.num_row_groups(), |i| i.rows.len());
+        for ordinal in 0..count {
+            let n = u64::try_from(match &index {
+                Some(index) => index.rows[ordinal],
+                None => metadata.row_group(ordinal).num_rows(),
+            })
+            .map_err(|_| vortex_err!("negative Parquet row count"))?;
+            if n > 0 {
+                rows += n;
+                row_ends.push(rows);
+                groups.push(ordinal);
+            }
+        }
+        let parsed = Arc::new(Parsed {
+            columns: index
+                .iter()
+                .flat_map(|_| file.schema_descr().columns())
+                .map(|_| OnceLock::new())
+                .collect(),
+            metadata: Arc::new(metadata),
+            index,
+            schema: OnceLock::new(),
+            groups: groups.into(),
+            row_ends: row_ends.into(),
+            fallback: OnceLock::new(),
+            metadata_start,
+            boundaries: OnceLock::new(),
+        });
+        Ok(parsed)
+    }
 }
 
 impl std::ops::Deref for Footer {
@@ -46,6 +164,31 @@ impl std::ops::Deref for Footer {
 }
 
 impl Footer {
+    // Only fields with a session-independent Arrow interpretation share
+    // statistics. Their converter needs storage, never the host runtime.
+    pub fn statistics(self: &Arc<Self>) -> Arc<Self> {
+        if !self.schema.plain() {
+            return Arc::clone(self);
+        }
+        Arc::new(Self {
+            object: 0,
+            len: self.len,
+            parsed: Arc::clone(&self.parsed),
+            dtype: self.dtype.clone(),
+            schema: Arc::clone(&self.schema),
+            session: self
+                .session
+                .get::<Peer>()
+                .statistics
+                .get_or_init(|| {
+                    let session = VortexSession::empty().with_allocator(self.session.allocator());
+                    scandal::session::register_scan_plugins(&session);
+                    session
+                })
+                .clone(),
+        })
+    }
+
     pub fn projected(&self, leaf: usize) -> usize {
         if self.index.is_some() { 0 } else { leaf }
     }
@@ -64,10 +207,6 @@ impl Footer {
 
     pub fn column(&self, group: usize, leaf: usize) -> VortexResult<&ColumnChunkMetaData> {
         Ok(self.group(group, leaf)?.column(self.projected(leaf)))
-    }
-
-    pub fn ordinal(&self, group: usize, leaf: usize) -> usize {
-        group * self.metadata.file_metadata().schema_descr().num_columns() + leaf
     }
 
     /// A filter without a length ends no later than the next physical section.
@@ -175,76 +314,76 @@ fn open_file(
     let len = tail.offset + u64::from(tail.len);
     crate::pages::vortex_page::initialize_session(session);
     let session = session.clone();
-    let decode = session.clone();
-    let parsed = Cell::read((tail, None::<Span>), move |(last, prefix)| {
-        let start = len - last.len() as u64;
-        let end = last
-            .len()
-            .checked_sub(8)
-            .ok_or_else(|| vortex_err!("short Parquet trailer"))?;
-        let trailer = FooterTail::try_from(&last[end..]).map_err(|e| vortex_err!("{e}"))?;
-        if trailer.is_encrypted_footer() {
-            return Err(vortex_err!("encrypted Parquet footer"));
-        }
-        let size = trailer.metadata_length();
-        let bytes: ByteBuffer = if let Some(rest) = prefix {
-            [&rest[..], &last[..end]].concat().into()
-        } else if size <= end {
-            last.slice_unaligned(end - size..end)
-        } else {
-            let missing = u32::try_from(size - end)?;
-            let offset = start
-                .checked_sub(u64::from(missing))
-                .ok_or_else(|| vortex_err!("short Parquet file"))?;
-            return Ok(Step::More(Span {
-                object,
-                offset,
-                len: missing,
-            }));
-        };
-        let (metadata, index) = match groups::decode(&bytes, full) {
-            Some(parsed) => parsed,
-            None => (
-                groups::legacy(&bytes).map_err(|e| vortex_err!("{e}"))?,
-                None,
-            ),
-        };
-        let metadata = Arc::new(metadata);
-        // Only bytes before the Thrift metadata can serve subsequent reads.
-        let payload = end.saturating_sub(size);
-        let weight =
-            metadata.memory_size() + payload + index.as_ref().map_or(0, index::Index::weight);
-        let schema = ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &decode)?;
-        Ok(Step::Ready(
-            Parsed {
-                zones: vec![OnceLock::new(); schema.arrow_schema().fields().len()].into(),
-                metadata,
-                index,
-                schema,
-                metadata_start: len - 8 - size as u64,
-                boundaries: OnceLock::new(),
-                payload: (payload > 0).then(|| (start, last.slice_unaligned(..payload))),
-            },
-            weight,
-        ))
-    })
-    .keyed::<Parsed>(object, len, usize::from(full));
-    Cell::read(parsed, move |parsed| {
+    let parsed = Cell::keyed(
+        tail,
+        (len, full),
+        |(last, mut inputs), &(len, full), intern| {
+            let prefix = inputs.next();
+            let start = len - last.len() as u64;
+            let end = last
+                .len()
+                .checked_sub(8)
+                .ok_or_else(|| vortex_err!("short Parquet trailer"))?;
+            let trailer = FooterTail::try_from(&last[end..]).map_err(|e| vortex_err!("{e}"))?;
+            if trailer.is_encrypted_footer() {
+                return Err(vortex_err!("encrypted Parquet footer"));
+            }
+            let size = trailer.metadata_length();
+            let bytes: ByteBuffer = if let Some(rest) = prefix {
+                [&rest[..], &last[..end]].concat().into()
+            } else if size <= end {
+                last.slice_unaligned(end - size..end)
+            } else {
+                let missing = u32::try_from(size - end)?;
+                let offset = start
+                    .checked_sub(u64::from(missing))
+                    .ok_or_else(|| vortex_err!("short Parquet file"))?;
+                return Ok(Step::More(vec![Span {
+                    object: 0,
+                    offset,
+                    len: missing,
+                }]));
+            };
+            let payload = end.saturating_sub(size);
+            let (metadata, index) = match groups::decode(&bytes, full, &intern) {
+                Some(parsed) => parsed,
+                None => (
+                    groups::legacy(&bytes).map_err(|e| vortex_err!("{e}"))?,
+                    None,
+                ),
+            };
+            let weight =
+                metadata.memory_size() + payload + index.as_ref().map_or(0, index::Index::weight);
+            Ok(Step::Ready(
+                Trailer {
+                    parsed: Parsed::new(metadata, index, len - 8 - size as u64)?,
+                    payload: (payload > 0).then(|| (start, last.slice_unaligned(..payload))),
+                    zones: OnceLock::new(),
+                },
+                weight,
+            ))
+        },
+    );
+    Cell::read(parsed, move |trailer| {
+        let parsed = &trailer.parsed;
+        let schema = session.get::<Peer>().bind(parsed)?;
         let footer = Footer {
+            dtype: schema.vortex_dtype(&session)?,
+            schema: Arc::clone(schema),
             object,
             len,
-            parsed: Arc::clone(&parsed),
-            fallback: OnceLock::new(),
-            columns: parsed
-                .index
-                .iter()
-                .flat_map(|_| parsed.metadata.file_metadata().schema_descr().columns())
-                .map(|_| OnceLock::new())
-                .collect(),
+            parsed: Arc::clone(parsed),
             session: session.clone(),
         };
-        let mut plan = bind(File::new(Arc::new(footer), leaves.as_deref())?)?;
-        if let Some((start, bytes)) = &parsed.payload {
+        let make =
+            || -> Zones { vec![OnceLock::new(); schema.arrow_schema().fields().len()].into() };
+        let zones = if schema.plain() {
+            Arc::clone(trailer.zones.get_or_init(make))
+        } else {
+            make()
+        };
+        let mut plan = bind(File::new(Arc::new(footer), leaves.as_deref(), zones)?)?;
+        if let Some((start, bytes)) = &trailer.payload {
             plan = plan.holding_bytes(object, *start, bytes.clone());
         }
         Ok(Step::Ready(Arc::new(plan), 0))

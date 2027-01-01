@@ -54,8 +54,9 @@ pub unsafe extern "C" fn scandal_query_measure(
                     .return_dtype()
                     .ok_or_else(|| vortex_err!("missing final dtype"))?,
             )?;
-            let permits_reordered = measure.permits_reordered_partials();
             let floating_sum = measure.is_floating_sum();
+            // Inspection reports the function's permission before host acceptance.
+            let permits_reordered = !floating_sum && measure.permits_reordered_partials();
             query.dtype(plan.plan.dtype())?;
             out.write(scandal_measure_info {
                 partial_dtype: owned(partial),

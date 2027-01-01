@@ -24,11 +24,12 @@ use vortex_error::{VortexResult, vortex_ensure};
 use crate::external;
 use crate::nested::Parts;
 use crate::page::{Pages, check_flat};
+use crate::values::Stored;
 use crate::values::{array, levels, raw_levels};
 use vortex_array::scalar::Scalar;
 
 /// The value buffers of an array with this one value, which come after the number and the length of each.
-fn stored(pages: &Pages, mut bytes: Bytes) -> VortexResult<ArrayRef> {
+pub(crate) fn stored(mut bytes: Bytes) -> VortexResult<DataBlock> {
     vortex_ensure!(bytes.len() >= 4, "a truncated Lance value");
     let count = bytes.get_u32_le() as usize;
     vortex_ensure!(
@@ -42,7 +43,7 @@ fn stored(pages: &Pages, mut bytes: Bytes) -> VortexResult<ArrayRef> {
     );
     let first = bytes.split_to(sizes[0]);
     if count == 1 {
-        return value(pages, first);
+        return Ok(value(first));
     }
     let block = VariableWidthBlock {
         data: LanceBuffer::from_bytes(bytes, 1),
@@ -51,16 +52,10 @@ fn stored(pages: &Pages, mut bytes: Bytes) -> VortexResult<ArrayRef> {
         num_values: 1,
         block_info: BlockInfo::new(),
     };
-    array(
-        DataBlock::VariableWidth(block),
-        &pages.field,
-        1,
-        None,
-        &pages.session,
-    )
+    Ok(DataBlock::VariableWidth(block))
 }
 
-fn value(pages: &Pages, bytes: Bytes) -> VortexResult<ArrayRef> {
+fn value(bytes: Bytes) -> DataBlock {
     let bits_per_value = 8 * bytes.len() as u64;
     let block = FixedWidthDataBlock {
         data: LanceBuffer::from_bytes(bytes, 16),
@@ -68,13 +63,7 @@ fn value(pages: &Pages, bytes: Bytes) -> VortexResult<ArrayRef> {
         num_values: 1,
         block_info: BlockInfo::new(),
     };
-    array(
-        DataBlock::FixedWidth(block),
-        &pages.field,
-        1,
-        None,
-        &pages.session,
-    )
+    DataBlock::FixedWidth(block)
 }
 
 fn read(
@@ -207,25 +196,19 @@ fn scalar(
         Some(bytes) => {
             let of = pages.clone();
             Some(Cell::read(Cell::ready(bytes.clone()), move |bytes| {
-                let value = value(&of, bytes.as_ref().clone())?;
+                let value = array(
+                    value(bytes.as_ref().clone()),
+                    &of.field,
+                    1,
+                    None,
+                    &of.session,
+                )?;
                 let weight =
                     usize::try_from(value.nbytes()).vortex_expect("buffer fits the address space");
                 Ok(Step::Ready(value, weight))
             }))
         }
-        None if away => {
-            let of = pages.clone();
-            let span = pages.buffer(page, 0)?;
-            Some(
-                Cell::read(span, move |data| {
-                    let value = stored(&of, of.resident(data))?;
-                    let weight = usize::try_from(value.nbytes())
-                        .vortex_expect("buffer fits the address space");
-                    Ok(Step::Ready(value, weight))
-                })
-                .keyed_range::<ConstantLayout>(span, usize::from(pages.dtype.is_nullable())),
-            )
-        }
+        None if away => Some(pages.stored(pages.buffer(page, 0)?, Stored::Constant)),
         None => None,
     };
     Ok((value, away))

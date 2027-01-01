@@ -1,65 +1,96 @@
-# One price for every decision
+# Cost model
 
-A table scan chooses repeatedly among unlike actions: which `WHERE` condition to test first, and whether to read a Bloom filter or dictionary before touching column data. Fixed byte or selectivity thresholds fit one device and cannot compare a Bloom filter with a dictionary or another column. ScanDAL, a library that reads tables for query engines and other host programs, prices each step in expected nanoseconds of remaining scan time from measured storage speed, CPU rates and selectivities.
+Every scheduling decision comes down to which condition runs first and what is worth reading. Row selectivity alone cannot answer either: testing rows and assembling output scale with surviving rows, whereas reading and decoding a column pay for whole pages whether one row survives or twenty thousand.
 
-## Sharing a round trip
+ScanDAL prices each choice in expected nanoseconds added or saved. A wrong estimate costs time and never changes the result: required conditions still run wherever no fact settled them, while advisory [runtime filters](runtime-filters.md) may be skipped because the host rechecks surviving rows.
 
-ScanDAL divides each file into *stretches*, ranges of rows filtered together ([I/O scheduling](io.md)). A step's cost has three parts: transfer *work* for unread bytes, *cpu* time divided among the *a* active *workers*, and a share of one round-trip *delay*. Here workers are the threads the host lends to the scan, *cpu* includes per-read handling, and *a* is the smaller of the worker count and the estimated remaining stretches *s*. Bytes already in memory cost nothing to transfer. Independent reads in one step share one *delay* while adding their transfer bytes and read counts.
+## Ordering conditions
 
-For *slots* new reads at an estimated *d* parallel reads on the storage, a step costs
-
-```text
-cost  =  work  +  cpu / a  +  delay · max(1 / s, slots / d)
-```
-
-The last term measures how much of a round trip other work can hide. When one stretch remains (*s* = 1), a new read pays the full round trip. When many remain, *slots* new reads hold *slots* / *d* of the storage's parallel capacity and pay at least that share.
-
-On a local disk, *delay* is small and transfer and CPU dominate. On object storage, a round trip dominates a point lookup or the tail of a scan. The more stretches remain, the smaller its share, down to *slots* / *d*.
-
-## Ordering filters
-
-Hellerstein and Stonebraker [1] order independent predicates in a row-at-a-time scan by increasing `(selectivity − 1) / cost`, putting the lowest cost per removed row first. Columnar scans differ because a condition's work splits in two. Columns decode in *pages*, the smallest independently decodable pieces (Parquet's term; other formats have their own). In the model, we charge for page reads, waits and decoding whenever any row in the stretch survives, so earlier conditions spare them only by clearing the whole stretch, with probability *r*. Evaluating a condition and building output rows scale with surviving rows, shrinking with the fraction removed, *c*.
-
-A scattered condition removes rows without clearing stretches, leaving later page reads intact. A clustered condition can clear whole stretches and spare both reads and decoding behind it. Columns shared by two conditions, or by a condition and the output, are paid for once. ScanDAL uses both rates to order conditions into a chain before reading the remaining output columns.
-
-Take one 20,000-row stretch of a Parquet table `orders` on object storage with 30 ms latency and 1 GB/s throughput, at *s* = *d* = 10 (3.0 ms wait per new read). Suppose `day` already matches every row, and the query filters `status = 'refunded' AND note LIKE '%chargeback%'` before returning `customer` and `amount` (two 160 KB pages, 6.32 ms of page work and 0.20 ms of row work). Assume `status` (20 KB) takes 3.02 ms of page work and 0.10 ms of row work, while `note` (12 MB) takes 17.00 ms of page work (including 2.00 ms to decode) and 3.00 ms of row work, with *c* = *r* = 0.95.
-
-| Distribution of `status` | `status` then `note` | `note` then `status` | Winner |
-| --- | ---: | ---: | --- |
-| Clustered (*c* = 0.60, *r* = 0.60) | 11.25 ms | 20.29 ms | `status` first |
-| Scattered (*c* = 0.80, *r* = 0.00) | 21.04 ms | 20.47 ms | `note` first |
-
-*Table 1. Expected time to finish one stretch of `orders` under two distributions of `status`.*
-
-When `status` is clustered, clearing 60% of stretches spares 60% of `note`'s 20 ms cost, so the cheap column runs first. When `status` is scattered, it cuts even more rows and beats `note` by more than five to one under Hellerstein and Stonebraker's rule. Yet because it clears no stretches, `note` still pays its 17 ms read and decode on every stretch, so `status` saves only 2.40 ms of evaluation at a cost of 3.12 ms. Running `note` first clears 95% of stretches before `status` is needed, and the order flips.
-
-## Buying optional facts
-
-Before running the next condition, we price the *facts* about stored values we can read early to decide a condition on the stretch. These include Bloom filters, page indexes, sidecar indexes and dictionary pages. Judging a condition against a fact yields one of three verdicts in the [evidence lattice](evidence.md): rows are ruled `out`, proved `in`, or left undecided (`maybe`). We weight each verdict's saving by its probability and compare the sum with the fact's price.
-
-We price each verdict as if it covered the whole stretch. An `out` verdict saves the work up to and including that condition. The condition itself would have skipped later steps. An `in` verdict omits only that condition while later steps still run, saving whatever reads and CPU belonged to it alone. A `maybe` leaves the chain intact, though bytes already fetched, such as a dictionary page, stay in memory and are not paid for again. We try to reserve the fact with the largest positive net saving. Stretches sharing a row-group fact can join an active read. If no fact pays or the reservation fails, we run the next condition.
-
-Optional metadata often covers many stretches: a Parquet Bloom filter or page index can span a row group of fifty 20,000-row stretches, and a shared dictionary can cover a whole file. We divide the fact's cost by the estimated number of remaining stretches it covers, except under a `LIMIT` without an `ORDER BY` or explicit row positions, where later stretches may never be visited. A Bloom filter that loses on one stretch can thus pay for itself across its row group.
-
-## Learning and retrying after bad luck
-
-ScanDAL accumulates outcomes across the scan as conditions and optional facts finish. Conditions evaluated on column data start with a 50% prior for *c* and *r*, favoring cheap columns until observed counts take over. An untried optional fact starts with a 50% rejection rate. While that first trial runs, workers on other files or row groups see zero hits for that kind of fact on that condition and column, preventing a wave of speculative reads.
-
-One unlucky row group can still make a useful Bloom filter look worthless. If its first trial rules out nothing, its observed hit rate falls to zero, and expected-value pricing would never buy it again even if later files hold no matching keys. To limit retry cost, skipped opportunities earn *credit* while trials build quadratic *debt*:
+To price a condition on a [stretch](../reference/glossary.md#stretch "A range of rows in a file that is filtered together."), we track two elimination rates, the share of tested rows it removes (`c`) and the share of stretches it leaves empty (`e`), starting both at `0.5` with a Laplace prior:
 
 ```text
-credit  =  1  +  age · saving / (saving + risk)
-debt    =  (trials + 1)² / (hits + 1)
+c  =  (rejected + 0.5) / (tested + 1)
+e  =  min(c, (cleared + 0.5) / (cleared + nonempty + 1))
 ```
 
-Here *age* counts opportunities for the condition since the last trial, *saving* is the net time a rejection would save, and *risk* is the cost of trying. For a page index or other fact that decides part of a row group, *hits* adds the fraction of previously undecided rows decided in each trial. When ordinary pricing declines the fact with no trial running, positive *saving* and *credit* at least *debt*, we impute hit probability *credit* / (*credit* + *debt*) and buy one trial if its net saving is positive. With no hits, *debt* grows quadratically in trials, spacing retries farther apart. A hit after misses raises the observed rate and discounts future debt. ScanDAL commits to one step per stretch at a time and chooses again when it finishes.
+- `tested` — cumulative rows tested.
+- `rejected` — cumulative rows removed.
+- `nonempty` — trials leaving at least one row.
+- `cleared` — sum of each emptied trial's share of its full stretch.
 
-## Limitations
+Weighting emptied trials by their share of the full stretch prevents clearing one row in a thousand from inflating `e`. A join's advisory filter, which the host would apply anyway, drops the prior once measured because the probe budget below funds retries. Tightening a runtime filter to a new version resets its counters.
 
-Short scans can finish while priors still dominate, so a small file can read an unhelpful Bloom filter or misorder conditions on its opening stretch. Unlike the storage speed estimates in [I/O scheduling](io.md), condition and optional-fact rates keep old observations unless a [runtime filter](runtime-filters.md) from a join or Top-N updates the condition, so mid-table shifts in selectivity move averages slowly, though the retry rule above can still recover a skipped fact. Multiplying survival rates assumes independent conditions, distorting correlated ones such as `country = 'US'` and `currency = 'USD'`. Pricing one step against a fixed chain also ignores that the best order for remaining conditions can differ after `in` versus `maybe`. None of this affects correctness. A wrong price changes which optional work we do and in what order, and rows of the `WHERE` clause that stay `maybe` are always tested exactly.
+Assuming independence, expected time per stretch across ordered conditions is:
 
----
+```text
+T  =  Σ ( Pᵢ · (1 − e₁)⋯(1 − eᵢ₋₁)  +  Rᵢ · (1 − c₁)⋯(1 − cᵢ₋₁) )
+```
 
-[1] J. M. Hellerstein and M. Stonebraker. [Predicate Migration: Optimizing Queries with Expensive Predicates](https://doi.org/10.1145/170035.170078). ACM SIGMOD, 1993.
+- `Pᵢ` — page read and decode time for condition `i`.
+- `Rᵢ` — row test time for condition `i`.
+
+Output delivery is the final term, paying output pages on surviving stretches and assembly on surviving rows. On a shared column, the first condition pays its page cost and later ones see zero.
+
+For two freely reorderable conditions on disjoint columns, condition 1 goes first when:
+
+```text
+e₁·P₂ + c₁·R₂  >  e₂·P₁ + c₂·R₁
+```
+
+In general, we insert each remaining condition before delivery at the legal position minimizing `T`, keeping fallible conditions such as division or checked casts behind their guards. A plain sort cannot replace this: pairwise preferences can cycle when `e ≠ c`, conditions can share columns, and guards restrict legal positions. When every remaining condition is unguarded, reads disjoint columns, and has `e = c`, the rule reduces to [Hellerstein and Stonebraker](https://doi.org/10.1145/170035.170078) and we sort by `(P + R) / c`.
+
+Clustered values, such as dates or bulk loads, push `e` toward `c`. Scattered values keep `e` near zero. Table 1 evaluates the two-condition rule for a cheap condition (`P = 3 ms`, `R = 0`, `c = 0.9`) and a slower one (`P = 5 ms`, `R = 1 ms`, `c = e = 0.8`).
+
+| Passing rows of cheap condition | Cheap `e` | Saved by cheap | Saved by expensive | Runs first |
+| --- | ---: | ---: | ---: | --- |
+| Spread across every stretch | 0.0 | 0.9 ms | 2.4 ms | Expensive |
+| Gathered in one stretch of ten | 0.9 | 5.4 ms | 2.4 ms | Cheap |
+
+*Table 1. How data layout reverses condition order with the same selectivities and costs.*
+
+We compute the order again for every stretch.
+
+## The price of a read
+
+We price a read as transfer time, unhidden round-trip latency, and CPU time divided across effective workers:
+
+```text
+bytes / throughput
+  +  latency × max(1 / spans, new_reads / D)
+  +  CPU_time / W
+```
+
+- `spans` — `max(1, remaining stretches)`, counting open and expected unopened stretches.
+- `new_reads` — fresh physical requests not in memory or in flight.
+- `D` — effective read depth: `∞` before any read completes (`drain == 0`), and `max(1, min(depth, parallel))` once measured ([I/O scheduling](io.md)).
+- `W` — `min(workers, spans)`, effective workers.
+
+The `1 / spans` term amortizes a round trip over remaining stretches. Once throughput is measured, `new_reads / D` charges each fresh request for one storage slot. Before any read completes, `D` is infinite, so `new_reads / D` is zero and a first optional-metadata decision pays only `latency / spans`. With one stretch left, `spans = 1` and `W = 1`, so it pays the full round trip and full CPU time even on eight workers. Latency, throughput, and concurrency come from [completed reads](io.md), CPU time from earlier stretches, and bytes in memory cost nothing.
+
+## Optional facts
+
+A Bloom filter, page index, or separate dictionary is an optional [fact](../reference/glossary.md#fact "Something known about stored values without reading them, such as statistics, a dictionary or a Bloom filter.") fetched only when expected saving exceeds its `price` per covered stretch. Rejecting a stretch skips this condition and everything ordered ahead of it, saving `reject`. Later steps would have been skipped by the condition itself. Proving all rows pass skips only this condition.
+
+A cold fact starts with a `0.5` rejection prior. Afterward, observed rejection and acceptance rates weight those two outcomes. When expected saving falls below `price`, credit and debt schedule probes:
+
+```text
+credit  =  1  +  age × saving / (saving + price)
+debt    =  (tries + 1)² / (successes + 1)
+```
+
+- `saving` — `reject − price`, the net gain on a rejection.
+- `age` — stretches since the last try.
+- `tries` — completed tries.
+- `successes` — sum of settled row shares across prior tries (`1` for a full stretch).
+
+Once `credit >= debt`, we fetch the fact if `p · reject > price`, where `p = credit / (credit + debt)`.
+
+Suppose `price = 1 ms` and `reject = 4 ms`, so `saving = 3 ms`. After `tries = 2` failed tries (`successes = 0`), `debt = 9`. At `age = 10`, `credit = 1 + 10 × 3 / 4 = 8.5 < 9`, so we skip it. At `age = 11`, `credit = 9.25 >= 9`, giving `p = 9.25 / 18.25 ≈ 0.507` and `p · reject = 2.03 ms > 1 ms`, so we probe again.
+
+Because `debt` grows quadratically in `tries`, probes of a useless fact grow with the cube root of stretches scanned: at `price = saving / 3`, five tries in 100 stretches and under sixty in 100,000.
+
+## Limits
+
+Conditions are assumed independent, so overlapping filters overstate the second's saving. Within one condition version, cumulative `c` and `e` adapt slowly when layout shifts mid-scan. Because `e` depends on stretch size, a Parquet stretch starting as a [whole row group](overview.md#limits) rarely empties.
 
 Source: [`price.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/price.rs), [`finish.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/finish.rs), [`decide.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/decide.rs), [`ledger.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/ledger.rs).

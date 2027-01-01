@@ -23,7 +23,6 @@ fn grouped_sum_and_avg_distinguish_empty_from_zero() -> TestResult {
         },
         ScandalAggExpr::AvgPartial {
             expr: get_item("x", root()),
-            non_null: false,
             sum_data_type: DataType::Float64,
         },
     ];

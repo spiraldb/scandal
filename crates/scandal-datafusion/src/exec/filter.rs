@@ -15,6 +15,7 @@ impl ScandalExec {
                 PushedDown::No;
                 result.parent_filters.len()
             ]);
+        // A limit shared across partitions is invisible to ExecutionPlan::fetch.
         if self.limit.is_some()
             || self.skip != 0
             || self.aggregate_rows.is_some()

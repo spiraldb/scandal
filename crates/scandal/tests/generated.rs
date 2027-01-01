@@ -9,7 +9,7 @@ use std::sync::{Arc, LazyLock};
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{BoolArray, PrimitiveArray};
-use vortex_array::dtype::{DType, Nullability, StructFields};
+use vortex_array::dtype::{DType, Nullability, PType, StructFields};
 use vortex_array::{ExecutionCtx, IntoArray};
 
 use scandal::condition::{Advice, InclusiveUpper, Zone, ZoneTable};
@@ -326,7 +326,6 @@ impl Random {
             child
         };
         let s = nested(self.annotate(child, &x), valid);
-        let a = PrimitiveArray::from_iter(k.clone()).into_array();
         // Local handles can overlap across arbitrary pieces of a concat.
         let local = start % 3 != 1;
         let span = Span {
@@ -334,9 +333,13 @@ impl Random {
             offset: if local { 0 } else { start as u64 * 128 },
             len: 64,
         };
-        let ty = a.dtype().clone();
-        let cell =
-            Cell::read(span, move |_| Ok(Step::Ready(a.clone(), 0))).keyed_range::<()>(span, 0);
+        let ty = DType::from(PType::I64);
+        let cell = Cell::keyed_range(span, k.clone(), |_, k| {
+            Ok(Step::Ready(
+                PrimitiveArray::from_iter(k.iter().copied()).into_array(),
+                0,
+            ))
+        });
         let key = Arc::new(ColumnPlan::array(n as u64, ty, cell.clone(), |v| {
             Ok(v.as_ref().clone())
         }));

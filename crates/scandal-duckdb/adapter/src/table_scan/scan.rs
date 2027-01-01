@@ -41,7 +41,7 @@ use crate::native_io::{
     WorkerWaitState,
 };
 use crate::scan_request::FileRows;
-use crate::table_function::{ColumnAggregate, accepts_parallel, bind_output, write_aggregates};
+use crate::table_function::{ColumnAggregate, bind_output, write_aggregates};
 use crate::{BindInput, cpp};
 use vortex::array::memory::MemorySessionExt;
 mod lookup;
@@ -412,9 +412,8 @@ impl Bound {
         };
         let output = if query.emit.is_scalar_aggregate() {
             // DuckDB ANY_VALUE may take any non-null value.
-            let mut merger = PartialMerger::new(query.emit.aggregates(), |r| {
-                accepts_parallel(r) || r.func().is::<First>()
-            })?;
+            let mut merger =
+                PartialMerger::new(query.emit.aggregates(), |r| r.func().is::<First>())?;
             let mut ctx = bind.session.create_execution_ctx();
             if let Some(partial) = query.metadata_partial(&plan, &mut ctx) {
                 if cfg!(any(test, feature = "_test-harness")) {

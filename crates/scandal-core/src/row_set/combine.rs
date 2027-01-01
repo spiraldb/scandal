@@ -1,4 +1,4 @@
-//! Combine disjoint pieces of a selection without expanding a bitmap into runs.
+//! Combine selections while preserving packed bitmaps.
 use smallvec::SmallVec;
 use vortex_buffer::BitBufferMut;
 use vortex_mask::{AllOr, Mask};
@@ -6,6 +6,19 @@ use vortex_mask::{AllOr, Mask};
 use super::{RowSet, RowSetRepr};
 
 impl RowSet {
+    /// Keep untested rows and the hits among tested rows. The caller must
+    /// supply hits drawn from `tested`. The live set may have narrowed since
+    /// testing began, so only an exact match can adopt the result directly.
+    pub fn retain_hits(&self, tested: &Self, hits: Self) -> Self {
+        if hits.len() == tested.len() {
+            self.clone()
+        } else if self == tested {
+            hits
+        } else {
+            self.difference(&tested.difference(&hits))
+        }
+    }
+
     /// Union of selections, optimized for successive pieces of a scan.
     /// Keep packed inputs packed when the gaps also fit in bitmap space.
     pub fn union_all(sets: impl IntoIterator<Item = Self>) -> Self {
@@ -65,6 +78,40 @@ impl RowSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retain_hits_only_removes_tested_misses() {
+        let tested = RowSet::from_range(8..73);
+        let mask = Mask::from_iter((0..65).map(|i| i % 2 == 0));
+        let hits = RowSet::from_mask(8, mask).unwrap();
+        for live in [
+            tested.clone(),
+            RowSet::from_range(9..74), // Equal cardinality, different rows.
+            RowSet::from_range(8..31), // A prefix survived a failure.
+            RowSet::from_range(0..80),
+            RowSet::from_mask(3, Mask::from_iter((0..77).map(|i| i % 3 != 0))).unwrap(),
+        ] {
+            for passed in [RowSet::empty(), hits.clone(), tested.clone()] {
+                let kept = live.retain_hits(&tested, passed.clone());
+                for row in 0..80 {
+                    assert_eq!(
+                        kept.contains(row),
+                        live.contains(row) && (!tested.contains(row) || passed.contains(row))
+                    );
+                }
+            }
+        }
+
+        let kept = tested.retain_hits(&tested, hits.clone());
+        let bitmap = |set: &RowSet| match &set.0 {
+            RowSetRepr::Bitmap {
+                mask: Mask::Values(bits),
+                ..
+            } => std::sync::Arc::as_ptr(bits),
+            _ => panic!("expected a fragmented bitmap"),
+        };
+        assert_eq!(bitmap(&kept), bitmap(&hits));
+    }
 
     #[test]
     fn fragmented_bitmap_union_matches_selected_rows() {

@@ -1,12 +1,12 @@
 //! Parquet split-block Bloom filters and physical literal encodings.
+use crate::footer::compact::{Compact, I32};
 use crate::metadata::{ParquetSchemaMap, pq_err};
 use arrow_schema::DataType;
-use parquet::DecodeResult;
 use parquet::basic::Type as PhysicalType;
-use parquet::bloom_filter::{Sbbf, SbbfPushDecoder};
-use parquet::file::metadata::ColumnChunkMetaData;
-use scandal::condition::MembershipClause;
+use parquet::bloom_filter::Sbbf;
+use scandal::condition::{Membership, MembershipClause};
 use scandal::plan::FieldOrdinal;
+use std::sync::Arc;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 mod scalar;
@@ -14,8 +14,8 @@ mod scalar;
 /// A decoded split-block filter and the physical representation of its keys.
 #[derive(Debug)]
 pub struct ParquetBloom {
-    filter: Sbbf,
-    descriptor: parquet::schema::types::ColumnDescPtr,
+    pub filter: Arc<Option<Sbbf>>,
+    pub descriptor: parquet::schema::types::ColumnDescPtr,
 }
 
 impl ParquetBloom {
@@ -33,12 +33,7 @@ impl ParquetBloom {
         arrow: &arrow_schema::Field,
         leaf: usize,
     ) -> bool {
-        let descriptor = schema
-            .arrow_metadata()
-            .metadata()
-            .file_metadata()
-            .schema_descr()
-            .column(leaf);
+        let descriptor = schema.parquet_schema().column(leaf);
         let mut ty = arrow.data_type();
         while let DataType::Dictionary(_, value) = ty {
             ty = value.as_ref();
@@ -59,35 +54,38 @@ impl ParquetBloom {
             ))
     }
 
-    pub fn decode(bytes: &ByteBuffer, column: &ColumnChunkMetaData) -> VortexResult<Option<Self>> {
-        let filter = if column.bloom_filter_length().is_some() {
-            Sbbf::from_bytes(bytes).map_err(pq_err)?
-        } else {
-            let Some(mut decoder) = SbbfPushDecoder::try_new(column).map_err(pq_err)? else {
-                return Ok(None);
-            };
-            let start = u64::try_from(column.bloom_filter_offset().unwrap_or_default())?;
-            decoder
-                .push_range(
-                    start..start + bytes.len() as u64,
-                    bytes.clone().into_bytes(),
-                )
-                .map_err(pq_err)?;
-            // A missing or unusable filter never triggers a second read.
-            let Ok(DecodeResult::Data(filter)) = decoder.try_decode() else {
-                return Ok(None);
-            };
-            filter
-        };
-        Ok(Some(Self {
-            filter,
-            descriptor: column.column_descr_ptr(),
-        }))
+    pub fn decode(bytes: &ByteBuffer, exact: bool) -> VortexResult<Option<Sbbf>> {
+        if exact {
+            return Sbbf::from_bytes(bytes).map(Some).map_err(pq_err);
+        }
+        // Without a length the read extends to the next section. Trim padding
+        // before parquet-rs validates the complete header and bitset.
+        Ok(Self::payload(bytes).and_then(|payload| Sbbf::from_bytes(payload).ok()))
     }
 
-    pub fn excludes(&self, clause: &MembershipClause) -> bool {
+    fn payload(bytes: &[u8]) -> Option<&[u8]> {
+        let mut input = Compact(bytes);
+        let mut id = 0;
+        let mut size = None;
+        while let Some((field, ty)) = input.field(&mut id)? {
+            if (field, ty) == (1, I32) {
+                size = Some(usize::try_from(input.int()?).ok()?);
+            } else {
+                input.skip(ty)?;
+            }
+        }
+        let header = bytes.len() - input.0.len();
+        bytes.get(..header.checked_add(size?)?)
+    }
+}
+
+impl Membership for ParquetBloom {
+    fn excludes(&self, clause: &MembershipClause) -> bool {
+        let Some(filter) = self.filter.as_ref() else {
+            return false;
+        };
         Self::encode_literals_bytes(&self.descriptor, &clause.literals, clause.float_order)
-            .is_some_and(|keys| Self::all_encoded_absent(&self.filter, &keys))
+            .is_some_and(|keys| Self::all_encoded_absent(filter, &keys))
     }
 }
 

@@ -75,6 +75,7 @@ pub struct HybridRleDecoder;
 #[cfg(test)]
 thread_local! {
     pub(super) static UNPACKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static NARROWED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 enum Run<'a> {
@@ -117,22 +118,31 @@ impl<'a> SelectedCodes<'a> {
     /// Count a contiguous range in physical (non-null) coordinates.
     /// The cursor skips whole runs and touches only intersecting packed blocks.
     pub(super) fn histogram(mut self, rows: Range<usize>, counts: &mut [u64]) -> VortexResult<()> {
-        let mut index = rows.start;
-        while index < rows.end {
-            self.advance(index)?;
-            let end = self.end.min(rows.end);
-            match self.run {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        vortex_ensure!(rows.end <= self.count, "Invalid dictionary index position");
+        // Seek once. Every subsequent run starts exactly where counting stopped.
+        self.advance(rows.start)?;
+        let mut run = self.run;
+        let mut offset = rows.start - self.start;
+        let mut len = self.end - self.start;
+        let mut remaining = self.count - self.start;
+        let mut left = rows.len();
+        loop {
+            let take = (len - offset).min(left);
+            match run {
                 Run::Repeated(code) => {
                     let bin = counts
                         .get_mut(code as usize)
                         .ok_or_else(|| vortex_err!("Dictionary code {code} out of bounds"))?;
-                    *bin += (end - index) as u64;
+                    *bin += take as u64;
                 }
                 Run::Packed(bytes) => {
-                    let first = (index - self.start) / 32;
+                    let first = offset / 32;
                     let stride = self.width * 4;
-                    let mut skip = (index - self.start) % 32;
-                    let mut left = end - index;
+                    let mut skip = offset % 32;
+                    let mut left = take;
                     for bytes in bytes[first * stride..].chunks(stride) {
                         HybridRleDecoder::unpack_block(bytes, self.width, &mut self.block);
                         let take = left.min(32 - skip);
@@ -150,9 +160,14 @@ impl<'a> SelectedCodes<'a> {
                     }
                 }
             }
-            index = end;
+            left -= take;
+            if left == 0 {
+                return Ok(());
+            }
+            remaining -= len;
+            offset = 0;
+            (run, len) = HybridRleDecoder::read_run(&mut self.input, self.width, remaining)?;
         }
-        Ok(())
     }
 
     fn advance(&mut self, index: usize) -> VortexResult<()> {
@@ -363,6 +378,67 @@ impl HybridRleDecoder {
         }
     }
 
+    #[inline]
+    fn fill_run<T: Copy>(
+        output: &mut [MaybeUninit<T>],
+        value: T,
+        n: usize,
+    ) -> &mut [MaybeUninit<T>] {
+        // Explicit writes keep the fixed-width store inline where slice fill
+        // can call out to SpecFill. Later runs overwrite any extra lanes.
+        let lanes = 32 / size_of::<T>();
+        if n <= lanes && output.len() >= lanes {
+            for slot in &mut output[..lanes] {
+                slot.write(value);
+            }
+        } else {
+            output[..n].fill(MaybeUninit::new(value));
+        }
+        &mut output[n..]
+    }
+
+    /// Decode full pages whose declared width fits the destination.
+    pub(super) fn decode_narrow<T: BitPacking + Copy + Default + TryFrom<u32>>(
+        encoded: &[u8],
+        mut output: &mut [MaybeUninit<T>],
+    ) -> Option<()> {
+        let (&width, mut input) = encoded.split_first()?;
+        let width = usize::from(width);
+        debug_assert!(width <= T::BIT_CAPACITY);
+        if width == 0 {
+            output.fill(MaybeUninit::new(T::default()));
+            return Some(());
+        }
+        while !output.is_empty() {
+            let (run, n) = Self::read_run(&mut input, width, output.len()).ok()?;
+            match run {
+                Run::Repeated(value) => {
+                    output = Self::fill_run(output, T::try_from(value).ok()?, n)
+                }
+                Run::Packed(mut bytes) => {
+                    let (head, tail) = output.split_at_mut(n);
+                    let block_bytes = width * T::BATCH_SIZE / 8;
+                    let mut codes = [T::default(); u16::BATCH_SIZE];
+                    for dst in head.chunks_mut(T::BATCH_SIZE) {
+                        // A clipped final group may end partway through a batch.
+                        let mut padded;
+                        let block = if bytes.len() < block_bytes {
+                            padded = [0u8; u16::BATCH_SIZE * size_of::<u16>()];
+                            padded[..bytes.len()].copy_from_slice(bytes);
+                            &padded[..block_bytes]
+                        } else {
+                            bytes.split_off(..block_bytes)?
+                        };
+                        T::unpack_batch(block, &mut codes, width);
+                        dst.write_copy_of_slice(&codes[..dst.len()]);
+                    }
+                    output = tail;
+                }
+            }
+        }
+        Some(())
+    }
+
     fn decode_u32_into(
         mut input: &[u8],
         width: usize,
@@ -377,15 +453,7 @@ impl HybridRleDecoder {
             let packed = match run {
                 Run::Repeated(value) => {
                     max_code = max_code.max(value);
-                    // One vector store for short runs. The next run writes
-                    // over any extra lanes before exposing the output.
-                    const LANES: usize = 256 / u32::BITS as usize;
-                    if n <= LANES && output.len() >= LANES {
-                        output[..LANES].fill(MaybeUninit::new(value));
-                    } else {
-                        output[..n].fill(MaybeUninit::new(value));
-                    }
-                    output = &mut output[n..];
+                    output = Self::fill_run(output, value, n);
                     continue;
                 }
                 Run::Packed(bytes) => bytes,

@@ -153,9 +153,10 @@ fn by_one_key(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<StructArray> {
     let batch = one_key(input)?;
-    let key = get_item("k0", root()).bind(batch.dtype())?;
-    let out =
-        eval_grouped_partials(&batch, &[key], reqs, scratch, ctx)?.execute::<StructArray>(ctx)?;
+    // Exercise the accumulator for one complete run starting at zero.
+    let key = batch.as_::<Struct>().unmasked_field(0).clone();
+    let out = adaptive::emit_runs(&batch, &[key], reqs, scratch, vec![0], ctx)?
+        .execute::<StructArray>(ctx)?;
     for (i, req) in reqs.iter().enumerate() {
         let mut oracle = req.func().accumulator(input.dtype())?;
         oracle.accumulate(input, ctx)?;
@@ -335,7 +336,7 @@ fn dictionary_group_cost() -> VortexResult<()> {
 }
 
 #[test]
-fn widened_means_match_float_lanes_on_plain_and_encoded_input() -> VortexResult<()> {
+fn widened_means_are_exact_on_plain_and_encoded_input() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(VortexSession::empty());
     let mut scratch = GroupScratch::default();
     let opts = NumericalAggregateOpts::default();
@@ -353,7 +354,8 @@ fn widened_means_match_float_lanes_on_plain_and_encoded_input() -> VortexResult<
         let key = get_item("k", root()).bind(batch.dtype())?;
         let dtype = DType::Primitive(PType::F64, Nullability::NonNullable);
         let value = vortex_expr::cast(col("v"), dtype).bind(batch.dtype())?;
-        let req = AggRequest::expr(value, Mean::combined().bind(PairOptions(opts, opts)));
+        let req = AggRequest::expr(value, Mean::combined().bind(PairOptions(opts, opts)))
+            .with_float_reassociation();
         let out = eval_grouped_partials(&batch, &[key], &[req], &mut scratch, &mut ctx)?
             .execute::<StructArray>(&mut ctx)?;
         let avg = out

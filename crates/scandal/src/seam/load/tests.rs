@@ -1,3 +1,4 @@
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
@@ -129,8 +130,7 @@ fn a_slow_read_holds_up_neither_the_others_nor_the_order() -> VortexResult<()> {
 fn required_failures_keep_the_kind_source_and_cause() {
     let session = new_scan_session();
     let files = objects(2);
-    let bad = Cell::<u8>::read(part(1, 20, 2), |_| Err(vortex_err!("bad magic")))
-        .keyed_range::<u8>(part(1, 20, 2), 0);
+    let bad = Cell::<u8>::keyed_range(part(1, 20, 2), (), |_, _| Err(vortex_err!("bad magic")));
     let root = Cell::<()>::read(bad, |_| panic!("failed input ran its parent"));
     for (reply, expected) in [
         (Ok(ByteBuffer::zeroed(2)), "bad magic"),
@@ -187,6 +187,39 @@ fn more_can_use_another_revision_but_cannot_read_an_unknown_source() -> VortexRe
         .unwrap_err()
         .to_string();
     assert!(error.contains("unknown object 1"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn keyed_followups_stay_on_the_pinned_object_after_renumbering() -> VortexResult<()> {
+    let store = Store::new(1024);
+    let mut files = objects(2);
+    let mut reads = vec![];
+    for object in [1, 0] {
+        let root = Cell::keyed(part(object, 0, 1), (), |(header, mut more), _, _| {
+            let Some(payload) = more.next() else {
+                return Ok(Step::More(vec![part(0, header[0].into(), 1)]));
+            };
+            Ok(Step::Ready(payload[0], 1))
+        });
+        let value = Load::new(&root, &new_scan_session(), &files)
+            .with_store(
+                Some(Arc::clone(&store)),
+                Estimate::LOCAL_DISK,
+                Arc::new(|| 0),
+                Default::default(),
+            )
+            .run(
+                |span| {
+                    reads.push(span);
+                    Ok(vec![if span.offset == 0 { 3 } else { 42 }].into())
+                },
+                || unreachable!(),
+            )?;
+        assert_eq!(*value, 42);
+        files.swap(0, 1);
+    }
+    assert_eq!(reads, [part(1, 0, 1), part(1, 3, 1)]);
     Ok(())
 }
 
@@ -307,7 +340,6 @@ fn a_synchronous_bind_is_independent_of_other_clients() -> VortexResult<()> {
 
 #[test]
 fn only_a_pinned_value_crosses_binds_and_leaves_its_read_credit_behind() -> VortexResult<()> {
-    struct Trailer;
     let bank = Memory::new(8);
     let store = Store::new(usize::MAX);
     let mut reads = 0;
@@ -319,10 +351,9 @@ fn only_a_pinned_value_crosses_binds_and_leaves_its_read_credit_behind() -> Vort
         (None, 0, 4),
         (None, 0, 5),
     ] {
-        let root = Cell::read(part(0, 0, 10), |b| {
+        let root = Cell::keyed_range(part(0, 0, 10), part_id, |b, _| {
             Ok(Step::Ready(b.slice_unaligned(2..3), 10))
-        })
-        .keyed::<Trailer>(0, 10, part_id);
+        });
         let objects = [Object {
             name: vec![1],
             revision: version.into_iter().collect(),
@@ -348,17 +379,11 @@ fn only_a_pinned_value_crosses_binds_and_leaves_its_read_credit_behind() -> Vort
 
 #[test]
 fn siblings_share_a_decode_but_an_unpolled_bind_cannot_block_another() -> VortexResult<()> {
-    struct Header;
-    let parses = Arc::new(AtomicUsize::new(0));
-    let child = || {
-        let parses = parses.clone();
-        Cell::read(part(0, 0, 1), move |bytes| {
-            parses.fetch_add(1, SeqCst);
-            Ok(Step::Ready(bytes[0], 1))
-        })
-        .keyed::<Header>(0, 1, 0)
-    };
-    let root = Cell::read((child(), child()), |(a, b)| Ok(Step::Ready(*a + *b, 1)));
+    let child = || Cell::keyed_range(part(0, 0, 1), (), |bytes, _| Ok(Step::Ready(bytes[0], 1)));
+    let root = Cell::read((child(), child()), |(a, b)| {
+        assert!(Arc::ptr_eq(&a, &b));
+        Ok(Step::Ready(*a + *b, 1))
+    });
     let store = Store::new(usize::MAX);
     let open = || {
         Load::new(
@@ -381,7 +406,6 @@ fn siblings_share_a_decode_but_an_unpolled_bind_cannot_block_another() -> Vortex
     let pending = parked.next_read().unwrap();
     let result = open().run(|_| Ok(vec![3].into()), || unreachable!())?;
     assert_eq!(*result, 6);
-    assert_eq!(parses.load(SeqCst), 1);
     drop(pending);
     assert_eq!(*parked.step()?.unwrap(), 6);
     assert_eq!(*open().step()?.unwrap(), 6);
@@ -474,4 +498,49 @@ fn a_pull_takes_the_first_connected_unpaid_bytes() {
             }
         }
     }
+}
+
+#[test]
+fn colliding_options_and_distinct_parsers_isolate_siblings_and_scans() -> VortexResult<()> {
+    #[derive(Eq, PartialEq, Ord, PartialOrd)]
+    struct Scale(u8);
+
+    impl Hash for Scale {
+        fn hash<H: Hasher>(&self, _: &mut H) {}
+    }
+
+    let store = Store::with_workers(1 << 20, 4);
+    let mut reads = 0;
+    let span = part(0, 0, 1);
+    let scaled = |factor| {
+        Cell::keyed_range(span, Scale(factor), |b, scale| {
+            Ok(Step::Ready(b[0] * scale.0, 1))
+        })
+    };
+    for (a, b) in [(2, 3), (3, 2)] {
+        let plus = Cell::keyed_range(span, Scale(2), |b, scale| {
+            Ok(Step::Ready(b[0] + scale.0, 1))
+        });
+        let root = Cell::read((scaled(a), (scaled(b), plus)), |(x, (y, z))| {
+            Ok(Step::Ready([*x, *y, *z], 3))
+        });
+        let got = Load::new(&root, &new_scan_session(), &objects(1))
+            .with_store(
+                Some(Arc::clone(&store)),
+                Estimate::LOCAL_DISK,
+                Arc::new(|| 0),
+                Default::default(),
+            )
+            .run(
+                |_| {
+                    reads += 1;
+                    Ok(vec![5].into())
+                },
+                || unreachable!(),
+            )?;
+        assert_eq!(*got, [5 * a, 5 * b, 7]);
+    }
+    assert_eq!(reads, 1);
+    assert!(store.hits() >= 3);
+    Ok(())
 }

@@ -10,8 +10,7 @@ use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema_by_columns};
 use parquet::basic::{ConvertedType, Repetition};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::Type;
-use scandal::condition::MembershipClause;
-use scandal::condition::{Membership, ZoneColumns, ZoneTable};
+use scandal::condition::{ZoneColumns, ZoneTable};
 use scandal::plan::FieldOrdinal;
 use scandal::plan::{
     Cell, Children, FieldIds, FieldPath, FloatOrder, NullsOrder, Order, Plan, SortDirection,
@@ -36,7 +35,7 @@ pub struct File {
     projection: Option<Projection>,
     /// Row groups that have rows.
     groups: Arc<[usize]>,
-    zones: Vec<OnceLock<Cell<ZoneTable>>>,
+    zones: Arc<[OnceLock<Cell<ZoneTable>>]>,
     row_ends: Arc<[u64]>,
 }
 
@@ -157,36 +156,27 @@ fn root_field(path: &FieldPath) -> Option<FieldOrdinal> {
 }
 
 impl File {
-    pub(crate) fn new(footer: Arc<Footer>, selected: Option<&[usize]>) -> VortexResult<Arc<Self>> {
-        let (mut groups, mut row_ends, mut rows) = (vec![], vec![], 0);
-        let count = footer.index.as_ref().map_or_else(
-            || footer.metadata.num_row_groups(),
-            |index| index.rows.len(),
-        );
-        for ordinal in 0..count {
-            let n = u64::try_from(match &footer.index {
-                Some(index) => index.rows[ordinal],
-                None => footer.metadata.row_group(ordinal).num_rows(),
-            })
-            .map_err(|_| vortex_err!("negative Parquet row count"))?;
-            if n > 0 {
-                rows += n;
-                row_ends.push(rows);
-                groups.push(ordinal);
-            }
-        }
+    #[cfg(test)]
+    pub(crate) fn parsed(&self) -> &Arc<crate::footer::Parsed> {
+        &self.footer.parsed
+    }
+
+    pub(crate) fn new(
+        footer: Arc<Footer>,
+        selected: Option<&[usize]>,
+        zones: Arc<[OnceLock<Cell<ZoneTable>>]>,
+    ) -> VortexResult<Arc<Self>> {
         let projection = selected.map(|s| Projection::new(&footer, s)).transpose()?;
         let dtype = match &projection {
             Some(p) => arrow_schema_to_vortex_dtype(&p.schema, &footer.session)?,
-            None => footer.schema.vortex_dtype().clone(),
+            None => footer.dtype.clone(),
         };
-        let row_ends: Arc<[u64]> = row_ends.into();
-        let groups: Arc<[usize]> = groups.into();
+
         Ok(Arc::new(File {
-            zones: vec![OnceLock::new(); footer.schema.arrow_schema().fields().len()],
+            zones,
+            groups: Arc::clone(&footer.groups),
+            row_ends: Arc::clone(&footer.row_ends),
             footer,
-            groups,
-            row_ends,
             dtype,
             projection,
         }))
@@ -295,11 +285,8 @@ impl File {
         Some(
             self.zones[field.0]
                 .get_or_init(|| {
-                    let ends = Arc::clone(&self.row_ends);
-                    let ordinals = Arc::clone(&self.groups);
-                    let footer = Arc::clone(&self.footer);
-                    Cell::derived(Arc::clone(&footer.zones), field.0, move || {
-                        stats::groups(&footer, field, Arc::clone(&ends), &ordinals)?
+                    Cell::derived(self.footer.statistics(), field, |footer, &field| {
+                        stats::groups(footer, field, Arc::clone(&footer.row_ends), &footer.groups)?
                             .ok_or_else(|| vortex_err!("missing column statistics"))
                     })
                 })
@@ -327,16 +314,7 @@ impl File {
             if file.groups.len() == 1 {
                 return Some(table);
             }
-            let session = file.footer.session.clone();
-            Some(Cell::zones(table, move |zones| {
-                let mut ctx = session.create_execution_ctx();
-                ZoneTable::from_zones(
-                    zones.dtype().clone(),
-                    [rows].into(),
-                    &[zones.claim(group, &mut ctx)?],
-                    &mut ctx,
-                )
-            }))
+            Some(Cell::zones(table, move |zones| zones.single_zone(group)))
         });
         let ordinal = self.groups[group];
         let order = match &self.footer.index {
@@ -490,18 +468,6 @@ fn column_chunk(
     Ok(plan)
 }
 
-#[derive(Debug)]
-struct Bloom(Arc<Option<ParquetBloom>>);
-
-impl Membership for Bloom {
-    fn excludes(&self, clause: &MembershipClause) -> bool {
-        self.0
-            .as_ref()
-            .as_ref()
-            .is_some_and(|filter| filter.excludes(clause))
-    }
-}
-
 /// One independently priced range covers the header and bitset.
 pub(crate) fn bloom(
     footer: &Arc<Footer>,
@@ -521,14 +487,19 @@ pub(crate) fn bloom(
         return None;
     }
     let span = footer.need(&(start..end)).ok()?;
-    let owner = Arc::clone(footer);
+    let parsed = Cell::keyed_range(
+        span,
+        column.bloom_filter_length().is_some(),
+        |bytes, &exact| {
+            Ok(Step::Ready(
+                ParquetBloom::decode(bytes, exact)?,
+                bytes.len(),
+            ))
+        },
+    );
+    let descriptor = column.column_descr_ptr();
     let physical = dtype.clone();
     let session = footer.session.clone();
-    let parsed = Cell::read(span, move |bytes| {
-        let filter = ParquetBloom::decode(bytes, owner.column(group, leaf)?)?;
-        Ok(Step::Ready(filter, bytes.len()))
-    })
-    .keyed_range::<ParquetBloom>(span, footer.ordinal(group, leaf));
     let cell = Cell::read(parsed, move |filter| {
         let table = ZoneTable::try_new(
             physical.clone(),
@@ -536,7 +507,13 @@ pub(crate) fn bloom(
             ZoneColumns::default(),
             &mut session.create_execution_ctx(),
         )?;
-        Ok(Step::Ready(table.with_membership(Bloom(filter)), 0))
+        Ok(Step::Ready(
+            table.with_membership(ParquetBloom {
+                filter,
+                descriptor: Arc::clone(&descriptor),
+            }),
+            0,
+        ))
     });
     Some(cell.promote(dtype, output))
 }

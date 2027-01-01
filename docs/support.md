@@ -1,54 +1,82 @@
-# Supported formats, tables and engines
+# What is supported
 
-ScanDAL reads files and tables; it does not write data, compact files, or manage catalogs. Unsupported file or table features and storage schemes fail with an error. Unsupported query operators stay in the query engine ScanDAL runs inside (the host), which runs them on the rows ScanDAL returns.
+ScanDAL reads files and tables. It does not write data, compact files or manage catalogs. Readers error on unsupported file features, table features or storage schemes. In Vortex and Arrow IPC, an unsupported column or struct sibling fails only when read. Unsupported query operators stay in the [host](reference/glossary.md#host "The program that ScanDAL runs inside: a query engine such as DuckDB, or an application such as a training loop.").
 
 ## File formats
 
-Five file formats ship in the default bundle, [`scandal_formats::defaults`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-formats/src/lib.rs). Unsupported Arrow IPC and Vortex struct fields fail only when requested; other format limits fail on open or read. Every format supports random-access reads by row position via [`Gather`](internals/positions.md).
+Five file formats ship in `scandal_formats::defaults()`, all supporting random access through [`Gather`](internals/positions.md) under the `gather` feature.
 
 | Capability | Parquet | Vortex | Lance (`.lance`) | DuckDB (`.duckdb`) | Arrow IPC |
 | --- | --- | --- | --- | --- | --- |
+| Requirements | — | — | — | Checkpointed file, `table` name | Little-endian files only |
 | Projection | Columns, struct subfields | Columns, struct subfields | Columns, struct subfields | Columns only | Columns, struct subfields |
-| Statistics | Row-group, page min/max, null counts | File, zone min/max, null counts, non-float sums | Constant pages only | Table, segment min/max, null presence | Batch null counts (non-dict, non-extension) |
-| Page-level pruning | Offset, column indexes | `Zoned`, `Chunked` layouts | Mini-block, full-zip row selection | Row-group segments | Record batches |
-| Bloom / dict pruning | Split-block Bloom filters, all-dictionary column chunks | Dictionaries (`vortex.dict`) | Page dictionaries | String `Dictionary`, `DictFsst` | Shared IPC dictionaries |
-| Nested types | Struct, list, fixed-size list, map, Variant | Struct, list, list view, flat nested arrays | Struct, list, fixed-size list, map, blob | None | Struct, list, list view, flat fixed-size list |
-| Not read (error) | Encrypted footers, external `file_path`, LZO | Unrecognized layouts | v1 files, v2.0 legacy, v2.3 planar pages | Versions outside 64–69 (except 999), encryption, vector size other than 0 (default) or 2048, non-empty `.wal`, `.wal.checkpoint` or `.wal.recovery`, `DEFAULT`/`GENERATED`, nested types, Chimp/Patas/PforDelta, decimal > 38 | IPC streams, big-endian, `Map`, `RunEndEncoded`, `Union`, nested extensions, nested/dict fixed-size-list children, codecs outside LZ4 frame/Zstd |
-| Row positions (`Gather`) | Dense (`0..n`) | Dense (`0..n`) | Dense (`0..n`) | Sparse (gaps from deletes) | Dense (`0..n`) |
+| Statistics | Row-group and page min/max, null counts | File and zone min/max, null counts, sums | Constant pages only | Table and segment min/max, null presence | Batch null counts |
+| Finer read units | Pages (offset index) | `Zoned`, `Chunked` | Mini-block chunks, full-zip rows | Row-group segments | Record batches |
+| Bloom / dict pruning | Split-block Bloom, all-dict chunks | `vortex.dict` | Page dictionaries | String `Dictionary`, `DictFsst` | Shared IPC dictionaries |
+| Nested types | Struct, list, fixed-size list, map, Variant | Struct, list, list view, flat nested | Struct, list, fixed-size list, map, blob | — | Struct, list, list view, flat fixed-size list |
+| [Row positions](internals/positions.md) | File-local `0..n` | File-local `0..n` | File-local `0..n` | Sparse | File-local `0..n` |
+
+Row positions are physical root addresses in one pinned plan, not live ordinals or stored IDs. Directories and Iceberg or Delta tables reserve a `2^40`-row stride per file, DuckDB leaves gaps for deletes, and Lance tables address rows by fragment layout rather than Lance dataset row IDs.
+
+- **Parquet:** rejects encrypted footers, external `file_path` chunks and LZO.
+- **Vortex:** rejects unrecognized layout encodings.
+- **Lance (`.lance`):** rejects v1 files, v2.0 legacy pages and v2.3 planar pages.
+- **DuckDB (`.duckdb`):** requires a checkpointed file without non-empty WALs and a `table` name. Accepts storage versions 64–69 and legacy 999, vector size 2048. Rejects encryption, `DEFAULT`/`GENERATED` columns, nested/unmapped types, `DECIMAL` precision > 38, and `Chimp`, `Patas`, `PforDelta`.
+- **Arrow IPC:** little-endian files on little-endian hosts, LZ4 frame or Zstd only. Rejects streams, `Map`, `RunEndEncoded`, `Union`, nested extensions, and fixed-size lists with nested or dictionary children.
+
+## Types
+
+Formats project into Vortex `DType`. DataFusion and Polars export via Vortex Arrow conversion, while DuckDB maps to `LogicalType`. Pushed expression eligibility lives in each pushdown reference.
+
+| Type family | DuckDB export | DataFusion / Polars |
+| --- | --- | --- |
+| Primitives, UTF-8, binary | Booleans, 8–64-bit ints, `f32`/`f64`, `VARCHAR`, `BLOB` | All via Arrow |
+| Decimals | Precision up to 38 | Arrow `Decimal` |
+| Temporal and zones | `DATE`, `TIME` (`us`/`ns`), naive `s`/`ms`/`us`/`ns`, UTC `TIMESTAMP_TZ` (`us`/`ns`). Rejects `Duration`, `Date(ms)`, `Time(s/ms)`, zoned `s`/`ms` | Arrow temporal types |
+| Maps and extensions | `MAP`, `UUID`, spatial `GEOMETRY`. Rejects `FixedSizeBinary`, `Variant`, `Union`, unknown extensions | Vortex Arrow conversion |
 
 ## Table formats
 
-Table formats read snapshot metadata from storage and resolve data files through the [`Formats`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/format.rs) registry of readers. Refused features fail with an error on open, manifest resolution or read.
+Table formats include no catalog client. Each opens from a storage location and reads data files through registered file readers in `Formats`. See [DataFusion](engines/datafusion.md), [DuckDB](engines/duckdb.md) and [Polars](engines/polars.md) for URL forms, credentials and selectors.
 
 | Capability | Iceberg | Delta Lake | Lance |
 | --- | --- | --- | --- |
-| Snapshots / time travel | Current, `snapshot_id`, `ref`, `timestamp` (ms) | Latest, `version`, `timestamp` (ms) | Latest, `version` |
-| Partition pruning | Manifest-list, manifest, file (`identity`, `bucket`, `truncate`, `year`/`month`/`day`/`hour`) | File partition constants, min/max stats | None |
-| Delete kinds | Position delete files, v3 Puffin deletion vectors | Inline Z85, file-backed Roaring64 vectors | Roaring bitmaps, Arrow IPC array files |
-| Schema evolution | Field IDs, `schema.name-mapping.default`, safe name match, defaults, promotions | Column mapping (`none`, `name`, `id`), added nullable columns, int/float/fixed-scale decimal widening | Manifest field IDs across fragment files, missing nullable fields as null |
-| Catalogs | None; metadata JSON, `version-hint.text` | None; `_delta_log` checkpoints, JSON commits | None; `_versions/*.manifest` |
-| Refused (error) | Format v1, equality deletes, encrypted snapshots/files, v2 Puffin vectors | `minReaderVersion` outside 1–3, non-Parquet providers, unsupported reader features or type changes | External `base_id`, overlays, unsupported manifest reader flags |
+| Snapshots | Current, or one of `snapshot_id`, `ref`, `timestamp` (ms) | Latest, or one of `version`, `timestamp` (ms) | Latest or `version` |
+| Metadata discovery | Direct `.json`/`.json.gz`, or `metadata/` via `version-hint.text` or unique highest version | `_delta_log/` checkpoints and JSON commits, consulting `_last_checkpoint` on ties | `_versions/*.manifest`, highest parsed manifest version |
+| Partition pruning | Manifest list, manifest, file | Partition constants | — |
+| File statistics | Manifest bounds, null counts | Log min/max, null counts | — |
+| Deletes | Position delete files, v3 Puffin vectors | Inline Z85, Roaring64 vectors | Roaring bitmaps, Arrow IPC |
+| Schema evolution | Field IDs, name mapping, defaults | Column mapping (`none`, `name`, `id`), added nulls | Manifest field IDs, added nulls |
+| Type promotion | Int, float, fixed-scale decimal | Int, float, fixed-scale decimal | — |
+
+An Iceberg directory must contain a unique versioned `*.metadata.json[.gz]` file for the chosen version. Pass a direct metadata path if discovery is ambiguous. Iceberg partition pruning supports `identity`, `bucket`, `truncate` and `year`/`month`/`day`/`hour`. Delta file statistics prune independently of partition constants.
+
+- **Iceberg:** v2 and v3 only. Rejects equality deletes, v2 Puffin vectors, and encrypted snapshots, manifests or files.
+- **Delta Lake:** `minReaderVersion` 1–3, Parquet only. Rejects reader features beyond `columnMapping`, `deletionVectors`, `timestampNtz`, `v2Checkpoint`, `typeWidening` and `typeWidening-preview`.
+- **Lance:** rejects external data or deletion bases and data overlays.
 
 ## Engines
 
-Each engine's adapter connects that host to ScanDAL and pushes supported operators down; the host runs the rest. See [DataFusion](engines/datafusion.md), [DuckDB](engines/duckdb.md), and [Polars](engines/polars.md) for optimizer rules and expression limits. In Polars, opt-in plan rewrites (for operators beyond basic filters and Top-N) run through `scandal.collect`, `StreamingEngine`, and `InMemoryEngine`.
-
-| Capability | DataFusion | DuckDB | Polars |
+| Capability | [DataFusion](engines/datafusion.md) | [DuckDB](engines/duckdb.md) | [Polars](engines/polars.md) |
 | --- | --- | --- | --- |
-| Versions | 56.0 | 2.0 | >= 2.2 (rewrites that inspect the plan need Polars' internal visitor version `(16, 2)`) |
-| Remote stores | Any `object_store` on `RuntimeEnv` | DuckDB `FileSystem`, optional async threads | `s3://`, `gs://`, `az://`, `http(s)://` via `object_store` |
-| Filters | Exact, inexact pushdown; rest in DataFusion | Static, complex pushdown; rest in DuckDB | Top-level per-row `AND` conditions; rest in Polars |
-| [Runtime filters](internals/runtime-filters.md) | Dynamic join filters, deferred multi-partition probe open | Integer prefix-range; string, date, decimal vector lookup | Cross-scan integer key transfer, semi-join bounds under visitor `(16, 2)` |
-| Aggregates | Scalar, grouped, `FILTER`, `DISTINCT`, left-join count preaggregation | Scalar, grouped, `FILTER`, single-branch `CASE`, metadata-only | Partial `len`, `count`, wrapping int `sum`, `min`/`max`, conditional measures via opt-in engines |
-| Top-N | `ORDER BY ... LIMIT` with expression keys | Stable infallible keys; partial prefixes keep ties for DuckDB | `sort` with a nonnegative slice offset, `top_k`/`bottom_k` on `ScanFrame` (returned by `scandal.scan_*` without per-file schema alignment) and opt-in engines; Polars sorts winners |
-| `UNNEST` | Single-column depth-1 list | Single-column `UNNEST` | Single-column `explode` (except `empty_as_null=True, keep_nulls=False`) via opt-in engines |
-| Positions | `ScandalTable::take` (row-position lookup), inner equality join on `UInt64` row position | `file_row_number` / `position`, `scandal_take_*`, inner equality join on `UBIGINT` row position | Literal-index `gather` on unfiltered gap-free prefixes via opt-in engines |
-| Custom formats | Rust `Formats` ([file](extend/file-format.md), [table](extend/table-format.md)) | Rust `register_formats`; none in SQL | Rust `scandal_polars::Host::new`; Python bundles `defaults()` |
+| Version | 56.1 | 2.0 | >= 2.2 |
+| Remote stores | Any `object_store` on `RuntimeEnv` | DuckDB `FileSystem` | `s3://`, `gs://`, `az://`, `http(s)://` |
+| Store setup | Register on `RuntimeEnv` | Load `httpfs`, set secrets | `storage_options` or `credential_provider` |
+| Filters | Exact and inexact pushdown | Static and complex expressions | Row-local `AND` conditions |
+| [Runtime filters](reference/glossary.md#runtime-filter "A filter that a join or a Top-N produces while the scan is running.") | Dynamic join and Top-N filters | Int, string, date, decimal joins | Integer keys, semi-join bounds |
+| Aggregates | Scalar, grouped, `FILTER`, `DISTINCT` | Scalar, grouped, `FILTER`, `DISTINCT` | Opt-in, plus grouped under sliced sort |
+| Top-N | Supported leading sort keys | Stable infallible leading keys | `sort` slice, `top_k`, `bottom_k` |
+| `UNNEST` / `explode` | Single-column depth-1 list | Single-column `UNNEST` | Opt-in single-column `explode` |
+| Positions | `take` and position inner joins | Position column, `take`, inner joins | Opt-in literal `gather` |
+| Custom formats | Rust `Formats` ([file](extend/file-format.md), [table](extend/table-format.md)) | Rust `register_formats` only | Rust `Host::new`, fixed in Python |
+| Pushdown reference | [DataFusion](reference/datafusion-pushdown.md) | [DuckDB](reference/duckdb-pushdown.md) | [Polars](reference/polars-pushdown.md) |
 
-With any other Polars visitor version, automatic Top-N, key transfer, and opt-in rewrites turn off, and Polars runs them.
+Every pushdown row covers a supported subset, detailed in its reference. DataFusion and Polars share `scandal-store`, sending `If-Match` and version preconditions when supplied.
 
-## Object stores and local platforms
+DataFusion pushes physical and runtime filters into eligible scans by default. Call `register_rules` for aggregate, Top-N, `UNNEST`, and position join pushdown.
 
-DataFusion and Polars share the `scandal-store` crate for local and `object_store` range reads with `If-Match` or version checks when supplied by the store. DuckDB uses its `FileSystem` and can run remote reads on its async threads. Unknown schemes or unregistered stores fail with an error.
+In Polars, standalone aggregates need `scandal.collect`, `scandal.StreamingEngine` or `scandal.InMemoryEngine`, while an eligible unordered `group_by` under a sliced column-name sort aggregates on ordinary `collect`. `StreamingEngine` rewrites whole plans, `InMemoryEngine` also replaces subtrees, and automatic or opt-in collection rewrites require visitor version `(16, 2)`.
 
-Local reads in `scandal-store` use `pread` on Unix (also `preadv2` with `RWF_NOWAIT` on Linux ext4/XFS) and `seek_read` on Windows. Arrow IPC requires little-endian machines. The default DuckDB build fetches prebuilt libraries for Linux (GNU), macOS and Windows (MSVC) on x86_64 and aarch64. CI tests Linux x86_64 only.
+## Platforms
+
+Default `scandal-duckdb` builds download prebuilt DuckDB libraries for Linux (GNU), macOS and Windows (MSVC) on `x86_64` and `aarch64`. CI tests Linux `x86_64` only.

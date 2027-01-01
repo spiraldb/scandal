@@ -130,8 +130,11 @@ impl MetadataBlockStore {
 
     /// The payload of block `id`, if its checksum matches.
     pub fn verify(&self, id: i64, raw: Bytes) -> VortexResult<Bytes> {
-        let len = self.width()? as usize;
-        let offset = self.offset(id)?;
+        Self::verify_at(id, self.offset(id)?, self.width()?, raw)
+    }
+
+    pub(crate) fn verify_at(id: i64, offset: u64, width: u32, raw: Bytes) -> VortexResult<Bytes> {
+        let len = width as usize;
         vortex_ensure!(
             raw.len() == len && raw.len() >= DEFAULT_BLOCK_HEADER_SIZE,
             "unexpected length for DuckDB block {id}"

@@ -41,11 +41,12 @@ impl scandal_query {
                         .map(RowSet::from_ranges)
                 })
                 .transpose()?;
+            let ordered = self.ordered != 0;
             Ok(Query {
                 rows,
                 filter: decoder.optional(self.filter, root)?,
-                emit: self.emit.bind(&mut decoder, root)?,
-                ordered: self.ordered != 0,
+                emit: self.emit.bind(&mut decoder, root, ordered)?,
+                ordered,
                 wanted: self.wanted.bind(&mut decoder, root)?,
             })
         }
@@ -66,7 +67,12 @@ impl Decoder<'_> {
 }
 
 impl scandal_emit {
-    unsafe fn bind(&self, decoder: &mut Decoder<'_>, root: &DType) -> VortexResult<Emit> {
+    unsafe fn bind(
+        &self,
+        decoder: &mut Decoder<'_>,
+        root: &DType,
+        ordered: bool,
+    ) -> VortexResult<Emit> {
         // SAFETY: only descriptors for the selected emit variant are borrowed.
         unsafe {
             match self.kind {
@@ -80,7 +86,7 @@ impl scandal_emit {
                         .collect::<VortexResult<_>>()?,
                     measures: slice(self.measures, self.measures_len)
                         .iter()
-                        .map(|req| req.bind(decoder, root))
+                        .map(|req| req.bind(decoder, root, ordered))
                         .collect::<VortexResult<_>>()?,
                 }),
                 SCANDAL_UNNEST => Ok(Emit::unnest(get(self.unnest).bind(decoder, root)?)),
@@ -91,7 +97,12 @@ impl scandal_emit {
 }
 
 impl scandal_agg_request {
-    unsafe fn bind(&self, decoder: &mut Decoder<'_>, root: &DType) -> VortexResult<AggRequest> {
+    unsafe fn bind(
+        &self,
+        decoder: &mut Decoder<'_>,
+        root: &DType,
+        ordered: bool,
+    ) -> VortexResult<AggRequest> {
         if self.input.len == 0 && self.function.len == 0 {
             return Ok(AggRequest::row_count());
         }
@@ -103,10 +114,15 @@ impl scandal_agg_request {
         let (input, function) = unsafe { (self.input.as_slice(), self.function.as_slice()) };
         let proto =
             AggregateFn::decode(function).map_err(|e| vortex_err!("invalid aggregate: {e}"))?;
-        Ok(AggRequest::expr(
+        let request = AggRequest::expr(
             decoder.bind(input, root)?,
             AggregateFnRef::from_proto(&proto, decoder.session)?,
-        ))
+        );
+        Ok(if !ordered && self.accept_reordered != 0 {
+            request.with_float_reassociation()
+        } else {
+            request
+        })
     }
 }
 
@@ -226,5 +242,59 @@ pub unsafe extern "C" fn scandal_query_dtype(
             let dtype = get(query).bind(plan)?.dtype(plan.plan.dtype())?;
             Ok(owned(encode_dtype(&dtype)?))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ptr;
+
+    use prost::Message;
+    use scandal::session::new_scan_session;
+    use vortex_array::aggregate_fn::combined::PairOptions;
+    use vortex_array::aggregate_fn::fns::mean::Mean;
+    use vortex_array::aggregate_fn::fns::sum::Sum;
+    use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
+    use vortex_array::dtype::{DType, Nullability, PType};
+    use vortex_error::VortexResult;
+    use vortex_expr::proto::ExprSerializeProtoExt;
+    use vortex_expr::root;
+
+    use crate::dynamic::Decoder;
+    use crate::ffi::{SCANDAL_AGGREGATE, scandal_agg_request, scandal_emit};
+
+    #[test]
+    fn float_reassociation_is_per_measure() -> VortexResult<()> {
+        let session = new_scan_session();
+        let dtype = DType::Primitive(PType::F64, Nullability::NonNullable);
+        let input = root().serialize_proto()?.encode_to_vec();
+        let opts = NumericalAggregateOpts::default();
+        for func in [
+            Sum.bind(opts),
+            Mean::combined().bind(PairOptions(opts, opts)),
+        ] {
+            let function = func.serialize_proto()?.encode_to_vec();
+            let measures = [0, 1].map(|accept_reordered| scandal_agg_request {
+                input: input.as_slice().into(),
+                function: function.as_slice().into(),
+                accept_reordered,
+            });
+            let emit = scandal_emit {
+                kind: SCANDAL_AGGREGATE,
+                measures: measures.as_ptr(),
+                measures_len: measures.len(),
+                ..Default::default()
+            };
+            for ordered in [false, true] {
+                // SAFETY: no dynamic sources, and both messages live through binding.
+                let bound = unsafe {
+                    let mut decoder = Decoder::new(&session, ptr::null(), 0);
+                    emit.bind(&mut decoder, &dtype, ordered)?
+                };
+                assert!(!bound.aggregates()[0].allows_float_reassociation());
+                assert_eq!(bound.aggregates()[1].allows_float_reassociation(), !ordered);
+            }
+        }
+        Ok(())
     }
 }

@@ -151,6 +151,10 @@ impl Program {
             super::super::tests::FULL.set(super::super::tests::FULL.get() + 1);
         }
         let version = c.revision();
+        // With one exact test and one counted page, the only consumer
+        // needs multiplicities. Keep the page intact for reduction.
+        let mut accepted = None;
+        let mut bins_tested = 0;
         let mut evaluated = 0;
         let mut unary = |rows: &Range<u64>, array: &ArrayRef, entries: Option<&Dictionary>| {
             evaluated += array.len() as u64;
@@ -174,8 +178,25 @@ impl Program {
                     array,
                     answers,
                     dictionary,
+                    histogram,
                     ..
                 } = value.as_mut().unwrap();
+                if let (Some(counts), Some(dict)) = (histogram, dictionary.as_deref())
+                    && !(self.query.deletes && id == ConditionId(0))
+                    && page.rows == *span
+                    && rows == under
+                    && under.len() == span.end - span.start
+                    && let Some(filter) = c.filter_bins(dict, counts, &mut self.ctx.clone())?
+                {
+                    accepted = Some(filter.rows);
+                    bins_tested =
+                        filter.entries.len() as u64 + u64::from(counts[filter.entries.len()] != 0);
+                    if filter.rows != 0 {
+                        strip.bins.get_or_init(|| (id, filter));
+                        hits.push(under.clone());
+                    }
+                    break;
+                }
                 let (_, answer) = if let Some(hit) = answers.iter().find(|(key, _)| *key == id) {
                     hit
                 } else {
@@ -200,10 +221,11 @@ impl Program {
             evaluated = batch.len() as u64;
             under.try_intersect_by_rank(&self.test_batch(id, file, strip, under, batch)?)?
         };
+        evaluated += bins_tested;
         Event::values_tested.add(evaluated);
         let (n, cut, full, ns) = (
             under.len(),
-            under.len() - hits.len(),
+            under.len() - accepted.unwrap_or_else(|| hits.len()),
             span.end - span.start,
             now().saturating_sub(start),
         );
@@ -295,7 +317,8 @@ impl File {
         // and its survivors change together, under this stretch alone.
         let strip = self.strip(i);
         let mut facts = strip.state.lock();
-        if !d.speculative
+        if strip.bins.get().is_some()
+            || !d.speculative
             || d.top.is_some()
             || (goal != Goal::Advice && strip.decision.decided().is_none())
             || facts.0.is_empty()
@@ -338,7 +361,7 @@ impl File {
                 seat,
                 now,
             )?;
-            facts.0 = facts.0.difference(&under.difference(&hits));
+            facts.0 = facts.0.retain_hits(under, hits);
             facts.2[id.0 as usize].maybe = None;
             d.records.late(seat);
         }

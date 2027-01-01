@@ -1,109 +1,21 @@
 # Add a file format
 
-A ScanDAL file reader describes a file's byte ranges, layout, facts about its values (such as statistics or dictionaries), and synchronous decoders as an immutable tree called a *plan* ([Plans](../internals/plans.md)). Your reader performs no reads and never sees the query. ScanDAL decides which bytes to request from the *host* (the program ScanDAL runs inside, such as a query engine or your own loop), which rows to skip, and how to divide work across threads.
+To add a file format to ScanDAL, you write a footer parser and column decoders. In the plain layout, the parser turns a file tail into a [plan](../reference/glossary.md#plan "The tree with which a format describes a file or a table.") of `Plan::group` nodes joined by `Plan::concat`, with one `ColumnPlan::array` leaf per column. ScanDAL schedules reads, evaluates filters, prunes groups, and runs decoders across workers. To query the format from SQL, implement `FileFormat` and register it in each host you use.
 
-You will build a reader for a tiny binary format (`.tiny`) in five steps. Each file holds `id` (`i64`) and `status` (`Utf8`), both non-nullable, in four groups of 20,000 rows (`80,000` total, `id` from `0` to `79,999`, `"refunded"` once at `id = 40,500`, row 500 of group 2). A little-endian footer records each group's row count and byte ranges, followed by an 8-byte trailer (`u32` footer length and `b"TINY"`). ScanDAL uses Vortex's array and type crates (`vortex-array`, `vortex-buffer`, `vortex-error`), so schemas use `DType` and decoders return `ArrayRef`. For a fuller finished reader, see [`crates/scandal-tablet`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-tablet/src/lib.rs).
+The finished crate lives in [`examples/file-format`](https://github.com/spiraldb/scandal/blob/develop/examples/file-format). Its `.tiny` format stores non-nullable `id: i64` and `status: Utf8` in four row groups of 20,000 rows, where `id` runs from `0` to `79,999` and `"refunded"` appears once at `id = 40,500` in group 2.
 
-## Step 1: Open the file, describe the columns, and scan it
-
-Start with a reader that scans `.tiny` files using no statistics at all. For `.tiny`, request the end of the file first so the same read can cover the trailer and footer.
-
-Write `open_file`, which takes a [`Span`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/inputs.rs) (a contiguous byte range on one numbered file object) and returns a [`Cell`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs):
-
-```rust
-fn open_file(tail: Span) -> Cell<Arc<Plan>> {
-    let object = tail.object;
-    let file_len = tail.offset + u64::from(tail.len);
-    Cell::read((tail, None::<Span>), move |(tail, prefix)| {
-        vortex_ensure!(tail.len() >= TRAILER, "file too short");
-        let end = tail.len() - TRAILER;
-        vortex_ensure!(&tail[end + 4..] == MAGIC, "bad magic");
-        let size = u32::from_le_bytes(tail[end..end + 4].try_into().unwrap()) as u64;
-        let offset = (file_len - TRAILER as u64)
-            .checked_sub(size)
-            .ok_or_else(|| vortex_err!("footer larger than file"))?;
-        let groups = if size <= end as u64 {
-            parse_footer(&tail[end - size as usize..end])?
-        } else if let Some(prefix) = prefix {
-            parse_footer(&[&prefix[..], &tail[..end]].concat())?
-        } else {
-            return Ok(Step::More(Span {
-                object,
-                offset,
-                len: u32::try_from(size - end as u64)?,
-            }));
-        };
-        let plan = build_plan(object, file_len, &groups)?
-            .holding_bytes(object, file_len - tail.len() as u64, tail.clone());
-        Ok(Step::Ready(Arc::new(plan), (size as usize).saturating_add(tail.len())))
-    })
-}
+```text
+[ group 0: id (i64×20k), status ] ... [ group 3: id, status ]
+[ optional dictionaries ] [ footer: per-group offsets & lengths ]
+[ trailer: footer_len (u32 LE), b"TINY" ]
 ```
 
-A `Cell<T>` is a stateless recipe declaring the byte ranges or other cells it needs and a pure closure producing `T`. When the footer fits in `tail`, `open_file` returns [`Step::Ready`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/inputs.rs) with the built [`Plan`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs) and a memory estimate for the parsed footer and retained tail. The second tuple slot (`None::<Span>`) reserves a follow-up read: if the footer exceeds `tail`, returning `Step::More` fetches the missing prefix and re-runs the closure with both buffers. With a `65,535`-byte tail (`Span::TRAILER_BYTES`), the 8-byte trailer leaves `65,527` bytes for the footer. `holding_bytes` registers `tail` at its offset so later reads inside that range reuse those bytes.
+Each tutorial layout writes a different footer record width. `Plain` uses five 64-bit words per group, `Statistics` uses seven, and `Dictionary` and `Paged` use ten. All four share the `b"TINY"` magic with no version tag, so a reader must match the layout that wrote the file.
 
-Next, turn the footer's group records into a plan tree. ScanDAL separates row trees (`Plan`) from column trees ([`ColumnPlan`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs)), and `ColumnPlan::array` is the simplest leaf, decoding one byte range into an array for all rows in the group:
-
-```rust
-fn build_plan(object: u32, file_len: u64, groups: &[Group]) -> VortexResult<Plan> {
-    let mut parts = Vec::with_capacity(groups.len());
-    for g in groups {
-        let rows = g.rows;
-        let ids = ColumnPlan::array(
-            rows,
-            DType::Primitive(PType::I64, NonNullable),
-            span(object, file_len, g.ids)?,
-            move |b| decode_i64(b, rows),
-        );
-        let statuses = ColumnPlan::array(
-            rows,
-            DType::Utf8(NonNullable),
-            span(object, file_len, g.statuses)?,
-            |b| decode_strings(b),
-        );
-        let cols = Children::resident(vec![Arc::new(ids), Arc::new(statuses)]);
-        parts.push(Arc::new(Plan::group(rows, schema(), cols)?));
-    }
-    Plan::concat(schema(), parts)
-}
-```
-
-[`Children::resident`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs) hands `Plan::group` the columns matching `schema()`, and `Plan::concat` joins the four groups in row order. Your `span` helper must check `r.off <= file_len && r.len <= file_len - r.off` and `u32::try_from(r.len)?`, because ScanDAL does not know file lengths and relies on your reader to check them. Your decoders (`decode_i64` for little-endian `i64` values, `decode_strings` for `u32`-length-prefixed UTF-8) run only when ScanDAL asks for a column; returning the wrong row count or type fails the leaf at decode time.
-
-To scan a file without a query engine, wrap `open_file` in `Plan::unopened` (passing `u64::MAX` as an upper bound on rows until the footer opens) and drive a single-thread host loop with [`Scan`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs), [`Query`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs), and [`Config`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs):
-
-```rust
-let root = Plan::unopened(u64::MAX, schema(), open_file(Span::trailer(0, data.len() as u64)));
-let query = Query {
-    rows: None,
-    ordered: true,
-    wanted: Wanted::All,
-    filter: filter.map(|f| f.bind(&schema())).transpose()?,
-    emit: Path::project(&schema(), vec![FieldOrdinal(0).into(), FieldOrdinal(1).into()])?,
-};
-let session = scandal::session::new_scan_session();
-let scan = Scan::open(Arc::new(root), query, Config::new(session.clone()))?;
-let mut worker = scan.worker();
-loop {
-    match worker.step(|| 0)? {
-        Progress::Idle => while let Some(read) = scan.next_read(0) {
-            let s = read.span();
-            let range = s.offset as usize..s.offset as usize + s.len as usize;
-            read.complete(0, Ok(ByteBuffer::copy_from(&data[range])));
-        },
-        Progress::Output(batch) => { total_rows += batch.array.execute::<StructArray>(&mut ctx)?.len(); }
-        Progress::Continue => {}
-        Progress::Done => break,
-    }
-}
-```
-
-`Query` selects projected columns (`FieldOrdinal(0)` and `FieldOrdinal(1)`), the optional filter, and `Wanted::All` (every matching row). A *worker* is one host thread driving the scan; `worker.step` runs one turn. It emits a *batch* (rows handed to the host at once), finishes, asks you to step again with `Progress::Continue`, or returns [`Progress::Idle`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs) when no work is ready. `scan.next_read` pulls each queued read and `read.complete` returns the bytes. The `0` arguments stand in for a nanosecond clock real hosts pass so ScanDAL can measure storage speed. Run [`scandal::audit::file`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/tests/support/audit/mod.rs) (feature `audit`) on your opening cell to check types, row counts, and retained bytes eagerly.
-
-Run Step 1 and print [`Stats`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs) from `scan.stats()`:
+Run the `plain` binary from a clone of the repository:
 
 ```sh
-cargo run --bin step1
+cargo run -p tutorial-file-format --bin plain
 ```
 
 ```text
@@ -113,136 +25,345 @@ id >= 65000: rows=15000 reads=6 bytes_read=840167/1440165 values_tested=80000 zo
 status = 'refunded': rows=1 reads=6 bytes_read=1120165/1440165 values_tested=80000 zones_stats=0 zones_dict=0 pages_decoded=5
 ```
 
-Here `pages_decoded` counts decoded *pages* (Parquet's word for the smallest piece of a column decoded on its own; `.tiny` currently has one page per column per group, so 8 for the full scan). `zones_stats` and `zones_dict` count groups skipped by statistics and dictionaries, both zero so far. Even without statistics, `id >= 65000` decodes only 5 pages (four `id` pages and group 3's `status`), because ScanDAL evaluates `id` before requesting `status`. Still, `values_tested=80000` shows it read and tested every `id`.
+`scandal::audit::file` checks plan invariants across all 80,000 rows, and even the plain layout skips `status` in groups where no `id` passes.
 
-## Step 2: Add per-group minimum and maximum statistics
+## Open a file
 
-To skip groups that cannot match `id >= 65000`, store `id_min` and `id_max` in each footer record and attach them as a [`ZoneTable`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition/zones.rs) (per-group statistics for one column). Statistics are *facts* about stored values; ScanDAL judges each *condition* (one part of the filter joined by `AND`) against those facts to produce *evidence* (`in`, `out`, or `maybe`) in its [evidence lattice](../internals/evidence.md).
+`Layout::open_file` returns a [cell](../reference/glossary.md#cell "A part of a plan that may still have to be read. Until then it names the bytes it needs and the function that turns them into a value.") rather than reading bytes itself. Deferring the parse lets ScanDAL decide when to open the file, schedule its read alongside other files, and share or cache the result.
 
-Replace the trailing `Plan::concat(schema(), parts)` in `build_plan`:
-
-```rust
-let plan = Plan::concat(schema(), parts)?;
-let Shape::Concat { row_ends, .. } = plan.shape() else {
-    unreachable!()
-};
-let mins = PrimitiveArray::from_iter(groups.iter().map(|g| g.id_min)).into_array();
-let maxs = PrimitiveArray::from_iter(groups.iter().map(|g| g.id_max)).into_array();
-let zones = ZoneTable::try_new(
-    DType::Primitive(PType::I64, NonNullable),
-    Arc::clone(row_ends),
-    ZoneColumns {
-        min: Some(mins),
-        upper: Some(InclusiveUpper(maxs)),
-        min_exact: Some(Mask::new_true(groups.len())),
-        max_exact: Some(Mask::new_true(groups.len())),
-        ..Default::default()
-    },
-    &mut ExecutionCtx::new(scandal::session::new_scan_session()),
-)?;
-let zones = Cell::ready(zones);
-Ok(plan.with_field_zones(move |path| {
-    matches!(path, [field] if field.0 == 0).then(|| zones.clone())
-}))
-```
-
-[`ZoneColumns`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition/zones.rs) holds one array entry per group, aligned to `row_ends` (`[20_000, 40_000, 60_000, 80_000]`). [`InclusiveUpper`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition/zones.rs) promises every non-null, non-NaN value is at most that bound; set `min_exact` and `max_exact` only when the bound occurs in the group (needed for metadata `MIN`/`MAX` aggregates, optional for pruning). `Cell::ready` wraps the already-parsed bounds with no extra read, and `with_field_zones` binds them to field `0` (`id`). Leave this out and `zones_stats` stays `0`; record a wrong bound and ScanDAL returns wrong results (`audit::file` checks these bounds and exactness flags against decoded rows).
-
-Run Step 2:
-
-```sh
-cargo run --bin step2
-```
-
-```text
-audit: 80000 rows ok
-id >= 65000: rows=15000 reads=3 bytes_read=360231/1440229 values_tested=20000 zones_stats=3 zones_dict=0 pages_decoded=2
-status = 'refunded': rows=1 reads=6 bytes_read=1120229/1440229 values_tested=80000 zones_stats=0 zones_dict=0 pages_decoded=5
-```
-
-On `id >= 65000`, `zones_stats` jumps to `3` (groups 0, 1, and 2 are ruled `out`), `values_tested` falls from `80,000` to `20,000`, and `bytes_read` drops from `840,167` to `360,231`. On `status = 'refunded'`, all four string columns are still read.
-
-## Step 3: Dictionary-encode the string column
-
-Repeating four short strings across 80,000 rows wastes storage and makes the filter compare 80,000 strings. Store each group's distinct strings once as a dictionary (written just before the footer so the initial tail read carries them) and store one `u16` code per row, then pair both subplans with [`ColumnPlan::dict`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/dict.rs).
-
-Replace the `statuses` column in `build_plan`:
+In [`reader.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/file-format/src/reader.rs):
 
 ```rust
-let entries = ColumnPlan::array(
-    g.dict_len,
-    DType::Utf8(NonNullable),
-    span(object, file_len, g.dict)?,
-    |b| decode_strings(b),
-);
-let codes = ColumnPlan::array(
-    rows,
-    DType::Primitive(PType::U16, NonNullable),
-    span(object, file_len, g.codes)?,
-    move |b| decode_u16(b, rows),
-);
-let statuses = ColumnPlan::dict(Arc::new(codes), Arc::new(entries))?;
-```
-
-Exposing the dictionary and integer codes separately lets ScanDAL evaluate a condition that cannot error, such as `status = 'refunded'`, once per dictionary entry instead of once per row. Groups 0, 1, and 3 hold only `["paid", "shipped", "pending"]`, so judging their dictionaries yields `out` without decoding their codes. The tail already holds every dictionary and group 3's codes. Omit `holding_bytes` or pack each dictionary directly against its codes, and ScanDAL either issues extra reads or coalesces the dictionary with its codes instead of skipping them.
-
-Run Step 3:
-
-```sh
-cargo run --bin step3
-```
-
-```text
-audit: 80000 rows ok
-status = 'refunded': rows=1 reads=3 bytes_read=265535/800460 values_tested=20000 zones_stats=0 zones_dict=3 pages_decoded=2
-id >= 65000: rows=15000 reads=2 bytes_read=200460/800460 values_tested=20000 zones_stats=3 zones_dict=0 pages_decoded=2
-```
-
-`zones_dict=3` shows that three groups were ruled `out` from their dictionaries alone. Bytes read on `status = 'refunded'` drop from `1,120,229` to `265,535`: the `65,535`-byte tail (footer plus all four dictionaries), group 2's `40,000`-byte codes, and group 2's `160,000`-byte `id` column. `values_tested=20000` counts group 2's integer code checks after testing its four dictionary entries once.
-
-## Step 4: Offer a finer layout within a group
-
-On `status = 'refunded'`, only row 500 of group 2 survives, yet projecting `id` still read all `160,000` bytes of group 2's `id` column. Expose a finer layout of 1,000-row pages (`PAGE_ROWS = 1_000`) alongside the whole-group leaf as a *refinement* using [`with_refine`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs).
-
-Add `id_column` and call it in `build_plan`:
-
-```rust
-fn id_column(object: u32, file_len: u64, rows: u64, range: Range) -> VortexResult<ColumnPlan> {
-    vortex_ensure!(rows.checked_mul(8) == Some(range.len), "wrong i64 byte length");
-    let i64_ty = DType::Primitive(PType::I64, NonNullable);
-    let whole = ColumnPlan::array(
-        rows,
-        i64_ty.clone(),
-        span(object, file_len, range)?,
-        move |b| decode_i64(b, rows),
-    );
-    if rows <= PAGE_ROWS {
-        return Ok(whole);
+impl Layout {
+    pub fn open_file(self, tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
+        let object = tail.object;
+        let file_len = tail.offset + u64::from(tail.len);
+        let file = File {
+            object,
+            len: file_len,
+            session: session.clone(),
+        };
+        Cell::read((tail, None::<Span>), move |(tail, prefix)| {
+            // ...
+            // A large footer needs only the prefix missing from the tail.
+            let footer = if size <= end {
+                self.parse_footer(&tail[end - size..end])?
+            } else if let Some(prefix) = prefix {
+                self.parse_footer(&[&prefix[..], &tail[..end]].concat())?
+            } else {
+                return Ok(Step::More(Span {
+                    object,
+                    offset,
+                    len: u32::try_from(size - end)?,
+                }));
+            };
+            let plan = self.build_plan(&file, footer)?.holding_bytes(
+                object,
+                file_len - tail.len() as u64,
+                tail.clone(),
+            );
+            Ok(Step::Ready(Arc::new(plan), size.saturating_add(tail.len())))
+        })
     }
-    let pages = rows.div_ceil(PAGE_ROWS);
-    let row_ends: Arc<[u64]> = (1..=pages).map(|p| (p * PAGE_ROWS).min(rows)).collect();
-    let ends = Arc::clone(&row_ends);
-    let fine = ColumnPlan::lazy(i64_ty.clone(), row_ends, move |i| {
-        let start = if i == 0 { 0 } else { ends[i - 1] };
-        let len = ends[i] - start;
-        let page = Range { off: range.off + start * 8, len: len * 8 };
-        Ok(Arc::new(ColumnPlan::array(
-            len,
-            i64_ty.clone(),
-            span(object, file_len, page)?,
-            move |b| decode_i64(b, len),
-        )))
-    })?;
-    whole.with_refine(Cell::ready(Arc::new(fine)))
 }
 ```
 
-`whole` decodes all 20,000 rows together. [`ColumnPlan::lazy`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs) declares twenty 1,000-row (`8,000`-byte) pages without building plans for pages never visited. Because `i64` values are fixed-width, the refinement uses `Cell::ready`; for variable-length pages, parse an on-disk page index in `Cell::read` instead (as `scandal-tablet` does for `price`). Exposing both layouts lets [the cost model](../internals/cost.md) pick the cheaper one per query. Exposing only fine pages forces a full scan to decode 20 pages per group instead of 1; exposing only `whole` forces a one-row lookup to read all `160,000` bytes.
+The omitted lines validate the 8-byte trailer and compute the footer `size` and `offset`. A `Span` names `(object, offset, len)` on one numbered file. This example passes `Span::trailer`, which supplies up to `Span::TRAILER_BYTES` (65,535 bytes) at the end of the file. On object storage, `Span::first` may supply the entire file.
 
-Run Step 4 (printing each read's byte range):
+`Cell::read` pairs input requests with a closure returning a `Step`, using `None::<Span>` to reserve one follow-up read. When the footer plus trailer exceeds `tail`, `Step::More` fetches only the missing prefix and runs the closure again with both buffers. Co-needed spans inside one `Cell` or leaf must be disjoint on the same object, whereas alternative layouts under a refinement may overlap.
+
+`Plan::holding_bytes` records where `tail` starts so later reads inside that range reuse those bytes and overlapping reads trim at that offset. The second argument to `Step::Ready`, `size.saturating_add(tail.len())`, reports the resident weight of the parsed footer and retained tail for cross-scan cache accounting in `Store`. Because this cell is unkeyed, that weight does not reserve bytes in the scan's [memory](../internals/memory.md) budget. Read buffers carry their own charges.
+
+## Describe rows and columns
+
+Every `Plan` carries a non-nullable Vortex `DType::Struct` schema. For `Layout::Plain`, `open_file` calls `File::plain_plan`, which joins four `Plan::group` nodes with `Plan::concat`.
+
+In [`lib.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/file-format/src/lib.rs):
+
+```rust
+fn schema() -> DType {
+    DType::Struct(
+        StructFields::new(
+            ["id", "status"].into(),
+            vec![
+                DType::Primitive(PType::I64, NonNullable),
+                DType::Utf8(NonNullable),
+            ],
+        ),
+        NonNullable,
+    )
+}
+```
+
+In [`reader.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/file-format/src/reader.rs):
+
+```rust
+impl File {
+    pub(crate) fn plain_plan(&self, groups: Vec<Group>) -> VortexResult<Plan> {
+        self.groups(groups, Self::ids, Self::statuses)
+    }
+
+    pub(crate) fn ids(&self, group: &Group) -> VortexResult<ColumnPlan> {
+        self.id_range(group.rows, group.ids)
+    }
+
+    pub(crate) fn statuses(&self, group: &Group) -> VortexResult<ColumnPlan> {
+        self.strings(group.rows, group.statuses)
+    }
+
+    pub(crate) fn groups(
+        &self,
+        groups: Vec<Group>,
+        ids: impl Fn(&Self, &Group) -> VortexResult<ColumnPlan>,
+        statuses: impl Fn(&Self, &Group) -> VortexResult<ColumnPlan>,
+    ) -> VortexResult<Plan> {
+        let mut parts = Vec::new();
+        for group in groups {
+            let columns = Children::resident(vec![
+                Arc::new(ids(self, &group)?),
+                Arc::new(statuses(self, &group)?),
+            ]);
+            parts.push(Arc::new(Plan::group(group.rows, schema(), columns)?));
+        }
+        Plan::concat(schema(), parts)
+    }
+
+    pub(crate) fn id_range(&self, rows: u64, range: Range) -> VortexResult<ColumnPlan> {
+        vortex_ensure!(
+            rows.checked_mul(8) == Some(range.len),
+            "wrong i64 byte length"
+        );
+        let allocator = self.session.allocator();
+        Ok(ColumnPlan::array(
+            rows,
+            DType::Primitive(PType::I64, NonNullable),
+            self.span(range)?,
+            move |bytes| decode_i64(bytes, allocator.clone()),
+        ))
+    }
+
+    pub(crate) fn strings(&self, rows: u64, range: Range) -> VortexResult<ColumnPlan> {
+        let allocator = self.session.allocator();
+        Ok(ColumnPlan::array(
+            rows,
+            DType::Utf8(NonNullable),
+            self.span(range)?,
+            move |bytes| decode_strings(bytes, allocator.clone()),
+        ))
+    }
+}
+```
+
+`Children::resident` hands `Plan::group` the column plans in the field order of `schema()`, with `id` at slot 0 and `status` at slot 1 ([Plans](../internals/plans.md)). `ColumnPlan::array` declares a leaf decoding one byte range into `rows` values, and `self.session.allocator()` retrieves the session's `BufferAllocatorRef`.
+
+ScanDAL trusts every `Span` you construct, so validate every range against the file length and use checked arithmetic for byte lengths. In [`lib.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/file-format/src/lib.rs):
+
+```rust
+impl File {
+    fn span(&self, r: Range) -> VortexResult<Span> {
+        vortex_ensure!(
+            r.off <= self.len && r.len <= self.len - r.off,
+            "range past end of file"
+        );
+        Ok(Span {
+            object: self.object,
+            offset: r.off,
+            len: u32::try_from(r.len)?,
+        })
+    }
+}
+```
+
+Checking `r.off <= self.len` and `r.len <= self.len - r.off` prevents `u64` overflow. `Span::offset` accepts offsets past 4 GiB, while `Span::len` must fit in `u32`.
+
+## Write the column decoders
+
+A leaf closure decodes raw bytes into a Vortex `ArrayRef`, a type-erased column array. In [`reader.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/file-format/src/reader.rs):
+
+```rust
+fn decode_i64(bytes: &[u8], allocator: BufferAllocatorRef) -> VortexResult<ArrayRef> {
+    vortex_ensure!(bytes.len().is_multiple_of(8), "truncated id");
+    let mut values = BufferMut::with_capacity_in(bytes.len() / 8, allocator);
+    for chunk in bytes.as_chunks::<8>().0 {
+        values.push(i64::from_le_bytes(*chunk));
+    }
+    Ok(PrimitiveArray::new(values.freeze(), Validity::NonNullable).into_array())
+}
+
+fn decode_strings(mut bytes: &[u8], allocator: BufferAllocatorRef) -> VortexResult<ArrayRef> {
+    let mut out = VarBinViewBuilder::with_capacity_in(DType::Utf8(NonNullable), 0, allocator);
+    while !bytes.is_empty() {
+        let (len, rest) = bytes
+            .split_first_chunk::<4>()
+            .ok_or_else(|| vortex_err!("truncated string length"))?;
+        let n = u32::from_le_bytes(*len) as usize;
+        vortex_ensure!(rest.len() >= n, "truncated string body");
+        let s = std::str::from_utf8(&rest[..n]).map_err(|e| vortex_err!("{e}"))?;
+        out.append_value(s);
+        bytes = &rest[n..];
+    }
+    Ok(out.finish())
+}
+```
+
+ScanDAL checks each returned array's length and `DType` against the leaf declaration and fails the scan on a mismatch. Decoders run only for columns and groups surviving projection and pruning, may run concurrently across workers, and may run again if memory pressure discards a speculative result. Every decoder, cell parser, and lazy builder must stay synchronous, repeatable, and free of I/O, blocking locks, thread spawns, and clock reads.
+
+Both decoders allocate through `self.session.allocator()` so host accounting and buffer pooling cover output buffers ([Decoding](../internals/decoding.md)).
+
+## Audit and scan the plain reader
+
+Check `open_file` eagerly with `scandal::audit::file`, enabled by the `audit` feature on `scandal`. In [`lib.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/file-format/src/lib.rs):
+
+```rust
+let data = self.sample()?;
+let session = new_scan_session();
+let tail = Span::trailer(0, data.len() as u64);
+let audited = scandal::audit::file(self.open_file(tail, &session), &data, &session)?;
+assert_eq!(audited.len(), 80_000);
+println!("audit: {} rows ok", audited.len());
+```
+
+`audit::file` checks disjoint inputs, retained bytes, decoded types and row counts, zone facts, and refinement equivalence, then returns all visible rows. It does not know what the writer intended, so compare decoded rows against an independent oracle as shown in [Test an integration](testing.md#audit-the-plan-and-check-sparse-selections).
+
+In the `plain` output above, the full scan reads the tail plus four contiguous groups in 5 reads and decodes 8 pages. On `id >= 65000`, ScanDAL reads and tests `id` first even without statistics. Because `status` sits between the `id` ranges on disk, it issues four separate `id` reads after the tail and a sixth read for group 3's `status`. That cuts `pages_decoded` from 8 to 5 and `bytes_read` from `1,440,165` to `840,167`, at the cost of one extra read request.
+
+## Add per-group statistics
+
+The `Statistics` layout stores `(id_min, id_max)` per group in the footer. Attaching those [facts](../reference/glossary.md#fact "Something known about stored values without reading them, such as statistics, a dictionary or a Bloom filter.") as a `ZoneTable` lets ScanDAL skip non-matching groups before reading value pages ([The evidence lattice](../internals/evidence.md)).
+
+In [`statistics.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/file-format/src/statistics.rs):
+
+```rust
+impl File {
+    pub(crate) fn statistics_plan(&self, footer: Footer) -> VortexResult<Plan> {
+        let Footer { groups, bounds } = footer;
+        let plan = self.groups(groups, Self::ids, Self::statuses)?;
+        self.with_statistics(plan, &bounds)
+    }
+
+    pub(crate) fn with_statistics(&self, plan: Plan, bounds: &[(i64, i64)]) -> VortexResult<Plan> {
+        let Shape::Concat { row_ends, .. } = plan.shape() else {
+            unreachable!()
+        };
+        let mins = PrimitiveArray::from_iter(bounds.iter().map(|g| g.0)).into_array();
+        let maxs = PrimitiveArray::from_iter(bounds.iter().map(|g| g.1)).into_array();
+        let zones = ZoneTable::try_new(
+            DType::Primitive(PType::I64, NonNullable),
+            Arc::clone(row_ends),
+            ZoneColumns {
+                min: Some(mins),
+                upper: Some(InclusiveUpper(maxs)),
+                min_exact: Some(Mask::new_true(bounds.len())),
+                max_exact: Some(Mask::new_true(bounds.len())),
+                ..Default::default()
+            },
+            &mut ExecutionCtx::new(self.session.clone()),
+        )?;
+        let zones = Cell::ready(zones);
+        Ok(plan.with_field_zones(move |path| {
+            matches!(path, [field] if field.0 == 0).then(|| zones.clone())
+        }))
+    }
+}
+```
+
+`ZoneTable` aligns one bound per [zone](../reference/glossary.md#zone "A run of rows that one statistic summarizes, such as a Parquet page or row group, or a Vortex zone spanning several pages.") to `row_ends` from `Shape::Concat` (`[20_000, 40_000, 60_000, 80_000]`), and `Plan::with_field_zones` binds it to field `0` (`id`). ScanDAL trusts `min` and `InclusiveUpper` without rechecking them per scan, so unsound bounds silently drop rows. Setting `min_exact` and `max_exact` certifies that each bound occurs in its group, enabling metadata `MIN` and `MAX`. For per-zone sums, null counts, and NaN rules, see [Answer aggregates from metadata](../reference/file-format-api.md#answer-aggregates-from-metadata).
+
+Run `cargo run -p tutorial-file-format --bin statistics`: on `id >= 65000`, `zones_stats=3` rules out groups 0 through 2 before any data read, leaving only group 3 to read and test.
+
+## Expose dictionaries instead of expanding them
+
+Expanding dictionary codes inside a decoder forces ScanDAL to read and decode every code before filtering. Supplying entries and integer codes as separate `ColumnPlan`s lets ScanDAL test the small dictionary first and skip the code page whenever no entry matches ([Staying encoded](../internals/encoded.md)).
+
+The `Dictionary` layout places each group's distinct strings right before the footer inside the tail read and stores `u16` codes in the group body. In [`dictionary.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/file-format/src/dictionary.rs):
+
+```rust
+impl File {
+    pub(crate) fn dictionary_plan(&self, footer: Footer) -> VortexResult<Plan> {
+        let Footer { groups, bounds } = footer;
+        let plan = self.groups(groups, Self::ids, Self::dictionary)?;
+        self.with_statistics(plan, &bounds)
+    }
+
+    pub(crate) fn dictionary(&self, group: &Group) -> VortexResult<ColumnPlan> {
+        let (dict, count) = group
+            .dictionary
+            .ok_or_else(|| vortex_err!("missing dictionary"))?;
+        let rows = group.rows;
+        let codes = group.statuses;
+        let entries = self.strings(count, dict)?;
+        vortex_ensure!(
+            rows.checked_mul(2) == Some(codes.len),
+            "wrong u16 byte length"
+        );
+        let allocator = self.session.allocator();
+        let codes = ColumnPlan::array(
+            rows,
+            DType::Primitive(PType::U16, NonNullable),
+            self.span(codes)?,
+            move |bytes| {
+                let mut values = BufferMut::with_capacity_in(bytes.len() / 2, allocator.clone());
+                for chunk in bytes.as_chunks::<2>().0 {
+                    values.push(u16::from_le_bytes(*chunk));
+                }
+                Ok(PrimitiveArray::new(values.freeze(), Validity::NonNullable).into_array())
+            },
+        );
+        ColumnPlan::dict(Arc::new(codes), Arc::new(entries))
+    }
+}
+```
+
+`ColumnPlan::dict` checks that codes are integers and entries are not structs, compiles `entries` into a shared cell on the dictionary node, and checks code bounds when binding decoded codes. Because all four dictionaries sit inside the retained tail, `holding_bytes` serves them without another read.
+
+Run `cargo run -p tutorial-file-format --bin dictionary`: storing `u16` codes shrinks the file to `800,460` bytes, and `zones_dict=3` rejects groups 0, 1, and 3 on `status = 'refunded'` without reading their codes.
+
+## Offer pages as a finer layout
+
+Expose every finer equivalent layout as a [refinement](../reference/glossary.md#refinement "A finer layout of rows that a plan already describes, such as the pages listed in a Parquet offset index.") so ScanDAL's [cost model](../internals/cost.md) can pick coarse or fine per query from surviving rows and measured storage speed. `Paged` keeps the `Dictionary` file layout and slices each `id` group into `PAGE_ROWS = 1_000`-row pages.
+
+In [`pages.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/file-format/src/pages.rs):
+
+```rust
+impl File {
+    pub(crate) fn paged_plan(&self, footer: Footer) -> VortexResult<Plan> {
+        let Footer { groups, bounds } = footer;
+        let plan = self.groups(groups, Self::paged_ids, Self::dictionary)?;
+        self.with_statistics(plan, &bounds)
+    }
+
+    fn paged_ids(&self, group: &Group) -> VortexResult<ColumnPlan> {
+        let whole = self.ids(group)?;
+        let rows = group.rows;
+        let range = group.ids;
+        if rows <= PAGE_ROWS {
+            return Ok(whole);
+        }
+        let pages = rows.div_ceil(PAGE_ROWS);
+        let row_ends: Arc<[u64]> = (1..=pages).map(|p| (p * PAGE_ROWS).min(rows)).collect();
+        let file = self.clone();
+        let fine = ColumnPlan::lazy(
+            DType::Primitive(PType::I64, NonNullable),
+            row_ends,
+            move |i| {
+                let start = i as u64 * PAGE_ROWS;
+                let len = PAGE_ROWS.min(rows - start);
+                let page = Range {
+                    off: range.off + start * 8,
+                    len: len * 8,
+                };
+                Ok(Arc::new(file.id_range(len, page)?))
+            },
+        )?;
+        whole.with_refine(Cell::ready(Arc::new(fine)))
+    }
+}
+```
+
+`ColumnPlan::lazy` declares page row ends without building child plans until visited, and `ColumnPlan::with_refine` attaches the finer layout. A refinement must decode to the exact same values and row addresses as its coarse plan.
 
 ```sh
-cargo run --bin step4
+cargo run -p tutorial-file-format --bin pages
 ```
 
 ```text
@@ -253,13 +374,26 @@ status = 'refunded': rows=1 reads=3 bytes_read=113535/800460 values_tested=20000
   spans: [734925..800460, 560000..600000, 400000..408000]
 ```
 
-On the full scan, ScanDAL declines the refinement (`pages_decoded=8`, whole groups read). On `status = 'refunded'`, it takes the refinement and reads only the tail (`734925..800460`), group 2's codes (`560000..600000`), and page 0 of group 2's `id` (`400000..408000`, `8,000` bytes), dropping `bytes_read` from `265,535` to `113,535`.
+On the full scan, ScanDAL declines the refinement and reads each group whole, trimming group 3 at `734925` where the retained tail begins. On `status = 'refunded'`, only row 500 of group 2 survives, so ScanDAL takes the refinement and reads only page 0 of group 2's `id` (`400000..408000`, 8,000 bytes).
 
-## Step 5: Register the format for DataFusion and DuckDB
+| Query | Layout | File bytes | Reads | Bytes read | Values tested | Zones pruned | Pages decoded |
+| --- | --- | ---: | ---: | ---: | ---: | --- | ---: |
+| `id >= 65000` | `Plain` | 1,440,165 | 6 | 840,167 | 80,000 | 0 | 5 |
+| `id >= 65000` | `Statistics` | 1,440,229 | 3 | 360,231 | 20,000 | 3 stats | 2 |
+| `id >= 65000` | `Dictionary` | 800,460 | 2 | 200,460 | 20,000 | 3 stats | 2 |
+| `id >= 65000` | `Paged` | 800,460 | 2 | 200,460 | 20,000 | 3 stats | 2 |
+| `status = 'refunded'` | `Plain` | 1,440,165 | 6 | 1,120,165 | 80,000 | 0 | 5 |
+| `status = 'refunded'` | `Statistics` | 1,440,229 | 6 | 1,120,229 | 80,000 | 0 | 5 |
+| `status = 'refunded'` | `Dictionary` | 800,460 | 3 | 265,535 | 20,000 | 3 dict | 2 |
+| `status = 'refunded'` | `Paged` | 800,460 | 3 | 113,535 | 20,000 | 3 dict | 2 |
 
-To query `.tiny` files by SQL name without writing host-specific code, implement [`FileFormat`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/format.rs) and add `Tiny` to a [`Formats`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/format.rs) registry.
+On `Dictionary` and `Paged`, `values_tested=20000` for `status = 'refunded'` counts code checks on group 2, not string comparisons across dictionaries.
 
-Implement `FileFormat`:
+## Query it from SQL
+
+Implement `FileFormat` to expose a reader by name and extension. Here `Tiny` wraps `Layout::Paged.open_file`, which expects ten-word footer records. Do not point it at a `Plain` or `Statistics` file, because the shared `b"TINY"` magic does not distinguish their shorter footers.
+
+In [`sql.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/file-format/src/bin/sql.rs):
 
 ```rust
 #[derive(Debug, Clone, Copy)]
@@ -272,38 +406,39 @@ impl FileFormat for Tiny {
     fn extensions(&self) -> &[&str] {
         &["tiny"]
     }
-    fn open(&self, tail: Span, _session: &VortexSession) -> Cell<Arc<Plan>> {
-        open_file(tail)
+    fn open(&self, tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
+        Layout::Paged.open_file(tail, session)
     }
 }
 ```
 
-Use a multi-threaded Tokio runtime for the SQL call. Pass `Formats::new().file(Tiny)` (or `scandal_formats::defaults().file(Tiny)` to include built-in readers) to the DataFusion adapter via [`register_table_functions_with`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/sources.rs):
+Collect readers into a `Formats` registry with `Formats::new().file(Tiny)`, or chain onto `scandal_formats::defaults()` to keep the built-in readers. In [DataFusion](../engines/datafusion.md), `register_table_functions_with(&ctx, formats)` makes `scandal_tiny(...)` available in SQL. Calling it requires a multi-threaded Tokio runtime.
+
+In [`sql.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/file-format/src/bin/sql.rs):
 
 ```rust
-let ctx = SessionContext::new();
-let formats = Formats::new().file(Tiny);
-register_table_functions_with(&ctx, formats)?;
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("orders.tiny");
+    std::fs::write(&path, Layout::Paged.sample()?)?;
 
-let sql = format!(
-    "SELECT id, status FROM scandal_tiny('{}') WHERE status = 'refunded'",
-    path.display()
-);
-ctx.sql(&sql).await?.show().await?;
+    let state = register_rules(SessionStateBuilder::new().with_default_features()).build();
+    let ctx = SessionContext::new_with_state(state);
+    let formats = Formats::new().file(Tiny);
+    register_table_functions_with(&ctx, formats)?;
+
+    let sql = format!(
+        "SELECT id, status FROM scandal_tiny('{}') WHERE status = 'refunded'",
+        path.display().to_string().replace('\'', "''")
+    );
+    let batches = ctx.sql(&sql).await?.collect().await?;
+    // ...
+}
 ```
-
-The DuckDB adapter takes the same `Formats` value through [`register_formats`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/registration.rs):
-
-```rust
-db.register_formats(scandal::session::new_scan_session(), Formats::new().file(Tiny))?;
-```
-
-Both adapters run `Formats::validate` and `Formats::functions` on registration. Naming the format `"tiny"` registers `scandal_tiny` (plus a `SCANDAL_TINY` table factory in [DataFusion](../engines/datafusion.md), and the revision and row-position helpers described in [DuckDB](../engines/duckdb.md)). If a *table format* (such as Iceberg or Lance) shares the name, the file function becomes `scandal_<name>_file`. Registration rejects empty names, duplicate names within each kind of format, and extensions with a dot (`".tiny"`) or slash.
-
-Run Step 5:
 
 ```sh
-cargo run --features datafusion --bin step5
+cargo run -p tutorial-file-format --features datafusion --bin sql
 ```
 
 ```text
@@ -314,32 +449,4 @@ cargo run --features datafusion --bin step5
 +-------+----------+
 ```
 
-## What else a format can offer
-
-A minimal reader needs only `FileFormat`, a footer `Cell`, `Plan::group`, `Plan::concat`, and `ColumnPlan::array`. Everything else is optional and declared on the same plan tree:
-
-| Capability | API | Existing reader |
-| --- | --- | --- |
-| Bloom filters | `Plan::with_membership`, [`Membership`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition/zones.rs), `ZoneTable::with_membership` (equality and `IN` exclusion) | [`scandal-parquet/src/file.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-parquet/src/file.rs), [`scandal-parquet/src/bloom/mod.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-parquet/src/bloom/mod.rs) |
-| Deletes | `Plan::deletes` (`true` = deleted, opposite of `ColumnPlan::nullable`; addresses stay fixed) | [`scandal-tablet/src/lib.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-tablet/src/lib.rs), [`scandal-lance-table/src/lib.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-lance-table/src/lib.rs) |
-| Nested columns | `Plan::structure`, `ColumnPlan::list`, `ColumnPlan::nullable` | [`scandal-tablet/src/lib.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-tablet/src/lib.rs), [`scandal-parquet/src/nested/mod.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-parquet/src/nested/mod.rs), [`scandal-vortex/src/column.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-vortex/src/column.rs) |
-| Sorted columns | `Plan::with_order`, [`Order`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs), `SortKey` (row arrangement for range narrowing and Top-N; never evidence) | [`scandal-parquet/src/file.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-parquet/src/file.rs), [`scandal-vortex/src/file.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-vortex/src/file.rs) |
-| Metadata aggregates | `ZoneColumns` (`sum`, `min_exact`, `max_exact`, `null_count`, `nan_count`, `distinct_count`), `FileFormat::dense` ([Aggregates](../internals/aggregates.md)) | [`scandal-vortex/src/stats/zone_table.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-vortex/src/stats/zone_table.rs), [`scandal-parquet/src/stats.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-parquet/src/stats.rs) |
-| Selective decoders | [`Codec`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs), `Cuts::Anywhere` (decode selected rows or share parses) | [`scandal-tablet/src/fixed.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-tablet/src/fixed.rs), [`scandal-tablet/src/price.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-tablet/src/price.rs) |
-| Sidecar row indexes | `Plan::with_index`, [`Index`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/index.rs) (candidate row sets per condition) | [`scandal/src/plan/index.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/index.rs) |
-| Sharing and options | `Plan::holding`, `Cell::keyed`, `FileFormat` (`options`, `bind`, `check`, `trailer`, `alignment`), [Table formats](table-format.md) | [`scandal/src/format.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/format.rs), [`scandal/src/plan.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs) |
-
-Every reader must uphold four invariants that ScanDAL trusts at query time:
-
-- Callbacks stay pure and synchronous: no reads, blocking locks across waits, thread spawns, or clock reads.
-- Co-needed byte ranges inside one recipe are disjoint on one object; share common bytes through a `Cell` (`with_refine` alternatives may overlap).
-- Byte ranges, row counts, data types, and boolean polarities are exact; bounds-check every `Span` and use checked row-count arithmetic.
-- Facts are sound: `min` may round down and `InclusiveUpper` may round up, `min_exact`/`max_exact` require attainment, `sum` is exact without overflow or rounding, and `Membership::excludes` returns `true` only when no match can exist.
-
-## Going further
-
-A [`Codec`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs) decodes selected values straight into the output with [`Destination`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/gather/destination/mod.rs). For Parquet value pages, the codec decodes the selected values before the scan evaluates expressions. A dictionary column exposes its entries and codes separately, so the scan can test each entry once.
-
-Under nullable structs, a child [`ZoneTable`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition/zones.rs) excludes ancestor nulls unless you call `ZoneTable::including_parent_nulls` (as in Parquet). If a nullable struct's validity is repeated across descendant streams, pass those relative paths to [`ColumnPlan::struct_flags`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/file.rs) so ScanDAL reads flags from a projected child.
-
-Run `scandal::audit::file` and the shared partial-selection harness `shares::check` on your fixtures; see [Test a format or an engine](testing.md).
+For DuckDB registration, see [DuckDB](../engines/duckdb.md). For table factory naming, collisions, and the full format API, see [File format reference](../reference/file-format-api.md). To test partial selections, truncation, and footer corruption, see [Test an integration](testing.md).

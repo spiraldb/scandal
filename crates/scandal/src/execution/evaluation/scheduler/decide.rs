@@ -221,6 +221,7 @@ impl File {
                     array,
                     held,
                     ranks,
+                    histogram,
                     ..
                 }) = value.as_mut()
                 else {
@@ -250,6 +251,8 @@ impl File {
                     std::mem::replace(held, credit),
                     std::mem::replace(array, dense),
                 ));
+                // The old bins describe the original selection.
+                *histogram = None;
                 *under = wanted;
                 *ranks = None;
             }

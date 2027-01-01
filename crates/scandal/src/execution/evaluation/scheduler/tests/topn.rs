@@ -1076,3 +1076,98 @@ fn grouped_mixed_order_matches_final_merge_with_nulls() {
         assert_eq!(actual, run(Wanted::All));
     }
 }
+
+#[test]
+fn nested_resident_bounds_rank_reads_and_keep_cross_file_ties() {
+    let keys = [9i64, 2, 1, 2];
+    let mut files = vec![];
+    for (file, pair) in keys.as_chunks::<2>().0.iter().enumerate() {
+        let groups: Vec<_> = pair
+            .iter()
+            .enumerate()
+            .map(|(i, &key)| table(vec![ints([key], &[1], (file * 2 + i) as u64 * 100)]))
+            .collect();
+        let zones: Vec<_> = pair
+            .iter()
+            .map(|&key| Zone {
+                min: Some(key.into()),
+                upper: Some(InclusiveUpper(key.into())),
+                null_count: Some(0),
+                ..Default::default()
+            })
+            .collect();
+        let bounds = ZoneTable::from_zones(
+            DType::Primitive(PType::I64, NonNullable),
+            [1, 2].into(),
+            &zones,
+            &mut ExecutionCtx::new(crate::session::new_scan_session()),
+        )
+        .unwrap();
+        let cell = Cell::derived(Arc::new(bounds), (), |bounds, _| Ok(bounds.clone()));
+        let file = Plan::concat(groups[0].dtype().clone(), groups).unwrap();
+        files.push(
+            Arc::new(file)
+                .with_catalog(move |_| Some(cell.clone()))
+                .unwrap(),
+        );
+    }
+    // Only the two files have zones. The root knows their row ranges.
+    let dtype = files[0].dtype().clone();
+    let plan = Arc::new(Plan::concat(dtype.clone(), files).unwrap());
+    let query = Query {
+        rows: None,
+        filter: None,
+        ordered: false,
+        wanted: Wanted::TopN(TopN {
+            keys: vec![OrderKey {
+                expr: col("a").bind(&dtype).unwrap(),
+                descending: false,
+                nulls_first: false,
+            }],
+            limit: 2,
+            offset: 0,
+            complete: false,
+            float_order: FloatOrder::TotalOrder,
+        }),
+        emit: Path::project(&dtype, vec![FieldOrdinal(0).into()]).unwrap(),
+    };
+    let scan = scan::Scan::open(
+        plan,
+        query,
+        Config {
+            workers: 1,
+            reads: 1,
+            objects: vec![Object {
+                name: vec![1],
+                revision: vec![],
+            }]
+            .into(),
+            ..Config::new(crate::session::new_scan_session())
+        },
+    )
+    .unwrap();
+    let mut worker = scan.worker();
+    let mut seen = vec![];
+    let mut positions = vec![];
+    for i in 0..1000 {
+        match worker.step(|| i).unwrap() {
+            Progress::Done => break,
+            Progress::Output(batch) => positions.extend(batch.positions()),
+            _ => {}
+        }
+        for read in reads(&scan) {
+            seen.push(read.span().offset);
+            let len = read.span().len;
+            read.complete(i, Ok(vec![0; len as usize].into()));
+        }
+    }
+    assert_eq!(seen.first(), Some(&200));
+    positions.sort_unstable();
+    let mut sorted = keys;
+    sorted.sort_unstable();
+    let expected: Vec<_> = (0..keys.len())
+        .filter(|&i| keys[i] <= sorted[1])
+        .map(|i| i as u64)
+        .collect();
+    assert_eq!(positions, expected);
+}

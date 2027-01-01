@@ -2,7 +2,9 @@ use super::*;
 use arrow_array::Float64Array;
 use arrow_schema::SortOptions;
 use datafusion::catalog::TableProvider;
-use datafusion::physical_expr::AcrossPartitions;
+use datafusion::physical_expr::{AcrossPartitions, PhysicalSortExpr};
+use datafusion::physical_optimizer::pushdown_sort::PushdownSort;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use parquet::file::metadata::SortingColumn;
 use std::path::PathBuf;
 
@@ -50,7 +52,11 @@ async fn check(table: ScandalTable, first: bool, sorted: bool, expected: &[Optio
     assert_eq!(text.contains("SortExec"), !sorted, "{text}");
     assert_eq!(files.io(), io);
     let batches = collect(plan, ctx.task_ctx()).await.unwrap();
-    let actual = batches
+    assert_eq!(keys(&batches), expected, "{text}");
+}
+
+fn keys(batches: &[RecordBatch]) -> Vec<Option<i64>> {
+    batches
         .iter()
         .flat_map(|b| {
             b.column(0)
@@ -59,8 +65,35 @@ async fn check(table: ScandalTable, first: bool, sorted: bool, expected: &[Optio
                 .unwrap()
                 .iter()
         })
-        .collect::<Vec<_>>();
-    assert_eq!(actual, expected, "{text}");
+        .collect()
+}
+
+#[tokio::test]
+async fn global_topk_merges_ordered_scan_partitions() -> datafusion::common::Result<()> {
+    let dir = TempDir::new()?;
+    let path = file(
+        &dir,
+        "sorted",
+        Arc::new(Int64Array::from_iter_values(0..12)),
+        Some(true),
+    );
+    let table = ScandalTable::open([path], scandal_formats::defaults()).await?;
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .with_target_partitions(3)
+            .with_batch_size(2),
+    );
+    let scan = table.scan(&ctx.state(), None, &[], None).await?;
+    let key = PhysicalSortExpr::new_default(col("k", &scan.schema())?);
+    let input = Arc::new(CoalescePartitionsExec::new(scan));
+    let sort = SortExec::new([key].into(), input).with_fetch(Some(5));
+    let plan = PushdownSort::new().optimize(Arc::new(sort), &ConfigOptions::default())?;
+    let text = displayable(plan.as_ref()).indent(false).to_string();
+    assert!(plan.is::<SortPreservingMergeExec>(), "{text}");
+    assert_eq!(plan.fetch(), Some(5));
+    let batches = collect(plan, ctx.task_ctx()).await?;
+    assert_eq!(keys(&batches), [0, 1, 2, 3, 4].map(Some), "{text}");
+    Ok(())
 }
 
 #[tokio::test]

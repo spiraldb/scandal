@@ -2,17 +2,30 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::dict::{DictArrayExt, DictArraySlotsExt};
+use vortex_array::arrays::{VarBinView, VarBinViewArray};
+use vortex_array::buffer::BufferHandle;
 use vortex_array::stats::{Stat, StatsProvider};
 use vortex_mask::Mask;
 
 use super::*;
+use crate::kernel::histogram::Counts;
 
 pub(super) struct DictionaryCodes {
     codes: PrimitiveArray,
     valid: Mask,
     dict_len: usize,
+}
+
+#[inline]
+pub(super) fn checked_slot(
+    code: impl TryInto<usize> + Copy + std::fmt::Display,
+    dict_len: usize,
+) -> VortexResult<usize> {
+    code.try_into()
+        .ok()
+        .filter(|&slot| slot < dict_len)
+        .ok_or_else(|| vortex_err!("dictionary code {code} out of bounds for {dict_len} values"))
 }
 
 impl DictionaryCodes {
@@ -26,22 +39,6 @@ impl DictionaryCodes {
         })
     }
 
-    #[inline]
-    fn checked_slot(
-        &self,
-        code: impl TryInto<usize> + Copy + std::fmt::Display,
-    ) -> VortexResult<usize> {
-        code.try_into()
-            .ok()
-            .filter(|&slot| slot < self.dict_len)
-            .ok_or_else(|| {
-                vortex_err!(
-                    "dictionary code {code} out of bounds for {} values",
-                    self.dict_len
-                )
-            })
-    }
-
     /// Reserve the extra slot only for null codes. Null payloads are arbitrary.
     pub(super) fn for_each(&self, mut visit: impl FnMut(usize)) -> VortexResult<()> {
         let all_valid = self.valid.all_true();
@@ -51,7 +48,7 @@ impl DictionaryCodes {
                     visit(self.dict_len);
                     continue;
                 }
-                let slot = self.checked_slot(code)?;
+                let slot = checked_slot(code, self.dict_len)?;
                 visit(slot);
             }
         });
@@ -258,7 +255,7 @@ pub(super) fn try_eval_dict_key_group_by(
     // and a code pointing at a null value belong to one group. Splitting a
     // group by code can reorder its rows even if each slot is stable.
     if aggs.iter().any(|req| !req.permits_reordered_partials())
-        && !unique_non_null(raw_values, ctx)?
+        && (dict_len > n || !unique_non_null(raw_values, ctx)?)
         && !distinct_keys(&key_col, ctx)?
     {
         // A scalar can map several dictionary entries to the same key.
@@ -339,7 +336,8 @@ pub(crate) fn count_partial(
     batch: &ArrayRef,
     key: &BoundExpression,
     requests: &[AggRequest],
-    counts: &[u64],
+    counts: &Counts,
+    filter: Option<&crate::kernel::histogram::BinFilter>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let array = eval_expr_preserving_encoding(batch, key)?;
@@ -347,28 +345,87 @@ pub(crate) fn count_partial(
         return Ok(None);
     };
     let entries = dict.values().len();
-    let hits = counts[..entries]
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &c)| (c != 0).then_some(i as u32))
-        .collect::<Vec<_>>();
-    let keys = materialize_dict_hit_keys(
-        dict.values(),
-        &hits,
-        counts[entries] != 0,
-        key.dtype(),
-        ctx.allocator(),
-    )?;
+    let saw_null = counts[entries] != 0 && filter.is_none_or(|f| f.null);
+    // All entries survive in dictionary order. Keep the dictionary's owned
+    // view and payload buffers and only drop the histogram's null slot.
+    let dense = dict.values().is::<VarBinView>()
+        && !saw_null
+        && filter.is_none_or(|f| f.entries.all_true())
+        && !counts[..entries].contains(&0);
+    let mut shared = dense;
+    let need_counts = !requests.is_empty();
+    let (keys, counts) = if dense {
+        let mut keys = dict.values().clone();
+        if keys.dtype() != key.dtype() {
+            keys = keys
+                .cast(key.dtype().clone())?
+                .execute::<VarBinViewArray>(ctx)?
+                .into_array();
+        }
+        let counts = need_counts.then(|| {
+            PrimitiveArray::new(counts.slice(0..entries), Validity::NonNullable).into_array()
+        });
+        (keys, counts)
+    } else {
+        // Omitting inline values releases no payload. Gather only the views
+        // when every out-of-line string still belongs to the result.
+        let mut source = if filter.is_some()
+            && !saw_null
+            && dict.values().is::<VarBinView>()
+            && dict
+                .values()
+                .validity()?
+                .execute_mask(entries, ctx)?
+                .all_true()
+        {
+            Some(dict.values().clone().execute::<VarBinViewArray>(ctx)?)
+        } else {
+            None
+        };
+        let mut hits = Vec::new();
+        for (i, &count) in counts[..entries].iter().enumerate() {
+            if count != 0 && filter.is_none_or(|f| f.entries.value(i)) {
+                hits.push(i as u32);
+            } else if source.as_ref().is_some_and(|a| !a.views()[i].is_inlined()) {
+                source = None;
+            }
+        }
+        let keys = if let Some(source) = source {
+            let views = output::buffer(
+                ctx.allocator(),
+                hits.iter().map(|&i| source.views()[i as usize]),
+            );
+            shared = true;
+            // SAFETY: Each view is copied from a valid entry, with the same
+            // payload handles in the same order. Only nullability can change.
+            unsafe {
+                VarBinViewArray::new_handle_unchecked(
+                    BufferHandle::new_host(views.into_byte_buffer()),
+                    source.data_buffers().clone(),
+                    key.dtype().clone(),
+                    Validity::from(key.dtype().nullability()),
+                )
+            }
+            .into_array()
+        } else {
+            materialize_dict_hit_keys(dict.values(), &hits, saw_null, key.dtype(), ctx.allocator())?
+        };
+        let counts = need_counts.then(|| {
+            output::primitive(
+                ctx.allocator(),
+                hits.iter()
+                    .map(|&i| counts[i as usize])
+                    .chain(saw_null.then_some(counts[entries])),
+            )
+            .into_array()
+        });
+        (keys, counts)
+    };
     let n = keys.len();
-    let counts = output::primitive(
-        ctx.allocator(),
-        hits.iter()
-            .map(|&i| counts[i as usize])
-            .chain((counts[entries] != 0).then_some(counts[entries])),
-    )
-    .into_array();
     let mut fields = vec![keys];
-    fields.resize(requests.len() + 1, counts);
+    if let Some(counts) = counts {
+        fields.resize(requests.len() + 1, counts);
+    }
     let out = StructArray::try_new(
         group_by_field_names(1, requests.len()),
         fields,
@@ -376,5 +433,9 @@ pub(crate) fn count_partial(
         Validity::NonNullable,
     )?
     .into_array();
-    adaptive::compact(out, 1, ctx).map(Some)
+    if shared {
+        Ok(Some(out))
+    } else {
+        adaptive::compact(out, 1, ctx).map(Some)
+    }
 }

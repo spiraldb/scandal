@@ -33,15 +33,14 @@ impl Entry {
             offset: 0,
             len: self.length()?.try_into()?,
         };
-        Ok(Cell::read(span, |bytes| {
+        Ok(Cell::keyed_range(span, (), |bytes, _| {
             let actions = serde_json::Deserializer::from_slice(bytes)
                 .into_iter::<Value>()
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| vortex_err!("invalid Delta log: {e}"))?;
             vortex_ensure!(!actions.is_empty(), "empty Delta log");
             Ok(Step::Ready(actions, bytes.len()))
-        })
-        .keyed_range::<Entry>(span, 0))
+        }))
     }
 }
 

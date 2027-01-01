@@ -12,8 +12,10 @@
 )]
 mod common;
 use common::*;
+use scandal::format::FileFormat;
 use scandal::plan::Span;
 use scandal::scan::LinkEstimate;
+use scandal_tablet::Tablet;
 use vortex_array::{
     ExecutionCtx, IntoArray,
     arrays::{ListArray, PrimitiveArray},
@@ -70,6 +72,10 @@ fn full_scan() {
     let g = sample();
     let data = write(&g, &[]);
     let o = run(&data, None, &ALL).unwrap();
+    let session = scandal::session::new_scan_session();
+    let open = Tablet.open(Span::trailer(0, data.len() as u64), &session);
+    let audited = scandal::audit::file(open, &data, &session).unwrap();
+    assert_eq!(audited.len(), o.rows.len());
     report("full scan", &o, data.len());
     assert_eq!(o.rows, expected(g.into_iter().flatten()));
 }

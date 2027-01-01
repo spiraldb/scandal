@@ -5,10 +5,15 @@ use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
 use arrow::datatypes::{DataType, Field};
 use bytes::Bytes;
 use lance_encoding::buffer::LanceBuffer;
-use lance_encoding::compression::BlockDecompressor;
+use lance_encoding::compression::{
+    BlockDecompressor, DecompressionStrategy, DefaultDecompressionStrategy,
+};
 #[cfg(test)]
 use lance_encoding::data::VariableWidthBlock;
 use lance_encoding::data::{DataBlock, FixedWidthDataBlock};
+use lance_encoding::format::metadata::CompressiveEncoding;
+use prost::Message;
+use scandal::plan::{Cell, Span, Step};
 use vortex_array::arrays::VarBinArray;
 use vortex_array::dtype::DType;
 #[cfg(test)]
@@ -17,6 +22,7 @@ use vortex_array::memory::MemorySessionExt;
 use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex_arrow::ArrowSessionExt;
 use vortex_buffer::{Alignment, Buffer as TypedBuffer, ByteBuffer};
+use vortex_error::VortexExpect;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
@@ -97,7 +103,67 @@ fn resident(bytes: Bytes, capacity: usize, session: &VortexSession) -> Bytes {
     }
 }
 
+/// Both stored constants and dictionaries hold all their values in one page buffer.
+#[derive(Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub(crate) enum Stored {
+    Constant,
+    Dictionary { items: u64, encoding: Vec<u8> },
+}
+
+impl Stored {
+    fn decode<R>(
+        &self,
+        bytes: &ByteBuffer,
+        field: &Field,
+        session: &VortexSession,
+    ) -> VortexResult<Step<ArrayRef, R>> {
+        let bytes = resident(
+            bytes.clone().into_bytes(),
+            bytes.backing_capacity(),
+            session,
+        );
+        let (block, len) = match self {
+            Self::Constant => (crate::constant::stored(bytes)?, 1),
+            Self::Dictionary { items, encoding } => {
+                let encoding =
+                    CompressiveEncoding::decode(encoding.as_slice()).map_err(external)?;
+                let block = DefaultDecompressionStrategy::default()
+                    .create_block_decompressor(&encoding)
+                    .map_err(external)?
+                    .decompress(Some(LanceBuffer::from_bytes(bytes, 64)), *items)
+                    .map_err(external)?;
+                (block, usize::try_from(*items)?)
+            }
+        };
+        let values = array(block, field, len, None, session)?;
+        let weight =
+            usize::try_from(values.nbytes()).vortex_expect("buffer fits the address space");
+        Ok(Step::Ready(values, weight))
+    }
+}
+
 impl Pages {
+    pub(crate) fn stored(&self, span: Span, layout: Stored) -> Cell<ArrayRef> {
+        let field = &self.field;
+        // Extension imports, including those of children, can depend on host plugins.
+        if field.extension_type_name().is_some() || field.data_type().is_nested() {
+            let pages = self.clone();
+            return Cell::read(Cell::bytes(span), move |bytes| {
+                layout.decode(&bytes, &pages.field, &pages.session)
+            });
+        }
+        let options = (layout, field.data_type().clone(), field.is_nullable());
+        Cell::keyed_range_in(
+            span,
+            None,
+            options,
+            |bytes, (layout, ty, nullable), allocator| {
+                let session = VortexSession::empty().with_allocator(allocator.clone());
+                layout.decode(bytes, &Field::new("", ty.clone(), *nullable), &session)
+            },
+        )
+    }
+
     /// Stored values can borrow their input from a coalesced read.
     pub(crate) fn resident(&self, bytes: &ByteBuffer) -> Bytes {
         resident(

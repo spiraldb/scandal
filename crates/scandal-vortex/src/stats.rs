@@ -25,7 +25,7 @@ use crate::flat;
 
 /// The whole file as one zone.
 pub(crate) fn file(
-    file: &File,
+    file: &crate::footer::binding::Metadata,
     stats: &vortex_layout::layouts::file_stats::AggregateStats,
     dtype: &DType,
     field: Option<usize>,
@@ -42,29 +42,25 @@ pub(crate) fn file(
             bounds.null_count.is_some_and(|n| n > 0),
         )
     });
+    let (sum, sum_skips_nans) = stats
+        .iter()
+        .find_map(|entry| {
+            let skips = sum_skips_nans(entry.aggregate_fn(), dtype)?;
+            let value = entry.value().as_ref().as_exact().filter(|v| !v.is_null())?;
+            Some((Some(value.clone()), skips))
+        })
+        .unwrap_or_default();
     let zone = Zone {
         estimated_distinct,
-        // NaN options are equivalent for non-floats. The footer holds
-        // finalized values, absent or null on overflow.
-        sum: stats.iter().find_map(|entry| {
-            let agg = entry.aggregate_fn();
-            if dtype.is_float() || !(agg.is::<Sum>() || agg.is::<SumV2>()) {
-                return None;
-            }
-            entry
-                .value()
-                .as_ref()
-                .as_exact()
-                .filter(|v| !v.is_null())
-                .cloned()
-        }),
+        sum,
+        sum_skips_nans,
         ..bounds
     };
     ZoneTable::from_zones(
         dtype.clone(),
         [file.footer.row_count()].into(),
         &[zone],
-        &mut file.ctx(),
+        &mut ExecutionCtx::new(file.session.clone()),
     )
 }
 
@@ -94,6 +90,12 @@ pub(crate) fn zones(file: &Arc<File>, layout: &LayoutRef) -> VortexResult<Option
     })
 }
 
+fn sum_skips_nans(agg: &AggregateFnRef, dtype: &DType) -> Option<bool> {
+    agg.as_opt::<Sum>()
+        .or_else(|| agg.as_opt::<SumV2>())
+        .map(|options| dtype.is_float() && options.skip_nans)
+}
+
 /// Zone maps store partials. Let SumV2 mask empty and overflowing
 /// states before exposing the widened value. Legacy Sum overflows to null.
 fn sums(
@@ -101,14 +103,11 @@ fn sums(
     aggregates: &[AggregateFnRef],
     dtype: &DType,
     ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<ArrayRef>> {
-    if dtype.is_float() {
-        return Ok(None);
-    }
+) -> VortexResult<(Option<ArrayRef>, bool)> {
     for agg in aggregates {
-        if !(agg.is::<Sum>() || agg.is::<SumV2>()) {
+        let Some(skips) = sum_skips_nans(agg, dtype) else {
             continue;
-        }
+        };
         let Some(column) = stats.unmasked_field_by_name_opt(agg.to_string()) else {
             continue;
         };
@@ -126,7 +125,10 @@ fn sums(
         } else {
             column.clone()
         };
-        return Ok(Some(array.execute::<Canonical>(ctx)?.into_array()));
+        return Ok((Some(array.execute::<Canonical>(ctx)?.into_array()), skips));
     }
-    Ok(stats.unmasked_field_by_name_opt(Stat::Sum.name()).cloned())
+    // Legacy Stat::Sum always skips NaNs.
+    let sum = stats.unmasked_field_by_name_opt(Stat::Sum.name()).cloned();
+    let skips = sum.is_some() && dtype.is_float();
+    Ok((sum, skips))
 }

@@ -91,21 +91,22 @@ impl Vector {
                     len: 1,
                 };
                 let version = headers.entry(id).or_insert_with(|| {
-                    Cell::read(header, |version| {
+                    Cell::keyed_range(header, (), |version, _| {
                         vortex_ensure!(
                             version.as_slice() == [1],
                             "unsupported Delta deletion vector file version"
                         );
                         Ok(Step::Ready((), 0))
                     })
-                    .keyed_range::<Self>(header, 0)
                 });
-                Cell::read((version.clone(), span), |(_, bytes)| {
+                let vector = Cell::keyed_range(span, (), |bytes, _| {
                     let set = RowSet::framed_deletion_vector(bytes)?;
                     let weight = set.memory_bytes();
                     Ok(Step::Ready(set, weight))
+                });
+                Cell::read((version.clone(), vector), |(_, set)| {
+                    Ok(Step::Ready(set.as_ref().clone(), 0))
                 })
-                .keyed_range::<Self>(span, 0)
             }
             _ => vortex_bail!("unsupported Delta deletion vector storageType {kind}"),
         };

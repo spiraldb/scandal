@@ -13,20 +13,12 @@ use crate::cpp::DUCKDB_TYPE;
 use crate::duckdb::AggregateExpression;
 use crate::duckdb::AggregatePushdownInputRef;
 use crate::duckdb::LogicalTypeRef;
-use crate::projection::DuckdbField;
 
 use super::BindState;
 use super::COUNT_STAR_PROJ_IDX;
 use super::filter::convert_table_filters;
+use super::optimize_and_bind;
 use super::reduction::{Measure, Reduction};
-
-/// Dtype over which we accumulate
-pub(super) fn aggregate_input_dtype(field: &DuckdbField, scope: &DType) -> VortexResult<DType> {
-    match &field.projection_expr {
-        None => Ok(field.dtype.clone()),
-        Some(expr) => expr.return_dtype(scope),
-    }
-}
 
 pub(super) fn can_push_projection_aggregate(
     aggregate: &PushedAggregate,
@@ -39,9 +31,11 @@ pub(super) fn can_push_projection_aggregate(
     let Some(field) = bind_data.columns.get(projection_id_usize) else {
         return false;
     };
-    let Ok(dtype) = aggregate_input_dtype(field, &bind_data.dtype) else {
+    let Ok(input) = optimize_and_bind(field.expression(), &bind_data.dtype) else {
         return false;
     };
+
+    let dtype = input.dtype();
 
     // Match the bound DuckDB overload. Leave unsigned casts, decimal
     // overflow and temporal averages to DuckDB.
@@ -69,13 +63,13 @@ pub(super) fn can_push_projection_aggregate(
     if matches!(
         aggregate,
         PushedAggregate::Min | PushedAggregate::Max | PushedAggregate::AnyValue
-    ) && !crate::convert::supports_scalar_export(&dtype)
+    ) && !crate::convert::supports_scalar_export(dtype)
     {
         return false;
     }
 
-    let func = aggregate.to_vortex_fn(&dtype);
-    func.return_dtype(&dtype).is_some() && func.state_dtype(&dtype).is_some()
+    let request = aggregate.bind(input);
+    request.return_dtype().is_some() && request.partial_dtype().is_some()
 }
 
 /// Turn a scan into an aggregate scan. Input is N aggregations, possibly over

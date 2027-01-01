@@ -118,6 +118,7 @@ pub(super) struct File {
     at: u64,
     rows: u64,
     cols: Vec<Column>,
+    histogram_column: Option<usize>,
     known: Arc<[Arc<[Page]>]>,
     strips: planning::Layout,
     tables: Mutex<plan::Tables>,
@@ -158,6 +159,7 @@ pub(crate) struct Strip {
     missing: AtomicUsize,
     left: AtomicUsize,
     projection: OnceLock<Projection>,
+    bins: OnceLock<(ConditionId, crate::kernel::histogram::BinFilter)>,
     reading: Mutex<Vec<Option<Arc<Frozen>>>>,
     ahead: Mutex<Option<bool>>,
     mark: Mark,
@@ -264,21 +266,21 @@ impl Scheduler {
     ) -> VortexResult<()> {
         let program = &self.program;
         let op = (g, Goal::Describe);
-        // A dense catalog may settle the whole reduction before we visit a group.
+        // An exact count or dense catalog may settle the whole reduction before we visit a group.
         if g == 0
             && !self.prefix
             && program.query.rows.is_none()
             && program.query.conditions.len() == usize::from(program.query.deletes)
             && let Output::Aggregate { keys, requests } = program.query.output()
             && keys.is_empty()
-            && let Some(answer) = program
+            && let Some((answer, live)) = program
                 .plan
-                .scalar_partial(requests, &mut program.ctx.clone())
+                .bound_scalar_partial(requests, &mut program.ctx.clone())
         {
             if let Some(credit) =
                 self.output_credit(op, &answer, &[], || after.delay((op, None), 0))
             {
-                Event::rows_considered.add(program.plan.rows());
+                Event::rows_considered.add(live);
                 self.scan.partition().finish();
                 self.enqueue(Batch::new(0, RowSet::empty(), answer), credit);
             }
@@ -346,10 +348,12 @@ impl Scheduler {
                 (child, vec![], scope)
             }
         };
+        let mut histogram_column = None;
         let mut considered = 0;
         let mut partial = None;
         let (mut rows, mut cols, mut strips, mut cold) = (0, vec![], vec![0..0], vec![]);
         if !skip {
+            let mut live_rows = None;
             // The footer, then the layouts of the columns. Each turn asks for all it lacks.
             let read = |s: &Address| io::bytes(&args, s);
             let mut seen = Arrived::new(&read, &program.ctx, &scope);
@@ -359,7 +363,7 @@ impl Scheduler {
                     && program.query.conditions.len() == usize::from(program.query.deletes)
                     && let Output::Aggregate { keys, requests } = program.query.output()
                     && keys.is_empty()
-                    && let Some(mut state) = root.scalar_state(
+                    && let Some((mut state, live)) = root.scalar_state(
                         requests,
                         &mut program.ctx.clone(),
                         file.and_then(|i| catalog.plan.records()?.get(i)?.exact()),
@@ -367,6 +371,7 @@ impl Scheduler {
                 {
                     // A footer contributes to the same reduction as decoded
                     // rows. Its attained extrema can settle later groups.
+                    live_rows = Some(live);
                     program.publish_extrema(&state);
                     partial = Some(state.flush_partials(group_by_field_names(0, requests.len()))?);
                     break;
@@ -494,7 +499,8 @@ impl Scheduler {
                 return Ok(());
             }
             scope.hold(held);
-            considered = root.rows();
+            considered = live_rows.unwrap_or_else(|| root.rows());
+            histogram_column = program.histogram_column(root.is_dense());
             if !self.ordered
                 && let Some(answer) = partial.take()
             {
@@ -524,7 +530,7 @@ impl Scheduler {
         // when we know whether the codec could count the page directly.
         if lanes > 1
             && rows > 0
-            && !program.histogram_column().is_some_and(|index| {
+            && !histogram_column.is_some_and(|index| {
                 matches!(
                     cols[index].1.shape(),
                     Shape::Dict { .. }
@@ -699,6 +705,7 @@ impl Scheduler {
             at,
             rows,
             cols,
+            histogram_column,
             known,
             through,
             inputs,
@@ -767,6 +774,7 @@ impl File {
                 left: AtomicUsize::new(n + usize::from(self.ranked)),
                 ahead: Default::default(),
                 projection: Default::default(),
+                bins: Default::default(),
                 reading: Default::default(),
                 mark: Default::default(),
                 gate: Default::default(),
@@ -1062,7 +1070,14 @@ impl File {
                     ));
                     at.probe.set(input.probe.take());
                     let shared = self.inputs[col][i].retained.load(Relaxed) > 1;
-                    let decoded = program.decode_page(col, input.base, &input.plan, rows, &at)?;
+                    let decoded = program.decode_page(
+                        col,
+                        self.histogram_column == Some(col),
+                        input.base,
+                        &input.plan,
+                        rows,
+                        &at,
+                    )?;
                     let (missing, edges) = (at.missing.take(), at.edges.take());
                     let edge_cells = at.edge_cells.take();
                     let Some(mut decoded) = decoded else {
@@ -1205,14 +1220,26 @@ impl File {
                         }
                         hits => hits?,
                     };
+                    #[cfg(test)]
+                    if let Some(range) = super::tests::LATE_REJECT.take() {
+                        // Publish a neighbouring worker's proof before reacquiring state.
+                        let mut next = self.proofs.load_full().unwrap();
+                        Arc::make_mut(&mut next)[id.0 as usize].0.reject =
+                            RowSet::from_range(range);
+                        self.proofs.store(Some(next));
+                    }
                     // A successful hint can leave no output to publish its sample.
                     if c.is_advice() {
                         program.publish_samples(&mut seat.2);
                     }
                     let mut guard = state.lock();
-                    if under.len() != hits.len() {
-                        guard.0 = guard.0.difference(&under.difference(&hits));
+                    // The histogram decided the sole exact predicate. A map
+                    // published during the test cannot refine that result.
+                    if self.strip(i).bins.get().is_some() {
+                        self.settle(d, push, fields, i, guard)?;
+                        continue;
                     }
+                    guard.0 = guard.0.retain_hits(&under, hits);
                     drop(guard);
                     self.choose(d, push, fields, false, i)?
                 }
@@ -1269,7 +1296,7 @@ impl File {
                         // The output ranks are known after expansion.
                         Output::Unnest(_) => false,
                     };
-                    let mut lanes = if d.prefix || !split {
+                    let mut lanes = if d.prefix || !split || strip.bins.get().is_some() {
                         1
                     } else {
                         // Only this projection is being split. Each queued

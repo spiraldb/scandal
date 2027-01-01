@@ -4,8 +4,7 @@
 //! schedules or caches.
 //!
 //! Format quirks:
-//! - Lazy layouts retain their `VortexSession`, so cached footers use a stripped registry-only
-//!   session (`file::metadata_session`) to avoid retaining a host runtime or allocator.
+//! - Cached footers keep physical metadata. Lazy layouts bind to the current registries.
 //! - Nullable Vortex structs leave children unmasked, so nested stats qualify only along chains of
 //!   non-nullable structs (`footer::Columns::nested`).
 

@@ -3,7 +3,7 @@ use lance_table::format::{DeletionFile, DeletionFileType};
 use roaring::{RoaringBitmap, RoaringTreemap};
 use scandal::format::Formats;
 use scandal::kernel::RowSet;
-use scandal::plan::{Cell, Shape, Span, Step};
+use scandal::plan::{Cell, Indexed, Shape, Span, Step};
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::{DType, PType};
@@ -28,15 +28,16 @@ pub fn cell(
         ..tail
     };
     let offsets = match file.file_type {
-        DeletionFileType::Bitmap => Cell::read(span, |bytes| {
+        DeletionFileType::Bitmap => Cell::keyed_range(span, (), |bytes, _| {
             set(RoaringBitmap::deserialize_from(&bytes[..])?)
         }),
         DeletionFileType::Array => {
             // Every offset is required. Supply the full file as the suffix
             // so the column can borrow its payload from the opened plan.
-            let plan = formats.named("arrow")?.open(span, session);
-            let session = session.clone();
-            Cell::indexed(plan.clone(), plan, move |plan, mut arrays| {
+            let file = Indexed::new(span, formats.named("arrow")?, session, (), |plan, _, _| {
+                plan
+            });
+            file.read((), |plan, _, mut arrays, session| {
                 let Some(array) = arrays.next() else {
                     let fields = plan.dtype().as_struct_fields();
                     vortex_ensure!(
@@ -62,8 +63,5 @@ pub fn cell(
             })
         }
     };
-    Ok(offsets.keyed_range::<DeletionFile>(
-        span,
-        usize::from(matches!(file.file_type, DeletionFileType::Array)),
-    ))
+    Ok(offsets)
 }

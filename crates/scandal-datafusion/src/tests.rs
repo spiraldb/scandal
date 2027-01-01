@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Decimal128Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
+use datafusion::catalog::TableProvider;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::collect;
@@ -459,27 +460,6 @@ async fn reduce_exact_physical_filters() -> datafusion::common::Result<()> {
 }
 
 #[tokio::test]
-async fn restore_fetch_guards_the_next_subtree() -> datafusion::common::Result<()> {
-    let dir = TempDir::new()?;
-    let scan = ScandalExec::try_new(export_table(&dir).await, vec![0], vec![], None, 2)?;
-    let mut plan: Arc<dyn ExecutionPlan> =
-        Arc::new(CoalescePartitionsExec::new(Arc::new(scan)).with_fetch(Some(1)));
-    let state = crate::register_rules(SessionStateBuilder::new().with_default_features()).build();
-    for rule in state.physical_optimizers() {
-        if rule.name() == "scandal_restore_fetch" {
-            plan = rule.optimize(plan, &ConfigOptions::default())?;
-        }
-        if rule.name() == "FilterPushdown(Post)" {
-            let guard = plan.downcast_ref::<LocalLimitExec>().unwrap();
-            assert!(guard.input().is::<CoalescePartitionsExec>());
-            assert_eq!(guard.fetch(), 1);
-            return Ok(());
-        }
-    }
-    panic!("missing post pass")
-}
-
-#[tokio::test]
 async fn local_fetch_must_not_become_a_shared_limit_or_widen_an_existing_one()
 -> datafusion::common::Result<()> {
     let dir = TempDir::new()?;
@@ -526,8 +506,7 @@ async fn dynamic_filters_are_not_duplicated_or_kept_with_topn() -> datafusion::c
     let state = crate::register_rules(SessionStateBuilder::new().with_default_features()).build();
     let config = ConfigOptions::default();
 
-    let scan: Arc<dyn ExecutionPlan> =
-        Arc::new(ScandalExec::try_new(table, vec![0], vec![], None, 1)?);
+    let scan = table.scan(&state, None, &[], None).await?;
     let schema = scan.schema();
     let b = col("b", &schema)?;
     let dyn_expr: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
@@ -659,8 +638,10 @@ async fn sources_partition_zones_precede_discovery() {
     .await
     .unwrap();
     let files = Arc::clone(&table.0.files);
-    let scan: Arc<dyn ExecutionPlan> =
-        Arc::new(ScandalExec::try_new(table.clone(), vec![0, 1], vec![], None, 1).unwrap());
+    let scan = table
+        .scan(&ctx.state(), Some(&[0, 1]), &[], None)
+        .await
+        .unwrap();
     let schema = scan.schema();
     let part = col("part", &schema).unwrap();
     let hint = Arc::new(DynamicFilterPhysicalExpr::new(

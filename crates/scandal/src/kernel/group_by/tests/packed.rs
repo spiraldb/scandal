@@ -25,8 +25,8 @@ fn joint_ranges_and_sliced_runs_preserve_fused_partials() -> VortexResult<()> {
     .into_array()
     .slice(1..5)?;
     for key in [right, runs] {
-        for last in [42, i64::MAX] {
-            let values = PrimitiveArray::from_iter([1i64, 3, -2, last]).into_array();
+        for last in [42, i32::MAX] {
+            let values = PrimitiveArray::from_iter([1i32, 3, -2, last]).into_array();
             let batch = StructArray::try_new(
                 group_by_field_names(2, 1),
                 [left.clone(), key.clone(), values.clone()],
@@ -137,17 +137,17 @@ fn inline_length_boundary_preserves_masked_mean_order() -> VortexResult<()> {
     let req = AggRequest::expr(value, Mean::combined().bind(PairOptions(opts, opts)));
     let out = eval_group_by_chunk(&batch, &[key], std::slice::from_ref(&req), &mut ctx)?
         .execute::<StructArray>(&mut ctx)?;
-    assert_eq!(out.len(), keys.len());
-    let group = PrimitiveArray::from_option_iter(input).into_array();
-    let mut oracle = req.func().accumulator(group.dtype())?;
-    oracle.accumulate(&group, &mut ctx)?;
-    let expected = oracle.flush()?;
+    assert_eq!(out.len(), batch.len());
     for (i, key) in keys.iter().enumerate() {
-        assert_eq!(
-            out.unmasked_field(0).execute_scalar(i, &mut ctx)?,
-            Scalar::from(*key)
-        );
-        assert_eq!(out.unmasked_field(1).execute_scalar(i, &mut ctx)?, expected);
+        let mut state = req.func().accumulator(&req.input_dtype())?;
+        for row in (i..out.len()).step_by(keys.len()) {
+            assert_eq!(
+                out.unmasked_field(0).execute_scalar(row, &mut ctx)?,
+                Scalar::from(*key)
+            );
+            state.combine_partials(&out.unmasked_field(1).execute_scalar(row, &mut ctx)?)?;
+        }
+        assert_eq!(state.finish()?.as_primitive().as_::<f64>(), Some(0.5));
     }
     Ok(())
 }

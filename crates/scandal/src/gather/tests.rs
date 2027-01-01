@@ -200,17 +200,13 @@ fn exercise(seed: usize, with_deletes: bool) {
         let footer = if seed.is_multiple_of(3) {
             Cell::ready(file.clone())
         } else {
-            struct Trailer;
             let plan = file.clone();
-            let footer = Cell::read(
-                Span {
-                    object: 0,
-                    offset: 4_000_000,
-                    len: 3,
-                },
-                move |_| Ok(Step::Ready(plan.clone(), 3)),
-            )
-            .keyed::<Trailer>(0, 4_000_003, 0);
+            let tail = Cell::bytes(Span {
+                object: 0,
+                offset: 4_000_000,
+                len: 3,
+            });
+            let footer = Cell::read(tail, move |_| Ok(Step::Ready(plan.clone(), 0)));
             config.store = Some(Store::new(usize::MAX));
             let objects = vec![crate::plan::Object {
                 name: vec![0],
@@ -408,30 +404,33 @@ fn published_layout_survives_a_tiny_gather_budget() {
         NonNullable,
     );
     let bytes = 1 << 16;
-    let ty = dtype.clone();
-    let parses = Arc::new(AtomicUsize::default());
-    let count = parses.clone();
-    let layout = Cell::read(Cell::ready(()), move |_| {
-        count.fetch_add(1, Relaxed);
-        let leaf = ColumnPlan::array(
-            3,
-            ty.clone(),
-            Span {
-                object: 0,
-                offset: 0,
-                len: 3,
-            },
-            |b| Ok(PrimitiveArray::from_iter(b.iter().copied().map(i64::from)).into_array()),
-        )
-        .holding_bytes(0, 3, vec![0; bytes].into());
-        Ok(Step::Ready(Arc::new(leaf), bytes))
-    })
-    .keyed::<()>(0, 3, 0);
+    let layout = Cell::keyed_range(
+        Span {
+            object: 0,
+            offset: 1_000_000,
+            len: 3,
+        },
+        bytes,
+        |_, &bytes| {
+            let leaf = ColumnPlan::array(
+                3,
+                DType::Primitive(PType::I64, NonNullable),
+                Span {
+                    object: 0,
+                    offset: 0,
+                    len: 3,
+                },
+                |b| Ok(PrimitiveArray::from_iter(b.iter().copied().map(i64::from)).into_array()),
+            )
+            .holding_bytes(0, 3, vec![0; bytes].into());
+            Ok(Step::Ready(Arc::new(leaf), bytes))
+        },
+    );
     let col = ColumnPlan::unopened(3, dtype, layout);
     let plan = Plan::group(3, schema, Children::resident(vec![Arc::new(col)])).unwrap();
     let store = Store::new(bytes * 2);
     let plan = Arc::new(plan);
-    for _ in 0..2 {
+    for expected in [2, 1] {
         let mut config = Config::new(crate::session::new_scan_session());
         config.store = Some(store.clone());
         config.objects = vec![Object {
@@ -444,14 +443,16 @@ fn published_layout_survives_a_tiny_gather_budget() {
         g.announce(0, Arc::from([1])).unwrap();
         g.end();
         while g.turn().unwrap() {}
-        land(g.next_read(0).unwrap());
-        while g.turn().unwrap() {}
+        for _ in 0..expected {
+            land(g.next_read(0).unwrap());
+            while g.turn().unwrap() {}
+        }
         let Poll::Ready(Some(batch)) = g.pop().unwrap() else {
             panic!()
         };
         assert_eq!(values(&batch, &g), [1]);
     }
-    assert_eq!(parses.load(Relaxed), 1);
+    assert!(store.hits() > 0);
 }
 
 #[test]
@@ -1274,33 +1275,27 @@ fn text_scatter_preserves_nulls_and_repeated_long_values() {
 #[test]
 fn discovered_pages_use_the_store_for_scan_and_gather() {
     let (src, _) = fixture(1 << 20);
-    let made = Arc::new(AtomicUsize::default());
+    static MADE: AtomicUsize = AtomicUsize::new(0);
     let pages = [1, 2].map(|object| {
-        let calls = made.clone();
-        Cell::read(
-            Span {
-                object,
-                offset: 0,
-                len: 1,
-            },
-            move |bytes| {
-                calls.fetch_add(1, Relaxed);
-                Ok(Step::Ready(vec![bytes[0]; 49152], 49152))
-            },
-        )
-        .keyed::<Vec<u8>>(object, 1, 0)
+        Cell::keyed_range(Span::trailer(object, 1), (), |bytes, _| {
+            MADE.fetch_add(1, Relaxed);
+            Ok(Step::Ready(vec![bytes[0]; 49152], 49152))
+        })
     });
     let file = Cell::ready(src.plan.clone());
     let index = Cell::read(file.clone(), move |_| Ok(Step::Ready(pages.clone(), 0)));
     let files = (0..1000)
         .map(|i| {
-            let set = Cell::indexed(index.clone(), file.clone(), move |pages, mut found| {
-                let Some(page) = found.next() else {
-                    return Ok(Step::More(vec![pages[i % 2].clone()]));
-                };
-                let set = crate::kernel::RowSet::from_indices(vec![u64::from(page[0])])?;
-                Ok(Step::Ready(set, 8))
-            });
+            let set = Cell::read(
+                (index.clone(), Vec::<Cell<Vec<u8>>>::new()),
+                move |(pages, mut found)| {
+                    let Some(page) = found.next() else {
+                        return Ok(Step::More(vec![pages[i % 2].clone()]));
+                    };
+                    let set = crate::kernel::RowSet::from_indices(vec![u64::from(page[0])])?;
+                    Ok(Step::Ready(set, 8))
+                },
+            );
             Cell::ready(Arc::new(Plan::deleting(src.plan.clone(), set).unwrap()))
         })
         .collect();
@@ -1344,7 +1339,7 @@ fn discovered_pages_use_the_store_for_scan_and_gather() {
         }
     }
     assert_eq!(count, 11000);
-    assert_eq!(made.swap(0, Relaxed), 2);
+    assert_eq!(MADE.swap(0, Relaxed), 2);
     let g = Gather::open(dir, vec![0], config()).unwrap();
     for i in 0..1000 {
         let start = i * Directory::STRIDE;
@@ -1362,7 +1357,7 @@ fn discovered_pages_use_the_store_for_scan_and_gather() {
             assert!(progress, "stalled gather");
         }
     }
-    assert_eq!(made.load(Relaxed), 2);
+    assert_eq!(MADE.load(Relaxed), 2);
 }
 
 #[test]

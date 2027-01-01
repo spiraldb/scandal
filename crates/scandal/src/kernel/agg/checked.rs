@@ -46,7 +46,9 @@ impl AccumulatorSlot {
             || batch.is::<Primitive>()
             || !matches!(
                 reduction,
-                Reduction::Sum(SumKind::Legacy | SumKind::SumV2 { .. } | SumKind::Mean { .. })
+                Reduction::Sum(
+                    SumKind::Legacy { .. } | SumKind::SumV2 { .. } | SumKind::Mean { .. }
+                )
             )
         {
             return acc.accumulate(&batch, ctx);

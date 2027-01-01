@@ -1722,3 +1722,41 @@ fn plain_present_values_guards_decimal_width_flba_zero_and_nullability() -> Vort
     assert_eq!(oob_win.len(), 0);
     Ok(())
 }
+
+#[test]
+fn histogram_across_repeated_and_packed_runs() -> VortexResult<()> {
+    for width in 1u8..=32 {
+        let mut encoded = vec![width];
+        let mut expected = Vec::new();
+        for (len, code) in [(1u8, 1u32), (7, 0), (63, 1), (64, 0), (3, 1)] {
+            if len == 64 {
+                // One packed group of zeros, then a two-byte repeated header.
+                encoded.push(3);
+                encoded.extend(std::iter::repeat_n(0, usize::from(width)));
+                expected.extend([0; 8]);
+                encoded.extend([0x80, 1]);
+            } else {
+                encoded.push(len << 1);
+            }
+            encoded.extend_from_slice(&code.to_le_bytes()[..usize::from(width).div_ceil(8)]);
+            expected.extend(std::iter::repeat_n(code as usize, usize::from(len)));
+        }
+        let count = expected.len();
+        for rows in [0..count, 2..count - 1, 8..71, 70..75, 74..82, 79..79] {
+            let mut oracle = [5, 7];
+            for &code in &expected[rows.clone()] {
+                oracle[code] += 1;
+            }
+            for limit in [rows.end, count] {
+                let mut bins = [5, 7];
+                super::hybrid_codes::SelectedCodes::new(&encoded, limit)?
+                    .histogram(rows.clone(), &mut bins)?;
+                assert_eq!(bins, oracle, "width {width}, rows {rows:?}");
+            }
+        }
+        encoded.pop();
+        let cursor = super::hybrid_codes::SelectedCodes::new(&encoded, count)?;
+        assert!(cursor.histogram(0..count, &mut [0; 2]).is_err());
+    }
+    Ok(())
+}

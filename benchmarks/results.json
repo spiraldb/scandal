@@ -4,17 +4,7 @@
   "date": "2026-12-31",
   "revision": "a484c4e8ea381e13176bbf2837a7b976ea059c41",
   "hardware": "8 cores of a 16-core Intel Xeon 2.80 GHz virtual machine, local NVMe",
-  "workers": 8,
-  "notes": [
-   "Each answer was compared with the baseline. All reported answers matched. DuckDB’s Lance extension truncates decimal averages, so TPC-H Q1 is omitted for that reader.",
-   "ScanDAL and the Parquet readers of DataFusion and DuckDB were measured on 31 December 2026. The other baselines were measured on 29 December, on the same machine and files. Baselines measured on both days differed by 2 to 5% per suite.",
-   "Times are medians of three runs per query and reader. Files were in the page cache. Each query ran in a fresh process except for local Polars queries, which shared a process per round.",
-   "Object storage was simulated locally with 30 ms to the first byte and 100 MiB/s per request. Polars used its streaming engine and ran with four workers on simulated storage.",
-   "DataFusion 56.0.0 and DuckDB 2.0.0 used their own Parquet readers. Both used Vortex V2 at revision f76cabae. The Lance baselines were Lance 15.0.0 on DataFusion 55.3.0 and the DuckDB Lance extension.",
-   "Apache Iceberg Rust 0.11.0 used DataFusion 54.2.0. The delta-rs baseline used DataFusion 55.3. The run did not record release numbers for delta-rs, the DuckDB Lance extension or Polars.",
-   "ClickBench queries with a LIMIT have extra sort keys that break ties, so that answers can be compared. C17 has no order of its own and would become a different, much easier query, so it is omitted.",
-   "Iceberg excludes ClickBench C0. ScanDAL counts rows from manifests and the baseline scans the table."
-  ]
+  "workers": 8
  },
  "not_applicable": [
   {

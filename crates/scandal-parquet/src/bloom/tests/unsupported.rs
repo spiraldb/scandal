@@ -46,9 +46,7 @@ fn date64_milliseconds_cannot_probe_int32_days() -> VortexResult<()> {
     let chunk = metadata.row_group(0).column(0);
     assert_eq!(chunk.column_type(), PhysicalType::INT32);
     assert!(chunk.bloom_filter_offset().is_some());
-    let session = scandal::session::new_scan_session();
-    let schema =
-        ParquetSchemaMap::try_new(&Arc::new(metadata), ArrowReaderOptions::new(), &session)?;
+    let schema = ParquetSchemaMap::try_new(&Arc::new(metadata), ArrowReaderOptions::new())?;
     assert_eq!(
         schema.arrow_schema().field(0).data_type(),
         &DataType::Date64
@@ -76,13 +74,18 @@ fn external_chunk_offsets_do_not_address_the_footer_object() -> VortexResult<()>
 }
 
 #[test]
-fn malformed_filter_is_unknown_and_not_fetched_again() -> VortexResult<()> {
+fn lengthless_filter_accepts_padding_and_ignores_truncation() -> VortexResult<()> {
     let (bytes, metadata) = write_file()?;
     let chunk = metadata.row_group(0).column(1);
     let offset = chunk.bloom_filter_offset().unwrap() as usize;
     let length = chunk.bloom_filter_length().unwrap() as usize;
     let payload = ByteBuffer::copy_from(&bytes[offset..offset + length]);
-    assert!(ParquetBloom::decode(&payload, chunk)?.is_some());
-    assert!(ParquetBloom::decode(&payload.slice(0..2), chunk).is_err());
+    assert!(ParquetBloom::decode(&payload, true)?.is_some());
+    let padded = ByteBuffer::copy_from(&bytes[offset..]);
+    assert!(ParquetBloom::decode(&padded, true).is_err());
+    assert!(ParquetBloom::decode(&padded, false)?.is_some());
+    let truncated = payload.slice(0..length - 1);
+    assert!(ParquetBloom::decode(&truncated, true).is_err());
+    assert!(ParquetBloom::decode(&truncated, false)?.is_none());
     Ok(())
 }

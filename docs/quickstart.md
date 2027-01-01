@@ -1,17 +1,19 @@
 # Quickstart
 
-These examples build ScanDAL from source on the `develop` branch of [`spiraldb/scandal`](https://github.com/spiraldb/scandal). Building requires Rust 1.95 or later (Edition 2024; [`rust-toolchain.toml`](https://github.com/spiraldb/scandal/blob/develop/rust-toolchain.toml) pins `1.100.0`), plus `protoc` when building the full format bundle (`scandal-formats`, which includes Lance). ScanDAL reads files and tables and does not write; see [What is supported](support.md) for the full matrix.
+Run a Parquet query through ScanDAL in DuckDB, DataFusion or Polars to return two refunded orders. All three build from `develop` of [`spiraldb/scandal`](https://github.com/spiraldb/scandal). The workspace declares Rust 1.95 minimum, while a checkout pins Rust 1.100.0 in `rust-toolchain.toml`. See [Contributing](reference/contributing.md#clone-build-and-test) for full build and test prerequisites.
+
+## Build and run
 
 === "DuckDB"
 
-    `scandal-duckdb` embeds DuckDB v2.0 (downloaded prebuilt by default) and sits outside the root Cargo workspace. Install a C++20 compiler, `libclang`, and `protoc`, then clone the repository:
+    Requires Rust 1.100.0 from the checkout toolchain, a C++20 compiler, `libclang` and `protoc`. `scandal-duckdb` embeds a prebuilt DuckDB 2.0 library by default.
 
     ```bash
     git clone -b develop https://github.com/spiraldb/scandal.git
     cd scandal
     ```
 
-    Save this program as `crates/scandal-duckdb/examples/quickstart.rs`. It registers ScanDAL's table functions with [`initialize`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/src/lib.rs), writes `orders.parquet`, and queries it through `scandal_parquet`:
+    Save as `crates/scandal-duckdb/examples/quickstart.rs`. The first `COPY` overwrites `orders.parquet` in the current directory. On Windows, replace `'/dev/stdout'` with `'out.csv'`.
 
     ```rust
     use std::error::Error;
@@ -53,11 +55,20 @@ These examples build ScanDAL from source on the `develop` branch of [`spiraldb/s
     carol,19
     ```
 
-    `initialize` registers every bundled format, so `COPY (SELECT * FROM scandal_parquet('orders.parquet')) TO 'orders.vortex' (FORMAT vortex)` followed by `scandal_vortex('orders.vortex')` queries Vortex without extra setup. For S3 or HTTP paths, run `INSTALL httpfs; LOAD httpfs;` and pass an `s3://` or `https://` URL. See [ScanDAL in DuckDB](engines/duckdb.md).
+    Inspect the plan by running `EXPLAIN` on that `SELECT` via `conn.query` ([Reading the plan](engines/duckdb.md#reading-the-plan)). Look for `SCANDAL_PARQUET` with `day` and `status` under `Filters:` and no `FILTER` above it.
+
+    For existing files, drop the first `COPY` and point the second at `SELECT * FROM scandal_parquet('orders/*.parquet')`. Use `scandal_vortex` for Vortex files. More formats and remote storage: [ScanDAL in DuckDB](engines/duckdb.md).
 
 === "DataFusion"
 
-    Add DataFusion 56, multi-threaded Tokio, and git dependencies on `scandal-datafusion` and `scandal-parquet` to `Cargo.toml` (Parquet alone does not require `protoc`):
+    Requires Rust 1.95 or later. Create a binary crate:
+
+    ```bash
+    cargo new scandal-quickstart
+    cd scandal-quickstart
+    ```
+
+    Replace `[dependencies]` in `Cargo.toml`. Table functions require Tokio's multi-threaded runtime via `rt-multi-thread`.
 
     ```toml
     [dependencies]
@@ -67,7 +78,7 @@ These examples build ScanDAL from source on the `develop` branch of [`spiraldb/s
     scandal-parquet = { git = "https://github.com/spiraldb/scandal", branch = "develop" }
     ```
 
-    Put this in `src/main.rs`. It installs ScanDAL's optimizer rules with [`register_rules`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/lib.rs), registers table functions such as `scandal_parquet` with [`register_table_functions`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/sources.rs), writes `orders.parquet`, and queries it:
+    Save as `src/main.rs`. The `COPY` overwrites `orders.parquet` in the current directory.
 
     ```rust
     use datafusion::execution::SessionStateBuilder;
@@ -119,19 +130,24 @@ These examples build ScanDAL from source on the `develop` branch of [`spiraldb/s
     +----------+--------+
     ```
 
-    For Vortex, add `scandal-vortex` and append `.file(scandal_vortex::Vortex)` to `Formats::new().file(Parquet)`. For all bundled formats, add `scandal-formats` (which requires `protoc`) and pass [`scandal_formats::defaults()`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-formats/src/lib.rs). For remote storage, register an `object_store` via `ctx.register_object_store(&url, store)` and pass `s3://`, `gs://`, `az://`, or `http(s)://` paths. See [ScanDAL in DataFusion](engines/datafusion.md).
+    Inspect the plan by prepending `EXPLAIN ` to the `SELECT` before `.show().await?`. Look for `ScandalExec` with `projection=[customer, amount]` and both conditions in `filters=[...]`, with no `FilterExec` above it ([Reading the plan](engines/datafusion.md#reading-the-plan)).
+
+    For existing files, drop `COPY` and keep `ctx.sql("SELECT * FROM scandal_parquet('orders/*.parquet')").await?.show().await?`. For Vortex, add `scandal-vortex` and `.file(scandal_vortex::Vortex)`. More formats and remote storage: [ScanDAL in DataFusion](engines/datafusion.md).
 
 === "Polars"
 
-    Install Python 3.10 or later, `polars>=2.2`, `maturin>=1.10,<2`, and `protoc`, then build from a clone inside your virtual environment:
+    Requires Rust 1.100.0 from the checkout toolchain, Python 3.10 or later and `protoc`. Build in a virtual environment:
 
     ```bash
     git clone -b develop https://github.com/spiraldb/scandal.git
     cd scandal/python/scandal
+    python3 -m venv .venv
+    source .venv/bin/activate
+    pip install "polars>=2.2" "maturin>=1.10,<2"
     maturin develop --release
     ```
 
-    Save this as `quickstart.py`:
+    Save as `quickstart.py`. `write_parquet` overwrites `orders.parquet` in the current directory.
 
     ```python
     from datetime import date
@@ -145,14 +161,13 @@ These examples build ScanDAL from source on the `develop` branch of [`spiraldb/s
         "amount": [42, 80, 19],
     }).write_parquet("orders.parquet")
 
-    result = (
+    q = (
         scandal.scan_parquet("orders.parquet")
         .filter((pl.col("day") == date(2026, 3, 14)) & (pl.col("status") == "refunded"))
         .select("customer", "amount")
         .sort("customer")
-        .collect(engine="streaming")
     )
-    print(result)
+    print(q.collect(engine="streaming"))
     ```
 
     Run it:
@@ -175,4 +190,8 @@ These examples build ScanDAL from source on the `develop` branch of [`spiraldb/s
     └──────────┴────────┘
     ```
 
-    Pass `s3://`, `gs://`, `az://`, or `http(s)://` URLs with `storage_options` to any `scan_*` call, or switch formats with `scan_vortex`, `scan_arrow`, `scan_iceberg`, `scan_delta`, `scan_lance`, or `scan_duckdb`. Use `scandal.collect(lazy_frame, engine="streaming")` instead of `.collect(...)` to push aggregates, `explode`, slices, and `gather` with literal row indices into the scan. See [ScanDAL in Polars](engines/polars.md).
+    Inspect the plan by adding `print(q.explain())` before collecting. Look for `PYTHON[ScanDAL] SCAN []` with `SELECTION:` carrying both conditions and no `FILTER` above it. `explain()` shows the filter handed off to ScanDAL, though it cannot verify collection-time work ([Seeing what was pushed down](engines/polars.md#seeing-what-was-pushed-down)).
+
+    For existing files, drop `write_parquet` and run `scandal.scan_parquet("orders/*.parquet").collect(engine="streaming")`. Use `scan_vortex` for Vortex files. More formats and remote storage: [ScanDAL in Polars](engines/polars.md).
+
+See [Supported formats, tables and engines](support.md) for the full support matrix.
