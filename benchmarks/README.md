@@ -175,10 +175,13 @@ against [TPC-H Q12](sql/tpch.json) (entry `T12`) on the flat tables.
 | N3 | SHIP, 62426, 93261 |
 
 Run the full nested comparison with GNU time (`/usr/bin/time`) on Linux.
-Build the readers with `python3 benchmarks/build.py upstream` first. Pick eight
-physical cores on this machine and use a fresh file for the samples.
+Build the readers with `python3 benchmarks/build.py upstream` first. To match
+the DataFusion build with scan counters, also run the command below. Pick
+eight physical cores and use a fresh file for the samples.
 
 ```sh
+CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+  cargo build --release --locked -p scandal-datafusion --example compare --features counts
 for host in duckdb datafusion; do
   for fmt in parquet vortex; do
     taskset -c 0-7 python3 benchmarks/nested_run.py --data data/nested-sf10 \
@@ -188,8 +191,13 @@ done > nested-sf10.jsonl
 ```
 
 The runner warms the files, checks a warm-up pair, then alternates both
-readers on each query. Each JSON line contains one measured run. Verify the
-scale, revision and machine before publishing results.
+readers on each query. Each JSON line contains one measured run. To extend a
+comparison by five pairs, append the output from the same command with
+`--query N1 --after 10 --reps 5` for the chosen query and host. Verify the
+scale, revision and machine before replacing `benchmarks/nested-sf10.jsonl`.
+Update [the method](nested.md) and run `python3 benchmarks/bench.py render`.
+The page checks for missing pairs and agreement across formats within each
+host. It keeps these measurements separate from the flat benchmark totals.
 
 In `ragged`, one parent in 1,024 has 4,096 samples. The others have at most
 three. N4 has separate rows for null lengths and zero lengths, each with

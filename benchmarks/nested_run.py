@@ -36,12 +36,14 @@ def compare(args, work):
                 pass
     answers = {}
     for i, (q, text) in enumerate(sql.items()):
-        for rep in range(-1, args.reps):
+        if args.query and q != args.query:
+            continue
+        for rep in range(args.after - 1, args.after + args.reps):
             for reader in readers[::(-1 if (i + rep) % 2 else 1)]:
                 sample = run.sample(args, work, {}, q, text, reader)
                 if answers.setdefault(q, sample["answer"]) != sample["answer"]:
                     raise ValueError(f"{q} answer mismatch for {reader} in round {rep + 1}")
-                if rep >= 0:
+                if rep >= args.after:
                     yield dict(host=args.host, format=args.format, query=q, reader=reader,
                                workers=args.workers, files=len(paths), round=rep + 1, **sample)
 
@@ -49,13 +51,18 @@ def compare(args, work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, required=True)
-    parser.add_argument("--bin", type=Path, default=run.HERE.parent / "target/release/examples")
+    target = Path(os.environ.get("CARGO_TARGET_DIR", run.HERE.parent / "target"))
+    parser.add_argument("--bin", type=Path, default=target / "release/examples")
     parser.add_argument("--host", choices=["datafusion", "duckdb"], required=True)
     parser.add_argument("--format", choices=["parquet", "vortex"], required=True)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--reps", type=int, default=5)
+    parser.add_argument("--query", choices=["N1", "N2", "N3"], help="repeat just this query")
+    parser.add_argument("--after", type=int, default=0, help="number of pairs already recorded")
     parser.set_defaults(suite="nested")
     args = parser.parse_args()
+    if args.after < 0:
+        parser.error("--after must be nonnegative")
     if args.reps < 5 or not 1 <= args.workers <= len(os.sched_getaffinity(0)):
         parser.error("use at least five pairs and at most one worker per available CPU")
     args.bin, args.data = args.bin.resolve(), args.data.resolve()

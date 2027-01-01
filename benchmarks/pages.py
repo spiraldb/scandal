@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from statistics import geometric_mean
 
+import nested_page
+
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = ROOT / "docs"
 DEFAULT_DATA = Path(__file__).resolve().parent / "results.json"
@@ -434,6 +436,7 @@ def render(
     grouped = _group_records(data.records)
     reference = docs / "reference"
     files = {reference / "benchmarks.md": index(data, grouped)}
+    files[reference / "benchmarks/nested.md"] = nested_page.render(table)
     for suite, spec in SUITE_BY_ID.items():
         files[reference / "benchmarks" / f"{suite}.md"] = suite_page(suite, spec, data, grouped)
 
