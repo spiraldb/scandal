@@ -618,36 +618,45 @@
      for st in p.states { s.check(st.arg, n) }
 --- a/pkg/engine/files.blood
 +++ b/pkg/engine/files.blood
-@@ -22,3 +22,3 @@
-     let low: str = std.text.lower(path[0])
--    low.ends_with(".parquet") || low.contains(".parquet?") || is_json_file(path[0]) || is_csv_file(path[0])
-+    low.ends_with(".vortex") || low.ends_with(".parquet") || low.contains(".parquet?") || is_json_file(path[0]) || is_csv_file(path[0])
- }
-@@ -183,3 +183,7 @@
-     }
+@@ -176,10 +176,4 @@
+ priv fn all_sets(names: Names, known: Vec<exec.Ex>, ld: Lockdown) -> Vec<Vec<str>> {
+-    let out: Vec<Vec<str>> = [[ld.at_home(p[0])] for p in names.paths if is_file(p) && !is_json_file(p[0])]
+-    for c in names.calls {
+-        let .Function { name, args, at, .. } = c else { continue }
+-        if !(name is "read_parquet" | "parquet_scan" | "read_files" | "read_single_parquet_file") || args.len() != 1 { continue }
+-        let b: Binder = new_binder([], known)
+-        if (try paths_of(mut b, args[0], name, at)) is .Ok(ps) { if !ps.any(|p: str| -> bool { is_json_file(p) }) { out.push([ld.at_home(p) for p in ps]) } }
+-    }
 -    out
-+    [ps.clone() for ps in out if !scandal_vortex(ps)]
-+}
-+
-+priv fn scandal_vortex(paths: Vec<str>) -> bool {
-+    paths.any(|p: str| -> bool { p.ends_with(".vortex") })
++    // ScanDAL owns metadata reads. No native footer lookahead for file scans.
++    []
  }
-@@ -421,2 +425,15 @@
+@@ -231,3 +225,3 @@
+     if is_json_reader(name) { return open_json_call(mut b, name, args, named, at, call_path(at, view), pool, mut out, ld)? }
+-    if !(name == "read_parquet" || name == "parquet_scan") { fail at_error(at, "there is no table function $name") }
++    if !(name == "read_scandal" || name == "read_parquet" || name == "parquet_scan") { fail at_error(at, "there is no table function $name") }
+     if args.len() != 1 { fail at_error(at, "$name takes a path, or a list of them, and options with names") }
+@@ -239,3 +233,3 @@
+     let patterns: Vec<str> = allowed_patterns(ld, paths_of(mut b, args[0], name, at)?)?
+-    if given.len() > 0 { return open_given_parquet(call_path(at, view), patterns, given, o, asked, seen, at, pool, mut out, ld)? }
++    if given.len() > 0 { fail wrong("ScanDAL reads the schema from the file") }
+     open_set(call_path(at, view), patterns, o, asked, seen, mentioned, pool, mut sets, mut out, ld)?
+@@ -421,7 +415,11 @@
      }
-+    if scandal_vortex(patterns) {
-+        if o != (FileOptions {}) || asked.number || asked.group { fail wrong("ScanDAL explicit objects require default file options") }
-+        let files: Vec<scan.PlainFile> = [scan.PlainFile { name: p.clone(), url: "", size: 0, end: [] } for p in patterns]
-+        scan.pin_files(mut files)
-+        check_plain_files_exec(ld, files)?
-+        let fields: Vec<tabular.Field> = scan.scandal_schema(files[0].name) catch { e => fail file_error(e) }
-+        let entries: Vec<tabular.Entry> = [f.entry([]) for f in files]
-+        for entry in mut entries { entry.one_group = false }
-+        let t: tabular.Table = scan.plain_table(std.text.join(patterns, ", "), fields, [], [], true)
-+        sets.push(FileSet { patterns: patterns.clone(), options: o.clone(), table: out.len() })
-+        out.push(TableInfo { path: path.clone(), table: move t, files: move entries, origin: .AdminOnly { what: "reading files or URLs" } })
-+        return
-+    }
-     let files: Vec<scan.PlainFile> = scan.find_files(patterns, ".parquet", o.allow_empty, pool, seen) catch { e => fail file_error(e) }
+-    let files: Vec<scan.PlainFile> = scan.find_files(patterns, ".parquet", o.allow_empty, pool, seen) catch { e => fail file_error(e) }
++    if o != (FileOptions {}) || asked.number || asked.group { fail wrong("ScanDAL requires default file options") }
++    let files: Vec<scan.PlainFile> = scan.scandal_files(patterns, pool) catch { e => fail file_error(e) }
+     check_plain_files_exec(ld, files)?
+-    let place: str = std.text.join(patterns, ", ")
+-    let table_at: u64 = open_set_files(path, place, files, o, asked, mentioned, pool, mut out, .None)?
+-    sets.push(FileSet { patterns: patterns.clone(), options: o.clone(), table: table_at })
++    let fields: Vec<tabular.Field> = scan.scandal_schema(files[0].name) catch { e => fail file_error(e) }
++    let entries: Vec<tabular.Entry> = [f.entry([]) for f in files]
++    for entry in mut entries { entry.one_group = false }
++    let t: tabular.Table = scan.plain_table(std.text.join(patterns, ", "), fields, [], [], true)
++    sets.push(FileSet { patterns: patterns.clone(), options: o.clone(), table: out.len() })
++    out.push(TableInfo { path: path.clone(), table: move t, files: move entries, origin: .AdminOnly { what: "reading files or URLs" } })
+ }
 --- a/pkg/scan/sched.blood
 +++ b/pkg/scan/sched.blood
 @@ -429,3 +429,3 @@

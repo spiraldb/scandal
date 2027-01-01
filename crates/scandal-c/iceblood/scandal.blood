@@ -111,7 +111,6 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     if spec.emit_ordered { fail unsupported(f.url, "ScanDAL: spec.emit_ordered") }
     if spec.only_groups is .Some(_) { fail unsupported(f.url, "ScanDAL: spec.only_groups") }
     if spec.parted is .Some(_) { fail unsupported(f.url, "ScanDAL: spec.parted") }
-    if spec.columns.len() == 0 { fail unsupported(f.url, "ScanDAL: spec.columns") }
     let h: u64 = objstore.ScanDAL.sc_open(session, if plan.src[i].local { plan.src[i].at } else { objstore.plain_url(f.url) })
     if h == 0 { fail bad_table(f.url, "ScanDAL open failed") }
     defer objstore.ScanDAL.sc_close(h)
@@ -420,7 +419,27 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     if done { pool.crew.wake_all() }
 }
 
-/// Bind the first Vortex file as a plain table. File sizes, row counts and
+/// Enumerate names only. Even local globs leave metadata to ScanDAL.
+pub fn scandal_files(patterns: Vec<str>, pool: objstore.Pool) -> Vec<PlainFile>
+    needs { std.sys.Fs, objstore.Host } fails { ScanError }
+{
+    let files: Vec<PlainFile> = []
+    for path in patterns {
+        if objstore.has_pattern(path) {
+            let before: u64 = files.len()
+            add_matches(path, pool, mut files)?
+            if files.len() == before { fail bad_table(path, "No matching files") }
+        } else {
+            files.push(PlainFile { name: path.clone(), url: "", size: 0, end: [] })
+        }
+    }
+    if files.len() == 0 { fail bad_table("", "ScanDAL requires a file") }
+    for f in mut files { f.size = 0 }
+    pin_files(mut files)
+    files
+}
+
+/// Bind the first file as a plain table. File sizes, row counts and
 /// bounds stay unknown until ScanDAL opens each object for execution.
 pub fn scandal_schema(path: str) -> Vec<tabular.Field> needs { objstore.Host } fails { ScanError }
 {
