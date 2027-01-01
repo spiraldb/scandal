@@ -1,8 +1,10 @@
 //! Compare aggregate partials in delivery order with the physical row sequence.
 use super::*;
 use scandal::kernel::decimal::{DecimalMath, Output};
+use scandal::kernel::group_by::PartialMerger;
 use scandal::plan::NullableSum;
 use vortex_array::aggregate_fn::{EmptyOptions, NumericalAggregateOpts, fns::first::First};
+use vortex_array::aggregate_fn::{combined::PairOptions, fns::mean::Mean};
 use vortex_array::arrays::DecimalArray;
 use vortex_array::dtype::{DecimalDType, i256};
 use vortex_array::validity::Validity;
@@ -270,4 +272,75 @@ fn widened_sum_must_check_each_addition() {
         got.is_err(),
         "overflowing i128 intermediate hidden by cancellation"
     );
+}
+
+#[test]
+fn ordered_sum_and_mean_share_a_prefix_across_files() -> vortex_error::VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(SESSION.clone());
+    let mut files = Vec::new();
+    for (value, n) in [(1e16_f64, 1), (1., 32)] {
+        let data = vortex_array::arrays::ConstantArray::new(value, n).into_array();
+        let table = ZoneTable::from_zones(
+            data.dtype().clone(),
+            [n as u64].into(),
+            &[Zone {
+                sum: Some((value * n as f64).into()),
+                nan_count: Some(0),
+                null_count: Some(0),
+                ..Default::default()
+            }],
+            &mut ctx,
+        )?;
+        let plan = group(&["x"], vec![ColumnPlan::resident(data)]);
+        files.push(Arc::new(
+            Arc::try_unwrap(plan)
+                .ok()
+                .unwrap()
+                .with_field_zones(move |path| {
+                    (path == [FieldOrdinal(0)]).then(|| Cell::ready(table.clone()))
+                }),
+        ));
+    }
+    let x = col("x").bind(files[0].dtype())?;
+    let opts = NumericalAggregateOpts::default();
+    let sum = AggRequest::expr(x.clone(), Sum.bind(opts));
+    let mean = AggRequest::expr(x, Mean::combined().bind(PairOptions(opts, opts)));
+    let relaxed = sum.clone().with_float_reassociation();
+    assert!(files[1].scalar_partial(&[relaxed], &mut ctx).is_some());
+    assert!(
+        files[1]
+            .scalar_partial(std::slice::from_ref(&sum), &mut ctx)
+            .is_none()
+    );
+    let plan = Arc::new(Plan::concat(files[0].dtype().clone(), files)?);
+    let requests = vec![sum, mean];
+    let mut merger = PartialMerger::new(&requests, |_| true)?;
+    let query = Query {
+        rows: None,
+        filter: None,
+        ordered: true,
+        wanted: Wanted::All,
+        emit: Emit::scalar_aggregate(requests),
+    };
+    let out = image::scan(
+        plan,
+        query,
+        &SESSION,
+        image::Setup {
+            workers: 4,
+            batch: 8,
+            ..Default::default()
+        },
+        |_, _| unreachable!(),
+    )?;
+    assert_eq!(out.batches.len(), 1);
+    merger.merge(&out.batches[0].array, &mut ctx)?;
+    let results = merger.finish()?;
+    for (actual, expected) in results.iter().zip([1e16f64, 1e16 / 33.]) {
+        assert_eq!(
+            actual.as_primitive().as_::<f64>().unwrap().to_bits(),
+            expected.to_bits()
+        );
+    }
+    Ok(())
 }

@@ -1,6 +1,9 @@
 //! Scalar partials and shared expression evaluation for grouped and scalar aggregates.
 mod checked;
+mod float;
 mod selection;
+#[cfg(test)]
+mod strict_float;
 mod widen;
 mod zone;
 pub(crate) use widen::unwrap_int_to_f64_cast;
@@ -66,6 +69,9 @@ impl AccumulatorSlot {
             }
             AccumulatorSlot::Accumulator { acc, reduction, .. } => {
                 let expr = request.input().unwrap();
+                if let Some(kind) = request.strict_float_sum() {
+                    return kind.fold_float(acc, cse.eval(batch, expr, ctx)?, ctx);
+                }
                 if let Some(inner_expr) = request.widened_input() {
                     let inner = cse.eval(batch, inner_expr, ctx)?;
                     widen::accumulate_widened(*reduction, acc, &inner, expr.dtype(), ctx)?;

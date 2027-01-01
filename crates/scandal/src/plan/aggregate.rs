@@ -229,27 +229,34 @@ impl AggRequest {
         }
     }
 
+    fn floating_sum_kind(&self) -> Option<SumKind> {
+        if !self.input()?.dtype().is_float() {
+            return None;
+        }
+        match self.reduction() {
+            Reduction::Sum(SumKind::Wide) => None,
+            Reduction::Sum(kind) => Some(kind),
+            _ => None,
+        }
+    }
+
+    /// A subtotal cannot be appended to an unknown floating-point prefix.
+    pub(crate) fn strict_float_sum(&self) -> Option<SumKind> {
+        if self.allows_float_reassociation() {
+            return None;
+        }
+        self.floating_sum_kind()
+    }
+
     /// Whether this reduction sums floating-point inputs, including for a mean.
     pub fn is_floating_sum(&self) -> bool {
-        let Some(input) = self.input().filter(|input| input.dtype().is_float()) else {
-            return false;
-        };
-        let sums = |request: &Self| {
-            matches!(
-                request.reduction(),
-                Reduction::Sum(
-                    SumKind::Legacy { .. }
-                        | SumKind::SumV2 { .. }
-                        | SumKind::Nullable { .. }
-                        | SumKind::Mean { .. }
-                )
-            )
-        };
-        sums(self)
+        self.floating_sum_kind().is_some()
             || self.children.as_ref().is_some_and(|children| {
-                children
-                    .iter()
-                    .any(|func| sums(&Self::expr(input.clone(), func.clone())))
+                children.iter().any(|func| {
+                    Self::expr(self.input().unwrap().clone(), func.clone())
+                        .floating_sum_kind()
+                        .is_some()
+                })
             })
     }
 

@@ -77,7 +77,7 @@ pub(in crate::kernel::group_by) fn singleton_sum(
             })
         }
         SumKind::Legacy { .. } | SumKind::Mean { .. } | SumKind::SumV2 { .. } => {
-            let (skip_sum, skip_count) = Slots::float_nan_flags(kind);
+            let (skip_sum, skip_count) = kind.float_nan_flags();
             let floating = prim.dtype().is_float();
             let sum = if widen_to_f64 || floating {
                 singleton_sum_v2_f64(ctx.allocator(), &prim, &valid, widen_to_f64, skip_sum)?

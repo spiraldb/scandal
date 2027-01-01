@@ -421,28 +421,13 @@ impl Slots<'_> {
         self.finish_sum(kind, &states)
     }
 
-    #[inline]
-    fn float_nan_flags(kind: SumKind) -> (bool, bool) {
-        match kind {
-            // A skipped NaN still makes a SumV2 partial nonempty.
-            SumKind::Legacy { skip_nans }
-            | SumKind::SumV2 { skip_nans }
-            | SumKind::Nullable { skip_nans } => (skip_nans, false),
-            SumKind::Mean {
-                skip_nans,
-                skip_count_nans,
-            } => (skip_nans, skip_count_nans),
-            SumKind::Wide => unreachable!(),
-        }
-    }
-
     fn sum_floats(
         &self,
         kind: SumKind,
         valid: &Mask,
         mut value: impl FnMut(usize) -> VortexResult<Option<f64>>,
     ) -> VortexResult<ArrayRef> {
-        let (skip_sum, skip_count) = Self::float_nan_flags(kind);
+        let (skip_sum, skip_count) = kind.float_nan_flags();
         let mut states = vec![SumState::<f64>::default(); self.counts.len()];
         for (row, &slot) in self.rows.iter().enumerate() {
             if valid.value(row)

@@ -190,7 +190,14 @@ mod tests {
         let mut s_acc = SumV2.bind(opts).accumulator(&f64_dt)?;
         c_acc.accumulate(&expected_f64, &mut ctx)?;
         nc_acc.accumulate(&expected_f64, &mut ctx)?;
-        s_acc.accumulate(&expected_f64, &mut ctx)?;
+        if reassociate {
+            s_acc.accumulate(&expected_f64, &mut ctx)?;
+        } else {
+            // A whole primitive batch can use independent summation lanes.
+            for row in 0..n {
+                s_acc.accumulate(&expected_f64.slice(row..row + 1)?, &mut ctx)?;
+            }
+        }
         assert_eq!(actual_out[0], c_acc.finish()?);
         assert_eq!(actual_out[1], nc_acc.finish()?);
         assert_eq!(actual_out[2], s_acc.finish()?);
@@ -198,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn strict_widening_preserves_vortex_cancellation_order() -> VortexResult<()> {
+    fn strict_widening_preserves_row_order() -> VortexResult<()> {
         let mut values = [1_i64; 32];
         values[0] = 1 << 60;
         values[2] = -values[0];
