@@ -350,3 +350,48 @@ impl ScalarFnVTable for Contains {
         Ok(BoolArray::new(bits.freeze(), validity).into_array())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::range;
+    use vortex_array::arrays::{BoolArray, StructArray};
+    use vortex_array::{IntoArray, VortexSessionExecute};
+    use vortex_error::VortexResult;
+    use vortex_expr::{ArrayExprExt, col};
+
+    #[test]
+    fn boolean_ranges_match_host_integers_and_reject_nulls() -> VortexResult<()> {
+        let session = scandal::session::new_scan_session();
+        let mut ctx = session.create_execution_ctx();
+        let flags = BoolArray::from_iter([Some(false), Some(true), None]).into_array();
+        let input = StructArray::from_fields(&[("flag", flags.clone())])?.into_array();
+        for (lo, hi) in [
+            (i64::MIN, i64::MAX),
+            (i64::MIN, 0),
+            (1, i64::MAX),
+            (i64::MIN, -1),
+            (2, i64::MAX),
+            (1, 0),
+        ] {
+            for excluded in [None, Some(0), Some(1), Some(i64::MAX)] {
+                let predicate = range(col("flag"), flags.dtype(), lo, hi, excluded)?;
+                let out = input
+                    .clone()
+                    .apply(&predicate)?
+                    .execute::<BoolArray>(&mut ctx)?;
+                let valid = out.validity()?.execute_mask(out.len(), &mut ctx)?;
+                let bits = out.into_bit_buffer();
+                for (i, value) in [Some(0), Some(1), None].into_iter().enumerate() {
+                    let expected =
+                        value.is_some_and(|v| (lo..=hi).contains(&v) && Some(v) != excluded);
+                    assert_eq!(
+                        valid.value(i) && bits.value(i),
+                        expected,
+                        "{value:?} in {lo}..={hi} excluding {excluded:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
