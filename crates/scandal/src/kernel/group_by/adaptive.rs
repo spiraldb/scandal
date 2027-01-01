@@ -264,6 +264,22 @@ pub(super) fn runs(
     emit_runs(batch, keys, aggs, scratch, first, ctx).map(Some)
 }
 
+/// Each set bit closes a run, including the last row of the batch.
+pub(super) fn run_ends<T: Eq>(input: &[T], n: usize, ctx: &ExecutionCtx) -> BitBuffer {
+    assert_eq!(input.len(), n);
+    let pairs = n.checked_sub(1).expect("nonempty grouping batch");
+    let mut ends = BitBufferMut::collect_bool_multiversioned_in(
+        pairs,
+        // SAFETY: the collector calls the predicate only for i in 0..pairs.
+        // Since pairs == input.len() - 1, both indices are in bounds and
+        // the addition cannot overflow.
+        |i| unsafe { input.get_unchecked(i) != input.get_unchecked(i + 1) },
+        ctx.allocator().clone(),
+    );
+    ends.append_true();
+    ends.freeze()
+}
+
 /// For keys and row counts, each run end gives both a representative and its length.
 /// Pack each column directly and combine boundaries in batch coordinates.
 pub(super) fn bitmap_runs(
@@ -286,18 +302,7 @@ pub(super) fn bitmap_runs(
         .map(|key| {
             let prim = key.as_::<Primitive>().into_owned();
             match_each_integer_ptype!(prim.ptype(), |T| {
-                let input = prim.as_slice::<T>();
-                assert_eq!(input.len(), n);
-                let mut ends = BitBufferMut::collect_bool_multiversioned_in(
-                    n - 1,
-                    // SAFETY: n is nonzero and equals input.len(). The collector
-                    // calls the predicate only for i in 0..n - 1, so both i and
-                    // i + 1 are in bounds and the addition cannot overflow.
-                    |i| unsafe { input.get_unchecked(i) != input.get_unchecked(i + 1) },
-                    ctx.allocator().clone(),
-                );
-                ends.append_true();
-                ends.freeze()
+                run_ends(prim.as_slice::<T>(), n, ctx)
             })
         })
         .reduce(|a, b| a | b)

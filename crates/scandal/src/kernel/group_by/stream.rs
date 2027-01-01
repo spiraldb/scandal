@@ -127,19 +127,20 @@ pub(super) fn integer(
                     groups.rows.reserve(values.len());
                 }
                 let mut ids = FxHashMap::default();
-                let mut row = 0;
-                for run in values.chunk_by(|a, b| a == b) {
-                    let id = *ids.entry(run[0]).or_insert_with(|| {
+                let mut start = 0;
+                for end in adaptive::run_ends(values, batch.len(), ctx).set_indices() {
+                    let id = *ids.entry(values[start]).or_insert_with(|| {
                         let id = groups.first.len() as u32;
-                        groups.first.push(row as u32);
+                        groups.first.push(start as u32);
                         groups.counts.push(0);
                         id
                     });
-                    row += run.len();
-                    groups.counts[id as usize] += run.len() as u64;
+                    let next = end + 1;
+                    groups.counts[id as usize] += (next - start) as u64;
                     if track {
-                        groups.rows.resize(row, id);
+                        groups.rows.resize(next, id);
                     }
+                    start = next;
                 }
                 if !track && key.is::<Primitive>() {
                     let representatives = PrimitiveArray::new(
