@@ -90,10 +90,12 @@ impl<'a> Compact<'a> {
         (ty == kind).then_some(0..n)
     }
 
+    #[inline]
     pub fn skip(&mut self, ty: u8) -> Option<()> {
         self.skip_nested(ty, 32)
     }
 
+    #[inline(always)]
     fn skip_nested(&mut self, ty: u8, depth: usize) -> Option<()> {
         let next = depth.checked_sub(1)?;
         match ty {
@@ -110,23 +112,31 @@ impl<'a> Compact<'a> {
             BINARY => {
                 self.bytes()?;
             }
-            LIST => {
-                let (elem, n) = self.list_header()?;
-                if elem == TRUE || elem == FALSE {
-                    self.0.split_off(..n)?;
-                } else {
-                    for _ in 0..n {
-                        self.skip_nested(elem, next)?
-                    }
-                }
-            }
-            STRUCT => {
-                let mut id = 0;
-                while let Some((_, ty)) = self.field(&mut id)? {
-                    self.skip_nested(ty, next)?
-                }
-            }
+            LIST => return self.skip_list(next),
+            STRUCT => return self.skip_struct(next),
             _ => return None,
+        }
+        Some(())
+    }
+
+    #[inline(never)]
+    fn skip_list(&mut self, depth: usize) -> Option<()> {
+        let (elem, n) = self.list_header()?;
+        if elem == TRUE || elem == FALSE {
+            self.0.split_off(..n)?;
+        } else {
+            for _ in 0..n {
+                self.skip_nested(elem, depth)?;
+            }
+        }
+        Some(())
+    }
+
+    #[inline(never)]
+    fn skip_struct(&mut self, depth: usize) -> Option<()> {
+        let mut id = 0;
+        while let Some((_, ty)) = self.field(&mut id)? {
+            self.skip_nested(ty, depth)?;
         }
         Some(())
     }
