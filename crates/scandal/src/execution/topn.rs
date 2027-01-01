@@ -24,6 +24,7 @@ use vortex_error::{VortexResult, vortex_ensure};
 use vortex_expr::{and, col, compare_with_mode, is_not_null, lit, or};
 use vortex_functions::dynamic_expression::{DynamicExpressionSource, input_field_name};
 use vortex_functions::expr::{bound_dynamic_expression, is_null};
+use vortex_mask::Mask;
 use vortex_row::{RowEncoder, RowSortField};
 
 use crate::condition::Advice;
@@ -213,16 +214,11 @@ impl GroupOrder {
             .count()
     }
 
-    pub fn observe(&self, partials: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+    pub fn prune(&self, partials: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let k = self.order.k();
         if k == 0 || partials.is_empty() {
-            return Ok(());
+            return Ok(partials);
         }
-        // Missing a busy worker's batch only weakens the proof. Never wait
-        // for another worker or retain the backing arrays of partial states.
-        let Some(mut best) = self.best.try_lock() else {
-            return Ok(());
-        };
         let batch = partials.clone().execute::<StructArray>(ctx)?;
         let columns = self
             .indices
@@ -260,7 +256,7 @@ impl GroupOrder {
             )
         };
         if n == 0 {
-            return Ok(());
+            return Ok(partials);
         }
         if n < partials.len() {
             for column in &mut normalized {
@@ -268,15 +264,22 @@ impl GroupOrder {
             }
         }
         let Ok(encoded) = self.order.spec.encode(&normalized, ctx) else {
-            return Ok(());
+            return Ok(partials);
         };
         let offsets = encoded.offsets().clone().execute::<PrimitiveArray>(ctx)?;
         let sizes = encoded.sizes().clone().execute::<PrimitiveArray>(ctx)?;
         let bytes = encoded.elements().clone().execute::<PrimitiveArray>(ctx)?;
-        for i in 0..n {
+        let key_at = |i: usize| {
             let start = offsets.as_slice::<u32>()[i] as usize;
             let size = sizes.as_slice::<u32>()[i] as usize;
-            let key = &bytes.as_slice::<u8>()[start..start + size];
+            &bytes.as_slice::<u8>()[start..start + size]
+        };
+        // A busy worker can still prove a cutoff from this batch alone.
+        let mut local = BTreeMap::new();
+        let mut shared = self.best.try_lock();
+        let best = shared.as_deref_mut().unwrap_or(&mut local);
+        for i in 0..n {
+            let key = key_at(i);
             if best.len() as u64 == k && key >= best.last_key_value().unwrap().0.as_slice()
                 || best.contains_key(key)
             {
@@ -306,7 +309,17 @@ impl GroupOrder {
             let (key, values) = best.last_key_value().unwrap();
             self.order.publish_key(key, || Ok(values.clone()))?;
         }
-        Ok(())
+        drop(shared);
+
+        // Apply the tightest published proof to this batch too. Equal
+        // prefixes may carry other groups or more state for a winner.
+        // The unencoded tail has no comparison and must pass through.
+        let Some(cut) = self.order.bound.load_full() else {
+            return Ok(partials);
+        };
+        let keep =
+            Mask::from_iter((0..partials.len()).map(|i| i >= n || key_at(i) <= cut.key.as_slice()));
+        partials.filter(keep)
     }
 }
 
@@ -833,7 +846,7 @@ mod grouped_tests {
                 scope.spawn(|| {
                     let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
                     start.wait();
-                    groups.observe(&batch, &mut ctx).unwrap();
+                    let _ = groups.prune(batch.clone(), &mut ctx).unwrap();
                 });
             }
         });

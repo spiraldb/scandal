@@ -202,17 +202,19 @@ impl File {
                 };
                 let park = resume.unwrap();
                 let elapsed = now().saturating_sub(started);
+                let grouped = array.len();
+                let array = match &program.query.groups {
+                    Some(groups) => groups.prune(array, &mut ctx)?,
+                    None => array,
+                };
                 let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
                     return Ok(false);
                 };
-                if let Some(groups) = &program.query.groups {
-                    groups.observe(&array, &mut ctx)?;
-                }
                 if let Some((_, filter)) = bins {
                     assembled = filter.rows;
                 }
-                d.grouping.observe_morsel(assembled, array.len() as u64);
-                d.records.group(array.len(), elapsed);
+                d.grouping.observe_morsel(assembled, grouped as u64);
+                d.records.group(grouped, elapsed);
                 emitted = array.len() as u64;
                 d.enqueue(
                     Batch::new(self.base + span.start, RowSet::empty(), array),
