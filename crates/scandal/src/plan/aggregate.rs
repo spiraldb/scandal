@@ -244,6 +244,8 @@ impl AggRequest {
         let dt = self.input().unwrap().dtype();
         matches!(kind, SumKind::Wide)
             || dt.is_unsigned_int()
+            // Each true contributes one, so every subset fits the u64 SUM state.
+            || (dt.is_boolean() && matches!(kind, SumKind::SumV2 { .. }))
             || matches!(kind, SumKind::Nullable { .. })
                 && dt.as_decimal_opt().is_some_and(|input| {
                     self.partial_dtype().is_some_and(|state| {
@@ -451,6 +453,19 @@ mod tests {
                 assert!(zone.partial(&plain, 2, 2, &mut ctx).is_some());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn boolean_sum_merges_without_host_permission() -> VortexResult<()> {
+        let sum = SumV2.bind(NumericalAggregateOpts::default());
+        for nullability in [Nullable, Nullability::NonNullable] {
+            let request = AggRequest::root(DType::Bool(nullability), sum.clone());
+            assert!(request.permits_concatenated_partials());
+            crate::kernel::AccumulatorSet::new(&[request], |_| false)?;
+        }
+        let checked = AggRequest::root(DType::Primitive(PType::I64, Nullable), sum);
+        assert!(crate::kernel::AccumulatorSet::new(&[checked], |_| false).is_err());
         Ok(())
     }
 

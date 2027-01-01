@@ -18,7 +18,6 @@ use scandal::plan::UnnestSpec;
 use tracing::debug;
 #[cfg(feature = "_extension")]
 use vortex::aggregate_fn::DynAccumulator;
-use vortex::aggregate_fn::fns::sum_v2::SumV2;
 #[cfg(feature = "_extension")]
 use vortex::array::ArrayRef;
 #[cfg(feature = "_extension")]
@@ -130,10 +129,6 @@ pub(crate) fn write_aggregates(
     }
     chunk.set_len(1);
     Ok(true)
-}
-
-pub(crate) fn accepts_parallel(request: &AggRequest) -> bool {
-    request.func().is::<SumV2>() && request.input_dtype().is_boolean()
 }
 
 pub(super) fn bind_aggregates(bind_data: &BindState) -> VortexResult<Emit> {
