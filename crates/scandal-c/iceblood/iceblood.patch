@@ -1,6 +1,6 @@
 --- a/pkg/objstore/machine.blood
 +++ b/pkg/objstore/machine.blood
-@@ -5,2 +5,39 @@
+@@ -5,2 +5,42 @@
  // All may be called from several threads at once.
 +pub shareable extern service ScanDAL {
 +    fn sc_session(budget: u64) -> u64 = "ibsc_session"
@@ -8,6 +8,9 @@
 +    fn sc_cancel(h: u64) = "ibsc_cancel"
 +    fn sc_stats(h: u64, mut counts: [u64]) = "ibsc_stats"
 +    fn sc_open(session: u64, path: [u8]) -> u64 = "ibsc_open"
++    fn sc_listing(session: u64) -> u64 = "ibsc_listing"
++    fn sc_add(h: u64, path: [u8]) -> i32 = "ibsc_add"
++    fn sc_finish(h: u64) -> i32 = "ibsc_finish"
 +    fn sc_field(h: u64, index: u64, mut name: [u8]) -> i32 = "ibsc_field"
 +    fn sc_project(h: u64, name: [u8], expr: [u8]) -> i32 = "ibsc_project"
 +    fn sc_place(h: u64) -> i32 = "ibsc_place"
@@ -80,6 +83,15 @@
 +                try { scandal_file(mut w, shared, lock, plan, pool, i, net.scandal_session)? } catch { e => abort_scan(lock, pool.crew, e) }
 +            }
          }
+@@ -1180,2 +1188,8 @@
+     if opens {
++        // Claim the entire listing before another caller can take a file.
++        if s.next_file == 0 && scandal_listing(plan) {
++            s.next_file = plan.files.len()
++            s.footers += plan.files.len()
++            return .File(0)
++        }
+         s.edge = std.num.min(s.edge, plan.files[s.next_file].worst)
 --- a/pkg/scan/spec.blood
 +++ b/pkg/scan/spec.blood
 @@ -19,2 +19,6 @@

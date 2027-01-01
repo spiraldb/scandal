@@ -87,7 +87,23 @@ priv fn scandal_order_key(key: Column) -> bool {
     key.kind == .Int && !key.uuid && !key.counted && (key.unit is .None | .Micros)
 }
 
-/// Each worker drives its file to completion on the calling thread.
+/// A totals request has no file identity in its output. Keep file-relative
+/// selections, ordering and per-file inputs on the individual file path.
+priv fn scandal_listing(plan: Plan) -> bool {
+    let spec: view ScanSpec = plan.spec
+    if plan.files.len() < 2 || plan.files[0].format != .Scandal || spec.place is .Some(_) ||
+       spec.only is .Some(_) || spec.emit_ordered || !scandal_can_total(spec) { return false }
+    for i in 0..plan.files.len() {
+        let f: view DataFile = plan.files[i]
+        if f.format != .Scandal || plan.src[i].local || !objstore.plain_url(f.url).starts_with("s3://") ||
+           f.keep.len() > 0 || f.beside != 0 || f.same.any(|v: bool| -> bool { v }) ||
+           f.tallies.len() > 0 || f.fars.len() > 0 || f.inline.len() > 0 ||
+           f.encryption_key.len() > 0 || !f.deleted.is_empty() || f.keyed.len() > 0 { return false }
+    }
+    true
+}
+
+/// Each worker drives its scan to completion on the calling thread.
 priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.Mutex<State>, plan: Plan, pool: objstore.Pool, i: u64, session: u64)
     needs { std.sys.Fs, objstore.ScanDAL } fails { ScanError }
 {
@@ -112,9 +128,18 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     if spec.emit_ordered { fail unsupported(f.url, "ScanDAL: spec.emit_ordered") }
     if spec.only_groups is .Some(_) { fail unsupported(f.url, "ScanDAL: spec.only_groups") }
     if spec.parted is .Some(_) { fail unsupported(f.url, "ScanDAL: spec.parted") }
-    let h: u64 = objstore.ScanDAL.sc_open(session, if plan.src[i].local { plan.src[i].at } else { objstore.plain_url(f.url) })
+    let files: u64 = if i == 0 && scandal_listing(plan) { plan.files.len() } else { 1 }
+    let h: u64 = if files > 1 { objstore.ScanDAL.sc_listing(session) } else {
+        objstore.ScanDAL.sc_open(session, if plan.src[i].local { plan.src[i].at } else { objstore.plain_url(f.url) })
+    }
     if h == 0 { fail bad_table(f.url, "ScanDAL open failed") }
     defer objstore.ScanDAL.sc_close(h)
+    if files > 1 {
+        for file in plan.files {
+            if objstore.ScanDAL.sc_add(h, objstore.plain_url(file.url)) != 0 { fail bad_table(file.url, "ScanDAL listing add failed") }
+        }
+        if objstore.ScanDAL.sc_finish(h) != 0 { fail bad_table(f.url, "ScanDAL listing open failed") }
+    }
     // kept_files resolves the URL and preserves the first scan's file number.
     let subset: bool = spec.only is .Some(_) || f.keep.len() > 0
     if subset && objstore.ScanDAL.sc_only(h, f.keep) != 0 { fail bad_table(f.url, "ScanDAL row selection failed") }
@@ -408,16 +433,16 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     }
     let counts: Vec<u64> = Vec.filled<u64>(4, 0)
     objstore.ScanDAL.sc_stats(h, mut counts.slice_mut(0, 4))
-    w.stats.scandal_files += 1
+    w.stats.scandal_files += files
     w.stats.scandal_reads += counts[0]
     w.stats.scandal_bytes += counts[1]
     w.stats.scandal_batches += counts[2]
     w.stats.scandal_rows += counts[3]
     pool.note_local(counts[1])
-    pool.progress.plan(0, true)
+    for _ in 0..files { pool.progress.plan(0, true) }
     let done: bool = lock.with(|mut s: State| -> bool {
-        s.footers -= 1
-        s.open -= 1
+        s.footers -= files
+        s.open -= files
         s.settled.add(i << 32, 1)
         s.settled.done(i << 32)
         s.settled.plan(i)
