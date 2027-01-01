@@ -374,7 +374,7 @@ Conditions beyond [Common rules](#common-rules-and-native-operations):
 
 Unpushed element or post filters stay in a `FILTER` operator above the scan while `UNNEST` still pushes. Struct-element subfield pruning requires accessing the element exclusively through field extracts.
 
-When one expansion produces a list of structs for a second `UNNEST`, DuckDB performs the second expansion. If only named fields of its elements are used, ScanDAL can skip the other fields while reading the first list. Selecting the whole element keeps all fields.
+DuckDB performs subsequent expansions of nested lists. The adapter follows field references through aliases and successive `UNNEST` operations so ScanDAL can skip independently stored fields at any depth. Selecting a whole element keeps all its fields.
 
 ## Joins on row position
 

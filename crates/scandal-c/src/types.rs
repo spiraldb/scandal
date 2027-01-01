@@ -23,6 +23,7 @@ pub const SCANDAL_PROJECT: scandal_emit_kind = 0;
 pub const SCANDAL_AGGREGATE: scandal_emit_kind = 1;
 pub const SCANDAL_UNNEST: scandal_emit_kind = 2;
 pub const SCANDAL_ZIPPED_UNNEST: scandal_emit_kind = 3;
+pub const SCANDAL_PROJECTED_UNNEST: scandal_emit_kind = 4;
 pub const SCANDAL_FLOAT_ZEROS_EQUAL: scandal_float_order = 0;
 pub const SCANDAL_FLOAT_TOTAL_ORDER: scandal_float_order = 1;
 pub const SCANDAL_FLOAT_CANONICAL: scandal_float_order = 2;
@@ -143,6 +144,19 @@ pub struct scandal_zipped_unnest {
     pub first: scandal_unnest,
     pub zip_paths: *const scandal_list_path,
     pub zip_paths_len: usize,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct scandal_field_path {
+    pub parts: *const *const scandal_bytes,
+    pub len: usize,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct scandal_projected_unnest {
+    pub lists: scandal_zipped_unnest,
+    pub output_fields: *const scandal_field_path,
+    pub output_fields_len: usize,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]

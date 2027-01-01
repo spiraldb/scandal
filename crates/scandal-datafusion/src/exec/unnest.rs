@@ -14,6 +14,7 @@ pub struct UnnestEmit {
     pub(crate) element_filter_exprs: Vec<Expression>,
     pub(crate) post_filter_exprs: Vec<Expression>,
     pub(crate) scan_projection: Expression,
+    pub(crate) output_fields: Vec<FieldPath>,
     pub(crate) output_col_to_parent_table_expr: Vec<Option<PhysicalExprRef>>,
 }
 
@@ -60,6 +61,7 @@ impl UnnestEmit {
             .map_err(to_df)?;
 
         let spec = UnnestSpec::new(self.list_path.clone(), bound_projection)
+            .with_output_fields(self.output_fields.clone())
             .with_zip_paths(self.zip_paths.clone())
             .with_null_handling(file_null_handling)
             .with_element_filter(bound_elem_filter)

@@ -35,6 +35,10 @@ For a single list, bind the optional boolean `element_filter` to `UnnestSpec::el
 
 For side-by-side lists, pass the additional paths to `with_zip_paths` and leave `element_filter` unset. Bind `post_filter` and `projection` to `UnnestSpec::virtual_row_dtype_zipped(root, list_path, zip_paths, null_handling)?`. Each element type is nullable because the longest list per parent sets the output length after applying the policy above. In C, use `SCANDAL_ZIPPED_UNNEST` and point `emit.unnest` at the `first` member of `scandal_zipped_unnest`.
 
+Use `with_output_fields` when the host observes only part of an expanded result. Supply paths relative to the projection output, with a name for each struct field and `Field::ElementType` for each list traversal. A path includes its entire subtree. An empty set of paths requests the full output. The output schema and field positions stay fixed. The host must ignore the values of unobserved element fields. Predicates retain all their inputs.
+
+In C, use `SCANDAL_PROJECTED_UNNEST` and point `emit.unnest` at `request.lists.first` in a `scandal_projected_unnest`. Each part of a `scandal_field_path` points to a field name or is null for a list element.
+
 **Row limits and selection ([`Wanted`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs))**
 
 | Variant | What you promise | What ScanDAL does | Example |

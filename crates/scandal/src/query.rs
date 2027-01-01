@@ -284,6 +284,12 @@ impl BoundQuery {
                     spec.projection.is_root_bound_to(&row),
                     "invalid UNNEST projection"
                 );
+                for path in &spec.output_fields {
+                    vortex_ensure!(
+                        path.exists_in(spec.projection.dtype().clone()),
+                        "invalid UNNEST output path {path}"
+                    );
+                }
                 let (masks, paths) = ScanMasks::split_unnest_masks(&spec);
                 let dependencies = fields.read(
                     paths

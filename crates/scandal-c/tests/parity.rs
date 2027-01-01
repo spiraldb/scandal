@@ -28,6 +28,9 @@ use vortex_array::{ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex_expr::proto::ExprSerializeProtoExt;
 use vortex_expr::{Expression, col, gt, lit, root};
 
+#[path = "parity/nested.rs"]
+mod nested;
+
 fn encode(expr: Expression) -> Vec<u8> {
     expr.serialize_proto().unwrap().encode_to_vec()
 }

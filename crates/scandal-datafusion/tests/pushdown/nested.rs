@@ -148,7 +148,16 @@ async fn repeated_projection_skips_unobserved_line_fields() {
             lines,
         ),
     ]));
-    let batch = RecordBatch::try_from_iter([("locations", list(locations, &[1, 2]))]).unwrap();
+    let locations = list(locations, &[1, 2]);
+    let grouped = Arc::new(StructArray::from(vec![(
+        Arc::new(Field::new("locs", locations.data_type().clone(), false)),
+        Arc::clone(&locations),
+    )]));
+    let batch = RecordBatch::try_from_iter([
+        ("locations", locations),
+        ("groups_of_locations", list(grouped, &[0, 2])),
+    ])
+    .unwrap();
     let mut writer =
         ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
     writer.write(&batch).unwrap();
@@ -161,9 +170,18 @@ async fn repeated_projection_skips_unobserved_line_fields() {
         .unwrap();
     ctx.register_table("t", Arc::new(table)).unwrap();
     let mut reads = Vec::new();
-    for fields in ["frame.n", "frame.n, frame", "frame.label"] {
+    let direct = "SELECT unnest(locations) AS loc FROM t";
+    let grouped = "SELECT unnest(grp.locs) AS loc
+                   FROM (SELECT unnest(groups_of_locations) AS grp FROM t)";
+    for (source, fields) in [
+        (direct, "frame.n"),
+        (direct, "frame.n, frame"),
+        (direct, "frame.label"),
+        (grouped, "frame.n AS number"),
+        (grouped, "frame.n AS number, frame"),
+    ] {
         let sql = format!(
-            "SELECT address, {fields} FROM (SELECT loc.address AS address, unnest(loc.lines) AS frame FROM (SELECT unnest(locations) AS loc FROM t)) ORDER BY 1, 2"
+            "SELECT address, {fields} FROM (SELECT loc.address AS address, unnest(loc.lines) AS frame FROM ({source})) ORDER BY 1, 2"
         );
         let plan = ctx
             .sql(&sql)
@@ -188,6 +206,7 @@ async fn repeated_projection_skips_unobserved_line_fields() {
         );
     }
     assert!(reads[0] < reads[1], "{reads:?}");
+    assert!(reads[3] < reads[4], "{reads:?}");
 }
 
 #[tokio::test]

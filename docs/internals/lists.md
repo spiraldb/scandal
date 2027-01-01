@@ -14,6 +14,12 @@ With an early element filter, late materialization repeats in element space. Ele
 
 When a query drops null and empty lists, a parent whose elements all fail drops out as if a parent filter had rejected it. Sibling parent columns wait for that result, so any parent page left with no surviving rows is never decoded.
 
+## Projection through nested lists
+
+When the host expands another list, it can still tell us which fields it observes. We follow each output path back through aliases and field references. At a struct we consume one field name. At a list we consume an element step and keep the offsets and validity needed to reconstruct that list. A whole-value reference covers every descendant, and we include the fields used by predicates even when they do not appear in the result.
+
+The host still addresses the fields in their original order. Where the layout separates them, we can skip the unobserved fields and put constants in their slots. Where the layout stores them together, we can pass through the original array. Rebuilding a list solely to clear unused fields would allocate space for every element without saving a read.
+
 ## Expanding without copying
 
 Contiguous elements in output order pass through as decoded. A single list can require a gather in two cases: overlapping or out-of-order list views can visit elements out of sequence or more than once, and null-preserving `UNNEST` inserts synthetic `NULL` entries for null lists and, under `PreserveNullsAndEmpty`, for empty lists.
@@ -41,13 +47,13 @@ A `LIMIT` counts expanded rows. For each stretch, we compute each parent's cumul
 
 ## Deriving lists from Parquet levels
 
-Parquet has no offsets. Instead, it stores a repetition level and a definition level beside every leaf value. We read each leaf column with our flat page decoders and derive list offsets and enclosing validity from those levels. For a list of structs, the smallest compressed leaf supplies shared offsets and validity by default. When we decode a list as a unit and need just one direct scalar field, we can derive the shared levels from that field and skip a separate read. Indexed lists and separate ancestor validity can still require the default leaf.
+Parquet has no offsets. Instead, it stores a repetition level and a definition level beside every leaf value. We read each leaf column with our flat page decoders and derive list offsets and enclosing validity from those levels. For a list of structs, the smallest compressed leaf supplies shared offsets and validity by default. When we decode a list as a unit and need just one leaf, its levels supply the offsets and validity along the entire path, including through nested lists and structs. Indexed lists and separate ancestor validity can still require the default leaf.
 
 A Parquet page cannot always be read on its own, because a list may begin on the previous page. To decode a page independently, the offset index must record each page's first parent row and column-index level histograms must give its element count. With both at hand, each leaf keeps its own page boundaries. Without histograms, we still split at parent row boundaries shared across leaves. Without a page index, or when a list continues onto the next page, we decode the row group in order.
 
 ## Limits
 
-A scan expands one or more lists by one level. The host performs a second expansion of a nested list. A scan also produces only one kind of output: projection, aggregation, or `UNNEST`. Any aggregation above an `UNNEST` therefore runs in the host ([Aggregates](aggregates.md)).
+A scan expands one or more lists by one level. The host performs subsequent expansions. A scan also produces only one kind of output: projection, aggregation, or `UNNEST`. Any aggregation above an `UNNEST` therefore runs in the host ([Aggregates](aggregates.md)).
 
 Fallible element filters, [runtime filters](../reference/glossary.md#runtime-filter "A filter that a join or a Top-N produces while the scan is running.") ([Runtime filters](runtime-filters.md)), and null-accepting filters under null-preserving `UNNEST` cannot prune pages early and wait until expansion. A fallible filter must see only surviving parents so an excluded row cannot raise an error, and a runtime filter arrives only while the scan runs. All three still run before parent columns are repeated.
 

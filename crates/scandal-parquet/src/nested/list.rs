@@ -1,15 +1,15 @@
 //! The smallest leaf below each node supplies its boundaries by default.
-//! A direct scalar field can also supply the levels of its enclosing list.
+//! A requested leaf can supply every enclosing list boundary along its path.
 use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field};
 use bytes::Bytes;
 use parquet::file::metadata::RowGroupMetaData;
-use scandal::plan::{Buffer, Cell, Children, ColumnPlan as Plan, FieldOrdinal, Step};
+use scandal::plan::{Buffer, Cell, Children, ColumnPlan as Plan, Step};
 use vortex_array::IntoArray;
 use vortex_array::arrays::PrimitiveArray;
-use vortex_array::dtype::DType;
+use vortex_array::dtype::{DType, Field as Part, FieldPath};
 use vortex_array::memory::MemorySessionExt;
 use vortex_array::validity::Validity;
 use vortex_buffer::BufferAllocatorRef;
@@ -31,13 +31,14 @@ pub(super) struct Leaf {
     pub values: Arc<Values>,
     /// Ancestors before this depth get their levels from a sibling.
     pub first: usize,
-    list_depth: Option<usize>,
+    outer_list: Option<usize>,
 }
 
 pub(super) struct Branch {
     pub dtype: DType,
     pub anchor: usize,
     pub depth: usize,
+    leaves: Range<usize>,
     pub children: Vec<Arc<Self>>,
 }
 
@@ -114,10 +115,7 @@ impl Binding<'_> {
                 self.paths.push(Leaf {
                     path,
                     first: depth,
-                    list_depth: match self.nodes.as_slice() {
-                        [.., Node::List(_), Node::Struct(_), Node::Leaf(_)] => Some(depth - 2),
-                        _ => None,
-                    },
+                    outer_list: self.nodes.iter().position(|n| matches!(n, Node::List(_))),
                     values: Arc::new(Values { column, dtype }),
                 });
             }
@@ -130,6 +128,7 @@ impl Binding<'_> {
             dtype: dtype.clone(),
             anchor,
             depth,
+            leaves: first..self.paths.len(),
             children,
         }))
     }
@@ -160,16 +159,31 @@ impl Branch {
         };
         let default = open(self.anchor, &paths[self.anchor].values);
         let mut plan = Plan::packed(rows, self.dtype.clone(), default);
-        if self.dtype.is_list() && self.children[0].dtype.is_struct() {
-            for (index, field) in self.children[0].children.iter().enumerate() {
-                if field.children.is_empty()
-                    && let Some(column) = &paths[field.anchor].with_levels
-                {
-                    plan = plan.with_list_levels(FieldOrdinal(index), open(field.anchor, column));
+        if self.leaves.len() > 1 {
+            self.visit_leaves(&mut Vec::new(), &mut |path, leaf| {
+                if leaf != self.anchor {
+                    let source = &paths[leaf];
+                    let levels = source.with_levels.as_ref().unwrap_or(&source.values);
+                    plan.add_list_levels(FieldPath::from(path.to_vec()), open(leaf, levels));
                 }
-            }
+            });
         }
         plan
+    }
+
+    fn visit_leaves(&self, path: &mut Vec<Part>, visit: &mut impl FnMut(&[Part], usize)) {
+        if self.children.is_empty() {
+            visit(path, self.anchor);
+            return;
+        }
+        for (i, child) in self.children.iter().enumerate() {
+            path.push(match &self.dtype {
+                DType::Struct(fields, _) => Part::Name(fields.names()[i].clone()),
+                _ => Part::ElementType,
+            });
+            child.visit_leaves(path, visit);
+            path.pop();
+        }
     }
 
     fn plan(
@@ -208,7 +222,7 @@ impl Branch {
                     .children
                     .iter()
                     .map(|child| {
-                        if child.anchor == anchor {
+                        if child.leaves.contains(&anchor) {
                             child.plan(rows, anchor, column, paths, allocator)
                         } else {
                             Ok(Arc::new(child.packed(
@@ -322,7 +336,7 @@ impl Window {
             };
             let leaf = pack.path(i);
             let with_levels = leaf
-                .list_depth
+                .outer_list
                 .filter(|&d| d < leaf.first)
                 .map(|depth| make(inputs.clone(), depth));
             paths.push(Source {

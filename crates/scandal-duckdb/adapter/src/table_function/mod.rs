@@ -90,9 +90,8 @@ pub struct UnnestPushdown {
     pub storage_idx: usize,
     pub element_filters: Vec<Expression>,
     pub post_filters: Vec<Expression>,
-    /// Pairs of list and element field ordinals used by a subsequent UNNEST.
-    pub nested_subfields: Vec<u64>,
-    pub projected_subfields: Option<Vec<String>>,
+    /// Paths observed by DuckDB after expansion. A missing column is observed whole.
+    output_fields: Vec<serde::OutputField>,
 }
 
 #[derive(Clone)]

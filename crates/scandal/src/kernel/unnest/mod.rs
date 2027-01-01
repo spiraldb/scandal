@@ -104,15 +104,12 @@ impl Expansion {
             &BoundExpression::new_root(fields.root.dtype.clone()),
         )?;
         let mut siblings = Vec::with_capacity(spec.zip_paths.len());
-        for path in spec.zip_paths {
+        for path in &spec.zip_paths {
             let field = fields.named(path.parts())?;
-            let masks = path
-                .parts()
-                .iter()
-                .fold(references.to_vec(), |masks, part| masks.step(part));
+            let masks = ScanMasks::element_inputs(&spec, path, references);
             siblings.push(Sibling {
                 column: fields.take_list(&field),
-                path,
+                path: path.clone(),
                 masks,
             });
         }

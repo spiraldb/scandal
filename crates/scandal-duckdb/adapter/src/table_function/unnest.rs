@@ -4,6 +4,7 @@
 use scandal::plan::UnnestNullHandling;
 use scandal::plan::UnnestSpec;
 use tracing::debug;
+use vortex::dtype::DType;
 use vortex::dtype::Field;
 use vortex::dtype::FieldPath;
 use vortex::error::VortexResult;
@@ -18,6 +19,7 @@ use crate::duckdb::LogicalType;
 
 use super::BindState;
 use super::UnnestPushdown;
+use super::serde::OutputField;
 
 impl UnnestPushdown {
     pub(crate) fn zip_paths(&self, bind: &BindState) -> Vec<FieldPath> {
@@ -71,8 +73,7 @@ pub fn pushdown_unnest(
         zip_columns: siblings.to_vec(),
         element_filters: Vec::new(),
         post_filters: Vec::new(),
-        projected_subfields: None,
-        nested_subfields: Vec::new(),
+        output_fields: Vec::new(),
     });
     true
 }
@@ -158,35 +159,90 @@ pub fn pushdown_unnest_filter(
     }
 }
 
+/// The first ordinal identifies the expanded storage column. Each use
+/// contributes a length followed by that many child ordinals.
 pub fn set_unnest_projected_subfields(bind_data: &mut BindState, indices: &[usize]) {
-    if let Some(unnest) = bind_data.unnest.as_mut() {
-        let Some(fields) = bind_data.columns[unnest.storage_idx]
-            .dtype
-            .as_struct_fields_opt()
-        else {
+    let (Some(unnest), Some((&column, mut rest))) =
+        (bind_data.unnest.as_mut(), indices.split_first())
+    else {
+        return;
+    };
+    if column != unnest.storage_idx && !unnest.zip_columns.contains(&column) {
+        return;
+    }
+    let column = column as u64;
+    let mut fields = Vec::new();
+    if rest.is_empty() {
+        fields.push(OutputField {
+            column,
+            path: Vec::new(),
+        });
+    }
+    while let Some((&length, tail)) = rest.split_first() {
+        let Some((path, next)) = tail.split_at_checked(length) else {
             return;
         };
-        // Each extraction has a field ordinal, child count and the
-        // ordinals used by the next expansion. Zero means the whole field.
-        let mut tree = indices;
-        let mut projected = Vec::new();
-        let mut nested = Vec::new();
-        while let [field, count, rest @ ..] = tree {
-            let Some(name) = fields.names().get(*field) else {
-                return;
-            };
-            let Some((children, next)) = rest.split_at_checked(*count) else {
-                return;
-            };
-            projected.push(name.to_string());
-            for &child in children {
-                nested.extend([*field as u64, child as u64]);
+        if path.is_empty() {
+            return;
+        }
+        fields.push(OutputField {
+            column,
+            path: path.iter().map(|&i| i as u64).collect(),
+        });
+        rest = next;
+    }
+    unnest.output_fields.extend(fields);
+}
+
+impl OutputField {
+    fn resolve(&self, mut path: FieldPath, mut dtype: DType) -> Option<FieldPath> {
+        for &step in &self.path {
+            let index = usize::try_from(step).ok()?;
+            match dtype {
+                DType::Struct(fields, _) => {
+                    path = path.push(Field::Name(fields.field_name(index)?.clone()));
+                    dtype = fields.field_by_index(index)?;
+                }
+                DType::List(item, _) | DType::FixedSizeList(item, _, _) if index == 0 => {
+                    path = path.push(Field::ElementType);
+                    dtype = item.as_ref().clone();
+                }
+                _ => return None,
             }
-            tree = next;
         }
-        if tree.is_empty() {
-            unnest.projected_subfields = Some(projected);
-            unnest.nested_subfields = nested;
+        Some(path)
+    }
+}
+
+impl UnnestPushdown {
+    /// Include all other output fields. Filters have separate inputs and
+    /// the projection itself retains the original struct order and validity.
+    pub(super) fn output_paths(&self, bind: &BindState, projection: &DType) -> Vec<FieldPath> {
+        if self.output_fields.is_empty() {
+            return Vec::new();
         }
+        let mut paths = Vec::new();
+        let fields = projection.as_struct_fields();
+        for (name, dtype) in fields.names().iter().zip(fields.fields()) {
+            let base = FieldPath::from_name(name.clone());
+            let start = paths.len();
+            for field in &self.output_fields {
+                if usize::try_from(field.column)
+                    .ok()
+                    .and_then(|index| bind.columns.get(index))
+                    .is_some_and(|c| c.name == name.as_ref())
+                {
+                    let Some(path) = field.resolve(base.clone(), dtype.clone()) else {
+                        // A rewritten projection or changed schema needs the full value.
+                        return Vec::new();
+                    };
+                    paths.push(path);
+                }
+            }
+            if paths.len() == start {
+                paths.push(base);
+            }
+        }
+        paths
     }
 }

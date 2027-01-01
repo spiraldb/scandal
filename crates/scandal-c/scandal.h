@@ -479,11 +479,29 @@ typedef struct scandal_zipped_unnest {
     size_t zip_paths_len;
 } scandal_zipped_unnest;
 
+/* Set emit.kind to SCANDAL_PROJECTED_UNNEST and emit.unnest to
+ * &request.lists.first. For a single list leave lists.zip_paths_len zero.
+ * The paths describe everything the host observes in the projection output.
+ * A non-NULL part names a struct field. NULL steps into a list element.
+ * Each path includes its entire subtree. No paths means the full output.
+ * Output shape and field order are unchanged. Values of unobserved element
+ * fields are unspecified. Filters still see all fields they reference. */
+typedef struct scandal_field_path {
+    const scandal_bytes *const *parts;
+    size_t len;
+} scandal_field_path;
+typedef struct scandal_projected_unnest {
+    scandal_zipped_unnest lists;
+    const scandal_field_path *output_fields;
+    size_t output_fields_len;
+} scandal_projected_unnest;
+
 typedef int32_t scandal_emit_kind;
 #define SCANDAL_PROJECT   ((scandal_emit_kind)0)
 #define SCANDAL_AGGREGATE ((scandal_emit_kind)1)
 #define SCANDAL_UNNEST    ((scandal_emit_kind)2)
 #define SCANDAL_ZIPPED_UNNEST ((scandal_emit_kind)3)
+#define SCANDAL_PROJECTED_UNNEST ((scandal_emit_kind)4)
 
 /* PROJECT evaluates projection on passing rows. UNNEST expands a list as above.
  * AGGREGATE emits keys k0, k1, ... and partials a0, a1, ... in request order.
@@ -497,7 +515,7 @@ typedef struct scandal_emit {
     size_t keys_len;
     const scandal_agg_request *measures;
     size_t measures_len;
-    const scandal_unnest *unnest; /* UNNEST or ZIPPED_UNNEST */
+    const scandal_unnest *unnest; /* all UNNEST kinds */
 } scandal_emit;
 
 /* Use the host's float order. ZEROS_EQUAL uses total order except for signed

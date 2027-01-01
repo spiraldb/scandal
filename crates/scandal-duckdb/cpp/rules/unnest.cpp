@@ -13,6 +13,7 @@
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_unnest_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_distinct.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
@@ -181,89 +182,86 @@ bool CanClearListColumnTableFilter(const LogicalGet &get, ProjectionIndex col_id
     return children.size() == 1 && ExpressionFilter::IsSimpleFilterColumnRef(*children[0]);
 }
 
-class SubfieldPrunerVisitor final : public LogicalOperatorVisitor {
-public:
-    explicit SubfieldPrunerVisitor(ColumnBinding target) : target_(target) {
-    }
+// Follow output demand towards the scan. Keep paths in reverse order so
+// each extraction or list expansion adds one step. An empty path means
+// the consumer observes the entire value, including all its descendants.
+class FieldDemand final : public LogicalOperatorVisitor {
+    using Path = vector<size_t>;
+    column_binding_map_t<vector<Path>> paths;
 
-    bool HasFullStructRef() const {
-        return has_full_struct_ref_;
-    }
-
-    const vector<size_t> &ReferencedSubfields() const {
-        return subfields_;
-    }
-
-    // Multiple references to a list can observe different fields.
-    vector<const Expression *> extracts;
-
-    void VisitExpression(unique_ptr<Expression> *expression) override {
-        if (!expression || !*expression || has_full_struct_ref_) {
+    void Require(Expression &expr, Path path) {
+        if (expr.GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
+            auto &ref = expr.Cast<BoundColumnRefExpression>();
+            paths[ref.Binding()].push_back(ref.Depth() == 0 ? std::move(path) : Path {});
             return;
         }
-        auto &expr = **expression;
         if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-            const auto &fn = expr.Cast<BoundFunctionExpression>();
+            auto &fn = expr.Cast<BoundFunctionExpression>();
             idx_t index;
-            if (TryGetStructExtractChildIndex(fn, index) &&
-                fn.GetChildren()[0]->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
-                const auto &col_ref = fn.GetChildren()[0]->Cast<BoundColumnRefExpression>();
-                if (col_ref.Depth() == 0 && col_ref.Binding() == target_) {
-                    auto it = std::find(subfields_.begin(), subfields_.end(), index);
-                    if (it == subfields_.end()) {
-                        subfields_.push_back(index);
-                        extracts.push_back(&expr);
-                    } else {
-                        extracts[it - subfields_.begin()] = nullptr;
-                    }
-                    return;
-                }
-            }
-        }
-        if (expr.GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
-            const auto &col_ref = expr.Cast<BoundColumnRefExpression>();
-            if (col_ref.Binding() == target_) {
-                has_full_struct_ref_ = true;
+            if (TryGetStructExtractChildIndex(fn, index)) {
+                path.push_back(index);
+                Require(*fn.GetChildren()[0], std::move(path));
                 return;
             }
         }
+        if (expr.GetExpressionType() == ExpressionType::BOUND_UNNEST) {
+            path.push_back(0); // the only child of a list is its element
+            Require(*expr.Cast<BoundUnnestExpression>().Child(), std::move(path));
+            return;
+        }
+        // An arbitrary function can observe all of each argument.
         VisitExpressionChildren(expr);
     }
 
-private:
-    ColumnBinding target_;
-    vector<size_t> subfields_;
-    bool has_full_struct_ref_ = false;
-};
-
-// Follow a list that has exactly one consumer, the next UNNEST.
-void NestedUses(LogicalOperator &op, LogicalOperator &root, const BindingUseCounter &uses,
-                const vector<ColumnBinding> &exposed, const Expression *field, vector<size_t> &children) {
-    if (op.type == LOGICAL_UNNEST && op.children.size() == 1) {
-        auto &unnest = op.Cast<LogicalUnnest>();
-        auto &input = *op.children[0];
-        for (idx_t i = 0; i < unnest.expressions.size(); ++i) {
-            if (unnest.expressions[i]->GetExpressionType() != ExpressionType::BOUND_UNNEST) continue;
-            auto &expr = unnest.expressions[i]->Cast<BoundUnnestExpression>();
-            auto *source = expr.Child().get();
-            if (source->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF && input.type == LOGICAL_PROJECTION) {
-                auto &proj = input.Cast<LogicalProjection>();
-                const auto slot = source->Cast<BoundColumnRefExpression>().Binding();
-                if (slot.table_index != proj.table_index || slot.column_index >= proj.expressions.size() ||
-                    uses.CountFor(slot) != 1 || std::find(exposed.begin(), exposed.end(), slot) != exposed.end()) continue;
-                source = proj.expressions[slot.column_index].get();
-            }
-            if (source != field || expr.GetReturnType().id() != LogicalTypeId::STRUCT) continue;
-            const ColumnBinding element(unnest.unnest_index, ProjectionIndex(i));
-            if (std::find(exposed.begin(), exposed.end(), element) != exposed.end()) return;
-            SubfieldPrunerVisitor next(element);
-            next.VisitOperator(root);
-            if (!next.HasFullStructRef()) children = next.ReferencedSubfields();
-            return;
+public:
+    explicit FieldDemand(const vector<ColumnBinding> &exposed) {
+        for (auto binding : exposed) {
+            paths[binding].emplace_back();
         }
     }
-    for (auto &child : op.children) NestedUses(*child, root, uses, exposed, field, children);
-}
+
+    void VisitOperator(LogicalOperator &op) override {
+        if (op.type == LOGICAL_PROJECTION || op.type == LOGICAL_UNNEST) {
+            const auto table = op.type == LOGICAL_PROJECTION ? op.Cast<LogicalProjection>().table_index
+                                                             : op.Cast<LogicalUnnest>().unnest_index;
+            for (idx_t i = 0; i < op.expressions.size(); ++i) {
+                auto found = paths.find(ColumnBinding(table, ProjectionIndex(i)));
+                if (found == paths.end()) {
+                    // An unreferenced expression may still be evaluated.
+                    Require(*op.expressions[i], {});
+                } else {
+                    for (const auto &path : found->second) {
+                        Require(*op.expressions[i], path);
+                    }
+                }
+            }
+        } else {
+            VisitOperatorExpressions(op);
+        }
+        VisitOperatorChildren(op);
+    }
+
+    void VisitExpression(unique_ptr<Expression> *expr) override {
+        if (expr && *expr) {
+            Require(**expr, {});
+        }
+    }
+
+    void Apply(const RewrittenUnnest &r) const {
+        const auto found = paths.find(ColumnBinding(r.get_table_index, r.get_col_idx));
+        vector<size_t> fields {r.storage_idx};
+        if (found != paths.end()) {
+            for (const auto &path : found->second) {
+                if (path.empty()) {
+                    return;
+                }
+                fields.push_back(path.size());
+                fields.insert(fields.end(), path.rbegin(), path.rend());
+            }
+        }
+        unnest_set_projected_subfields(*r.get_ptr, fields);
+    }
+};
 
 LogicalOperator &UnwrapStatementRoot(LogicalOperator &plan) {
     switch (plan.type) {
@@ -528,31 +526,16 @@ LogicalOperatorPtr TryPushdownUnnest(ClientContext &context, LogicalOperatorPtr 
         return plan;
     }
 
-    const auto root_bindings = UnwrapStatementRoot(*plan).GetColumnBindings();
-    AppendUniqueBindings(exposed_bindings, root_bindings);
+    // Positional consumers have no column expressions to remap.
+    for (auto &binding : exposed_bindings) {
+        binding = MapRewrittenBinding(binding, rewritten);
+    }
+    AppendUniqueBindings(exposed_bindings, UnwrapStatementRoot(*plan).GetColumnBindings());
+    FieldDemand demand(exposed_bindings);
+    demand.VisitOperator(*plan);
     for (const auto &r : rewritten) {
-        if (r.elem_type.id() != LogicalTypeId::STRUCT || r.unnest_slot != 0) {
-            continue;
-        }
-        const ColumnBinding target(r.get_table_index, r.get_col_idx);
-        if (std::find(exposed_bindings.begin(), exposed_bindings.end(), target) != exposed_bindings.end()) {
-            continue;
-        }
-        SubfieldPrunerVisitor pruner(target);
-        pruner.VisitOperator(*plan);
-        if (!pruner.HasFullStructRef()) {
-            vector<size_t> tree;
-            for (idx_t i = 0; i < pruner.extracts.size(); ++i) {
-                vector<size_t> children;
-                auto *expr = pruner.extracts[i];
-                if (expr && expr->GetReturnType().id() == LogicalTypeId::LIST) {
-                    NestedUses(*plan, *plan, use_counts, exposed_bindings, expr, children);
-                }
-                tree.push_back(pruner.ReferencedSubfields()[i]);
-                tree.push_back(children.size());
-                tree.insert(tree.end(), children.begin(), children.end());
-            }
-            unnest_set_projected_subfields(*r.get_ptr, tree);
+        if (r.elem_type.id() == LogicalTypeId::STRUCT || r.elem_type.id() == LogicalTypeId::LIST) {
+            demand.Apply(r);
         }
     }
 

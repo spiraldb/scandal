@@ -4,34 +4,29 @@
 use std::panic::Location;
 use std::sync::Arc;
 
-use vortex_array::dtype::{DType, Field, FieldMask, Nullability};
+use vortex_array::dtype::{DType, FieldMask, FieldPath, Nullability};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
-use super::{Cell, ColumnPlan, Fact, FieldMaskExt, FieldOrdinal, Shape};
+use super::{Cell, ColumnPlan, Fact, Shape};
 
 impl ColumnPlan {
-    /// Another way to open the same packed list. Reading this element field
+    /// Another way to open the same packed list. Reading this leaf
     /// also supplies the list boundaries and any enclosing validity.
-    pub fn with_list_levels(mut self, field: FieldOrdinal, source: Cell<Arc<Self>>) -> Self {
+    pub fn add_list_levels(&mut self, field: FieldPath, source: Cell<Arc<Self>>) {
         self.facts.push(Fact::ListLevels(field, source));
-        self
     }
 
     /// A single requested field can supply both boundaries and values in
     /// one read. Keep the default source for length-only and wider requests.
     pub(crate) fn list_levels(&self, masks: &[FieldMask]) -> Option<&Cell<Arc<Self>>> {
-        if self.facts.is_empty() || masks.is_empty() || masks.iter().any(FieldMask::matches_all) {
-            return None;
-        }
-        let element = self.dtype().as_list_element_opt()?;
-        let requested = masks
-            .step(&Field::ElementType)
-            .resolve_struct_indices(element);
-        let [only] = requested.as_slice() else {
+        let [FieldMask::Exact(only), rest @ ..] = masks else {
             return None;
         };
+        if rest.iter().any(|mask| mask != &masks[0]) {
+            return None;
+        }
         self.facts.iter().find_map(|fact| match fact {
-            Fact::ListLevels(field, source) if field.0 == *only => Some(source),
+            Fact::ListLevels(path, source) if path == only => Some(source),
             _ => None,
         })
     }

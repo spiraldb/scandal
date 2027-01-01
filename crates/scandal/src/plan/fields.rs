@@ -6,11 +6,8 @@ use vortex_array::dtype::{
     DType, Field, FieldMask, FieldName, FieldNames, FieldPath, StructFields,
 };
 use vortex_array::expr::BoundExpression;
-use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_error::{VortexResult, vortex_bail};
-use vortex_expr::{Lambda, get_item, lit, pack, var};
-use vortex_functions::expr::list_transform;
 
 /// Position in a struct.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -225,45 +222,4 @@ pub(crate) fn check_names(dtype: &DType) -> VortexResult<()> {
         }
     }
     Ok(())
-}
-
-impl super::UnnestSpec {
-    /// Keep a list in the host's original field order when a later expansion
-    /// only observes some struct children. Every use of the resulting element
-    /// must be an extraction of one of `fields`. Unobserved slots are constants.
-    /// Extracting a child of a null struct yields null.
-    pub fn project_list_fields(
-        list: vortex_expr::Expression,
-        dtype: &DType,
-        fields: &[usize],
-    ) -> Option<vortex_expr::Expression> {
-        let DType::List(element, _) = dtype else {
-            return None;
-        };
-        let children = element.as_struct_fields_opt()?;
-        if fields.is_empty()
-            || fields.len() >= children.nfields()
-            || fields.iter().any(|&i| i >= children.nfields())
-            // GetItem lifts required children of nullable elements to nullable.
-            // Keep the original structs where that would change the host schema.
-            || (element.is_nullable() && fields.iter().any(|&i| children.field_by_index(i).is_some_and(|ty| !ty.is_nullable())))
-        {
-            return None;
-        }
-        let outputs = children
-            .names()
-            .iter()
-            .zip(children.fields())
-            .enumerate()
-            .map(|(i, (name, ty))| {
-                let value = if fields.contains(&i) {
-                    get_item(name.clone(), var("item"))
-                } else {
-                    lit(Scalar::default_value(&ty))
-                };
-                (name.clone(), value)
-            });
-        let body = pack(outputs, element.nullability());
-        Some(list_transform(list, Lambda::new(["item"], body).ok()?))
-    }
 }

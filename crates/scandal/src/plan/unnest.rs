@@ -26,6 +26,10 @@ pub struct UnnestSpec {
     pub post_filter: Option<BoundExpression>,
     /// Output projection bound against [`Self::virtual_row_dtype`].
     pub projection: BoundExpression,
+    /// Paths the host observes in the projection. Empty means the entire output.
+    /// Unobserved element fields retain their types and positions but may have
+    /// unspecified values. Filters and computed expressions still see all inputs.
+    pub output_fields: Vec<FieldPath>,
 }
 
 impl UnnestSpec {
@@ -39,7 +43,16 @@ impl UnnestSpec {
             element_filter: None,
             post_filter: None,
             projection,
+            output_fields: Vec::new(),
         }
+    }
+
+    /// Declare which output paths the host uses, including through later list
+    /// expansions. A path ending at a struct or list observes its entire subtree.
+    #[must_use]
+    pub fn with_output_fields(mut self, fields: Vec<FieldPath>) -> Self {
+        self.output_fields = fields;
+        self
     }
 
     /// Expand sibling lists side by side. Each output element can be null due to padding.

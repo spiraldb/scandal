@@ -61,7 +61,6 @@ use super::BindState;
 use super::ColumnAggregate;
 #[cfg(feature = "_extension")]
 use super::GlobalState;
-use super::UnnestPushdown;
 use super::optimize_and_bind;
 
 #[cfg(feature = "_extension")]
@@ -164,47 +163,6 @@ pub(super) fn bind_aggregates(bind_data: &BindState) -> VortexResult<Emit> {
     Ok(Emit::scalar_aggregate(agg_reqs))
 }
 
-fn build_unnest_elem_projection_expr(
-    unnest: &UnnestPushdown,
-    elem_dtype: &DType,
-) -> Option<Expression> {
-    let projected = unnest.projected_subfields.as_ref()?;
-    let struct_fields = elem_dtype.as_struct_fields_opt()?;
-    if unnest.nested_subfields.is_empty()
-        && projected.len() >= struct_fields.nfields()
-        && struct_fields
-            .names()
-            .iter()
-            .all(|fname| projected.iter().any(|u| u == fname.as_ref()))
-    {
-        return None;
-    }
-    let list_col_expr = get_item(unnest.list_col.as_str(), root());
-    let mut packed_fields = Vec::with_capacity(struct_fields.nfields());
-    for (i, (fname, fdtype)) in struct_fields
-        .names()
-        .iter()
-        .zip(struct_fields.fields())
-        .enumerate()
-    {
-        let is_used = projected.iter().any(|u| u == fname.as_ref());
-        let expr = if is_used {
-            let field = get_item(fname.clone(), list_col_expr.clone());
-            let children: Vec<_> = unnest
-                .nested_subfields
-                .chunks_exact(2)
-                .filter(|pair| pair[0] == i as u64)
-                .map(|pair| pair[1] as usize)
-                .collect();
-            UnnestSpec::project_list_fields(field.clone(), &fdtype, &children).unwrap_or(field)
-        } else {
-            lit(Scalar::null(fdtype.as_nullable()))
-        };
-        packed_fields.push((fname.clone(), expr));
-    }
-    Some(pack(packed_fields, elem_dtype.nullability()))
-}
-
 // DuckDB still extracts by ordinal from a full-width vector. Materialize
 // only the requested branches. GetItem propagates nulls down each path.
 fn project_children(
@@ -270,11 +228,16 @@ pub(crate) fn bind_output(
     let expansion = if let Some(unnest) = &bind_data.unnest {
         let path = FieldPath::from_name(unnest.list_col.as_str());
         let element = UnnestSpec::elem_dtype(&bind_data.dtype, &path)?;
-        if let Some(expr) = build_unnest_elem_projection_expr(unnest, &element) {
-            let Some(column) = columns.to_mut().get_mut(unnest.storage_idx) else {
+        // An expansion used only for cardinality needs no element values.
+        for field in unnest
+            .output_fields
+            .iter()
+            .filter(|field| field.path.is_empty())
+        {
+            let Some(column) = columns.to_mut().get_mut(usize::try_from(field.column)?) else {
                 vortex_bail!("missing unnest column")
             };
-            column.projection_expr = Some(expr);
+            column.projection_expr = Some(lit(Scalar::default_value(&column.dtype)));
         }
         Some((unnest, path, element))
     } else {
@@ -363,7 +326,9 @@ pub(crate) fn bind_output(
         let post_filter = and_collect(post)
             .map(|expr| optimize_and_bind(expr, &virtual_dtype))
             .transpose()?;
+        let observed = unnest.output_paths(bind_data, projection.dtype());
         let spec = UnnestSpec::new(list_path, projection)
+            .with_output_fields(observed)
             .with_zip_paths(zip_paths)
             .with_element_filter(elem_filter)
             .with_post_filter(post_filter);

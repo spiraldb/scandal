@@ -1257,3 +1257,57 @@ fn nested_field_demand_and_shared_filter_outputs() -> VortexResult<()> {
     )?;
     Ok(())
 }
+
+#[test]
+fn projected_paths_cross_three_expansions_and_struct_aliases() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET debug_verify_serializer=true")?;
+    conn.query(
+        "CREATE TABLE native AS SELECT i,
+           [{'layer': {'traces': [{'frames': [
+               {'info': {'code': i, 'payload': repeat(i::VARCHAR, 131072)}}, NULL
+           ]}]}}] AS locations
+         FROM range(3) t(i)",
+    )?;
+    let path = dir.path().join("deep.parquet");
+    conn.query(&format!(
+        "COPY native TO '{}' (FORMAT parquet, COMPRESSION uncompressed)",
+        path.display()
+    ))?;
+    let scan = format!("scandal_parquet('{}')", path.display());
+    let mut reads = Vec::new();
+    for fields in ["frame.info.code", "frame.info.code, length(frame::VARCHAR)"] {
+        let sql = format!(
+            "SELECT i, {fields} FROM (
+               SELECT i, unnest(trace.frames) AS frame FROM (
+                 SELECT i, unnest(loc.layer.traces) AS trace FROM (
+                   SELECT i, unnest(locations) AS loc FROM {{t}}
+                 )
+               )
+             ) ORDER BY ALL"
+        );
+        assert_same(&conn, &scan, &sql)?;
+        let result = rows(
+            &conn,
+            &format!("EXPLAIN ANALYZE {}", sql.replace("{t}", &scan)),
+        )?;
+        let Varchar(plan) = &result[0][1] else {
+            return Err(vortex_err!("missing analyzed plan"));
+        };
+        let bytes = plan
+            .as_str()
+            .split_once("bytes_read: ")
+            .and_then(|(_, value)| value.split_whitespace().next())
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(|| vortex_err!("missing scan bytes in {}", plan.as_str()))?;
+        reads.push(bytes);
+    }
+    // Observing the whole frame must restore the otherwise unread payload.
+    // Binding may have cached part of the last page with the footer.
+    // A narrow scan reads less than one payload, a whole scan more.
+    assert!(reads[0] < 131072 && reads[1] > 131072, "{reads:?}");
+    Ok(())
+}

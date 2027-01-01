@@ -90,11 +90,20 @@ impl scandal_emit {
                         .collect::<VortexResult<_>>()?,
                 }),
                 SCANDAL_UNNEST => Ok(Emit::unnest(get(self.unnest).bind(decoder, root, &[])?)),
-                SCANDAL_ZIPPED_UNNEST => {
-                    // The first field of the extended descriptor has the original layout.
-                    let spec = get(self.unnest.cast::<scandal_zipped_unnest>());
-                    let paths = slice(spec.zip_paths, spec.zip_paths_len);
-                    Ok(Emit::unnest(spec.first.bind(decoder, root, paths)?))
+                SCANDAL_ZIPPED_UNNEST | SCANDAL_PROJECTED_UNNEST => {
+                    // Both extensions begin with the original UNNEST descriptor.
+                    let lists = get(self.unnest.cast::<scandal_zipped_unnest>());
+                    let paths = slice(lists.zip_paths, lists.zip_paths_len);
+                    let mut spec = lists.first.bind(decoder, root, paths)?;
+                    if self.kind == SCANDAL_PROJECTED_UNNEST {
+                        let request = get(self.unnest.cast::<scandal_projected_unnest>());
+                        spec.output_fields =
+                            slice(request.output_fields, request.output_fields_len)
+                                .iter()
+                                .map(|path| path.bind())
+                                .collect::<VortexResult<_>>()?;
+                    }
+                    Ok(Emit::unnest(spec))
                 }
                 kind => vortex_bail!("invalid emit kind {kind}"),
             }
@@ -129,6 +138,21 @@ impl scandal_agg_request {
         } else {
             request
         })
+    }
+}
+
+impl scandal_field_path {
+    unsafe fn bind(&self) -> VortexResult<FieldPath> {
+        // SAFETY: the host lends the path and each non-null name until return.
+        unsafe {
+            slice(self.parts, self.len)
+                .iter()
+                .map(|&part| match part.as_ref() {
+                    Some(name) => name.text().map(Field::from),
+                    None => Ok(Field::ElementType),
+                })
+                .collect()
+        }
     }
 }
 
@@ -168,6 +192,7 @@ impl scandal_unnest {
                 element_filter: decoder.optional(self.element_filter, &element)?,
                 post_filter: decoder.optional(self.post_filter, &row)?,
                 projection: decoder.bind(self.projection.as_slice(), &row)?,
+                output_fields: Vec::new(),
             })
         }
     }

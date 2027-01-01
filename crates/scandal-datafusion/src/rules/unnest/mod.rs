@@ -84,13 +84,19 @@ impl<T: UnnestSource> PhysicalOptimizerRule for ScandalUnnestRule<T> {
         plan: Arc<dyn ExecutionPlan>,
         _config: &ConfigOptions,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        plan.transform_down(|node| match try_rewrite_unnest_chain::<T>(&node)? {
-            Some(rewritten) => Ok(Transformed::yes(rewritten)),
-            None => Ok(Transformed::no(node)),
-        })?
-        .data
-        .transform_up(ScandalExec::project_nested)
-        .map(|t| t.data)
+        let mut expanded = false;
+        let rewritten = plan.transform_down(|node| {
+            expanded |= downcast_plan::<ScandalExec>(&node).is_some_and(ScandalExec::expands_lists);
+            match try_rewrite_unnest_chain::<T>(&node)? {
+                Some(rewritten) => Ok(Transformed::yes(rewritten)),
+                None => Ok(Transformed::no(node)),
+            }
+        })?;
+        if expanded || rewritten.transformed {
+            ScandalExec::project_nested(rewritten.data)
+        } else {
+            Ok(rewritten.data)
+        }
     }
 
     fn name(&self) -> &'static str {
@@ -102,20 +108,20 @@ impl<T: UnnestSource> PhysicalOptimizerRule for ScandalUnnestRule<T> {
     }
 }
 
+pub(crate) fn is_pass_through(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    super::is_buffer(plan)
+        || plan.name() == "CoalesceBatchesExec"
+        || downcast_plan::<RepartitionExec>(plan)
+            .is_some_and(|rep| matches!(rep.partitioning(), Partitioning::RoundRobinBatch(_)))
+}
+
 fn peel_pass_through(mut plan: &Arc<dyn ExecutionPlan>) -> &Arc<dyn ExecutionPlan> {
-    loop {
-        if (super::is_buffer(plan) || plan.name() == "CoalesceBatchesExec")
-            && let [child] = plan.children().as_slice()
-        {
-            plan = child;
-        } else if let Some(rep) = downcast_plan::<RepartitionExec>(plan)
-            && matches!(rep.partitioning(), Partitioning::RoundRobinBatch(_))
-        {
-            plan = rep.input();
-        } else {
-            return plan;
-        }
+    while is_pass_through(plan)
+        && let [child] = plan.children().as_slice()
+    {
+        plan = child;
     }
+    plan
 }
 
 /// Match a projection, filter and projection above UNNEST, then a filter
@@ -405,6 +411,7 @@ fn try_rewrite_unnest_chain<T: UnnestSource>(
             element_filter_exprs,
             post_filter_exprs,
             scan_projection,
+            output_fields: Vec::new(),
             output_col_to_parent_table_expr,
         },
     )?

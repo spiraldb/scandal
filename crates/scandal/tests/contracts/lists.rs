@@ -597,3 +597,46 @@ fn unnest_later_conjunct_can_exclude_element_pages() {
     assert!(rows.is_empty());
     assert!(reads.is_empty(), "{reads:?}");
 }
+
+#[test]
+fn observed_output_and_filters_share_the_full_element_schema() {
+    let dtype = DType::Struct(
+        StructFields::new(
+            ["guard", "unused", "value"].into_iter().collect(),
+            vec![ints([1]).dtype().clone(); 3],
+        ),
+        Nullability::NonNullable,
+    );
+    let elements = ColumnPlan::structure(
+        4,
+        dtype.clone(),
+        Children::resident(vec![page(0, 1), page(8192, 5), page(16384, 9)]),
+        None,
+    )
+    .unwrap();
+    let p = lists(Arc::new(elements), &[0, 1, 4]);
+    let path = FieldPath::from_name("a");
+    let row = UnnestSpec::virtual_row_dtype(p.dtype(), &path, UnnestNullHandling::Drop).unwrap();
+    let projection = pack([("alias", col("a"))], Nullability::NonNullable)
+        .bind(&row)
+        .unwrap();
+    let base = UnnestSpec::new(path, projection)
+        .with_output_fields(vec![FieldPath::from_name("alias").push("value")]);
+    let element = gt(col("guard"), lit(2i64)).bind(&dtype).unwrap();
+    let post = gt(get_item("guard", col("a")), lit(2i64))
+        .bind(&row)
+        .unwrap();
+    for spec in [
+        base.clone().with_element_filter(element),
+        base.with_post_filter(post),
+    ] {
+        let (rows, mut reads) = run(p.clone(), Emit::unnest(spec), None, Wanted::All);
+        reads.sort_unstable();
+        assert_eq!(reads, [0, 16384]);
+        let values = rows
+            .iter()
+            .map(|row| row[0].as_struct().field("value").unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(values, [Scalar::from(11i64), Scalar::from(12i64)]);
+    }
+}

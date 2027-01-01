@@ -376,7 +376,7 @@ Pushing `UNNEST` requires:
 - Other input expressions disjoint from each expanded list's field path.
 - No `fetch` on any `FilterExec` directly above or below `UnnestExec`.
 
-When one expansion produces a list of structs for a second `UNNEST`, DataFusion performs the second expansion. If only named fields of its elements are used, ScanDAL can skip the other fields while reading the first list. Selecting the whole element keeps all fields.
+DataFusion performs subsequent expansions of nested lists. The adapter follows field references through aliases and successive `UNNEST` operations so ScanDAL can skip independently stored fields at any depth. Selecting a whole element keeps all its fields.
 
 For side-by-side lists, ScanDAL pads each shorter list with nulls before applying pushed predicates in `post_filter`. For one list, outer filters above `UnnestExec` land in three places:
 
