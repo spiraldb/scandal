@@ -1,4 +1,4 @@
-//! Parquet linked to the ScanDAL core, with an exporter to flat integer, byte and dictionary vectors.
+//! Parquet and Vortex linked to the ScanDAL core, with an exporter to flat integer, byte and dictionary vectors.
 #![cfg_attr(
     test,
     allow(
@@ -16,7 +16,13 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn scandal_iceblood_formats_default() -> *mut scandal_formats {
-    guard(|| owned(Formats::new().file(scandal_parquet::Parquet)))
+    guard(|| {
+        owned(
+            Formats::new()
+                .file(scandal_parquet::Parquet)
+                .file(scandal_vortex::Vortex),
+        )
+    })
 }
 
 pub struct Vectors {

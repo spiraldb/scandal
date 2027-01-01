@@ -11,6 +11,7 @@ crate-type = ["cdylib"]
 [dependencies]
 scandal-c = { path = "../scandal-c" }
 scandal-parquet = { path = "../scandal-parquet" }
+scandal-vortex = { path = "../scandal-vortex" }
 scandal = { path = "../scandal" }
 memchr = "2"
 prost.workspace = true

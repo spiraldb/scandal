@@ -6649,6 +6649,7 @@ dependencies = [
  "scandal",
  "scandal-c",
  "scandal-parquet",
+ "scandal-vortex",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
