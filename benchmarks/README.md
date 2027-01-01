@@ -121,6 +121,49 @@ Compare unordered rows with multiplicity, preserving list order and null
 positions. U1 and U5 each return 415,100,000 rows. The DuckDB checker used by
 `run.py` rejects list cells, so use a consumer that handles nested results.
 
+### Short lists, unequal lengths and nested events
+
+[nested.sql](sql/nested.sql) is a standalone development suite. Build the
+inputs with [nested.py](nested.py) and Python DuckDB. The example uses the
+flat SF10 Parquet shards from above and four hours of public
+[GH Archive](https://www.gharchive.org/) events.
+
+```sh
+mkdir -p data/nested/raw
+for hour in 0 1 2 3; do
+  file="2024-10-01-$hour.json.gz"
+  curl -fsSL "https://data.gharchive.org/$file" -o "data/nested/raw/$file"
+done
+python3 benchmarks/nested.py data/nested --tpch data/tpch/parquet \
+  --events data/nested/raw/2024-10-01-[0-3].json.gz
+```
+
+Register each file in `data/nested/parquet` under its stem in each reader.
+Compare all rows, including nulls, in any order. Omit either input option
+to skip its table. The generator always writes `ragged`.
+
+| Queries | Table | Question |
+| --- | --- | --- |
+| N1–N3 | `order_lines` | How much does reading lengths, one leaf, or several leaves of the same repeated struct cost? |
+| N4–N5 | `ragged` | Do reductions distinguish null, empty and all-null lists? Does side-by-side expansion pad the shorter list with nulls? |
+| N6–N7 | `events` | Can a filter on a nested field or an expansion of pull request labels skip the sibling commit records? |
+
+Each order contains its one to seven lines in line number order. The default
+`--max-orderkey 3750000` selects a prefix by key regardless of shard boundaries.
+Check N1 and N2
+against the count and total quantity in flat `lineitem` with the same key
+bound. N3 derives from [TPC-H](https://www.tpc.org/tpch/) Q12. These are
+development measurements on a subset of the data.
+
+In `ragged`, one parent in 1,024 has 4,096 samples. The others have at most
+three. N4 has separate rows for null lengths and zero lengths, each with
+262,144 parents. N5 emits six groups covering 5,765,120 positions. Its
+weighted sum checks the pairing of values around a null element.
+
+The four archives contain 748,701 events. N6 counts 258,817 pushes to
+`main`. N7 counts 38,458 label occurrences on pull request events, including
+repeated observations of the same pull request. Neither query needs commit hashes.
+
 ### Convert the same files
 
 For Vortex, keep the Parquet and Vortex files side by side under the same
