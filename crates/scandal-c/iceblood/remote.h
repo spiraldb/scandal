@@ -293,7 +293,7 @@ static bool remote_drive(local *h, bool idle) {
     }
     if (rc) {
         fprintf(stderr, "ScanDAL S3: %s\n", curl_multi_strerror(rc));
-        remote_close(h);
+        if (!h->team) remote_close(h);
         return false;
     }
     if (!msg) msg = curl_multi_info_read(r->multi, &remaining);

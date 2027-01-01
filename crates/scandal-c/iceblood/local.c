@@ -4,6 +4,7 @@
 #include "scandal_table.h"
 #include "scandal_iceblood.h"
 #include <errno.h>
+#include <pthread.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/futex.h>
@@ -84,6 +85,8 @@ typedef struct listing {
 enum { PROJECT, TOTALS, GROUPED, DISTINCT };
 
 typedef struct {
+    struct team *team;
+    bool ordered, publish, text_order, local_io;
     wake_state *wake;
     uint32_t observed;
     int fd;
@@ -117,6 +120,8 @@ typedef struct {
     scandal_iceblood_view *views;
     // The dictionary map and the IDs it names live until the final slice.
 } local;
+
+#include "workers.h"
 
 static uint64_t now(void *context) {
     (void)context;
@@ -194,14 +199,15 @@ ib_session *ibsc_session(size_t budget) {
 void ibsc_cancel(local *h) {
     h->cancelled = true;
 #ifdef IBSC_S3
-    remote_close(h);
+    if (!h->team) remote_close(h);
 #endif
+    if (h->team) atomic_store(&h->team->stopped, true);
     if (h->scan) scandal_scan_cancel(h->scan, bytes("cancelled"));
 }
 
 void ibsc_stats(local *h, uint64_t *out, size_t n) {
     counts c = h->stats;
-    if (h->scan) {
+    if (h->scan && (!h->team || h == h->team->leader)) {
         scandal_stats *stats = scandal_scan_stats(h->scan);
         for (size_t i = 0; i < scandal_stats_len(stats); ++i) {
             scandal_metric m = scandal_stats_get(stats, i);
@@ -216,6 +222,7 @@ void ibsc_stats(local *h, uint64_t *out, size_t n) {
         out[2] = c.batches;
         out[3] = c.rows;
     }
+    if (h->team) return;
     if (getenv("SCANDAL_TRACE") && h->dictionaries)
         fprintf(stderr, "scandal dictionaries=%lu dictionary_rows=%lu entries=%lu dictionary_bytes=%lu file=%s\n",
                 h->dictionaries, h->dictionary_rows, h->dictionary_entries, h->dictionary_bytes, h->name);
@@ -270,21 +277,27 @@ static void local_read(local *h, scandal_read *read) {
 void ibsc_close(local *h) {
     if (!h->cancelled && h->error)
         fprintf(stderr, "ScanDAL: %s\n", scandal_error_message(h->error));
+    if (h->team && h->scan && !h->done && !h->cancelled) ibsc_cancel(h);
+    scandal_error_free(h->error);
+    scandal_iceblood_release(h->vectors);
+    scandal_worker_free(h->worker);
+    release(NULL, h->positions, h->capacity * sizeof(uint64_t), _Alignof(uint64_t));
+    free(h->views);
+    if (h->team) {
+        h = leave_team(h);
+        if (!h) return;
+        if (h->scan && getenv("SCANDAL_TRACE")) ibsc_stats(h, NULL, 0);
+    }
 #ifdef IBSC_S3
     remote_close(h);
 #endif
-    scandal_error_free(h->error);
     scandal_format_free(h->format);
-    scandal_iceblood_release(h->vectors);
-    scandal_worker_free(h->worker);
     scandal_scan_free(h->scan);
     scandal_plan_free(h->plan);
     scandal_load_free(h->load);
     listing_free(h->listing);
     if (h->builder) ibq_free(h->builder);
     if (h->fd >= 0) close(h->fd);
-    release(NULL, h->positions, h->capacity * sizeof(uint64_t), _Alignof(uint64_t));
-    free(h->views);
     free(h->name);
     free(h);
 }
@@ -316,6 +329,7 @@ local *ibsc_open(ib_session *s, const char *path, size_t len) {
 #endif
     } else {
         struct stat st;
+        h->local_io = true;
         h->fd = open(h->name, O_RDONLY | O_CLOEXEC);
         if (h->fd < 0 || fstat(h->fd, &st)) goto fail;
         h->size = st.st_size;
@@ -408,7 +422,11 @@ int32_t ibsc_text_bound(local *h, size_t i, int32_t descending, int32_t present,
                         const uint8_t *bytes, size_t len) {
     i = column(h, i);
     if (!h->builder || h->cancelled || h->failed) return -1;
-    return ibq_text_bound(h->builder, i, descending, present, bytes, len);
+    if (!h->scan) h->text_order = true;
+    if (h->team) pthread_rwlock_wrlock(&h->team->builder);
+    int32_t rc = ibq_text_bound(h->builder, i, descending, present, bytes, len);
+    if (h->team) pthread_rwlock_unlock(&h->team->builder);
+    return rc;
 }
 
 int32_t ibsc_range(local *h, size_t i, int64_t lo, int64_t hi,
@@ -422,7 +440,18 @@ int32_t ibsc_range(local *h, size_t i, int64_t lo, int64_t hi,
 
 static bool fetch(local *h, bool idle) {
 #ifdef IBSC_S3
-    if (h->remote) return remote_drive(h, idle);
+    if (h->remote) {
+        team *t = h->team;
+        if (!t) return remote_drive(h, idle);
+        // One caller pumps the shared multi handle. Peers can keep decoding.
+        if (atomic_exchange(&t->driving, true)) {
+            if (idle) wait_for_progress(h);
+            return true;
+        }
+        bool ok = remote_drive(h, idle);
+        atomic_store(&t->driving, false);
+        return ok;
+    }
 #endif
     scandal_read *read = h->load ? scandal_load_next_read(h->load) : scandal_scan_next_read(h->scan);
     if (!read) {
@@ -434,12 +463,16 @@ static bool fetch(local *h, bool idle) {
 }
 
 static int32_t start(local *h) {
+    if (h->ordered) h->config.workers = 1;
+    if (h->local_io && h->config.workers)
+        h->config.reads = h->config.workers;
     h->scan = ibq_start(h->builder, h->session, h->plan, &h->config, h->mode,
                         h->mode == TOTALS && h->rows_only);
     if (!h->scan) return -1;
     if (getenv("SCANDAL_TRACE"))
         fprintf(stderr, "scandal scan start objects=%zu\n", h->config.resources.objects_len);
     h->worker = scandal_scan_worker(h->scan, &h->error);
+    h->publish = h->worker && h->config.workers > 1;
     return h->worker ? 0 : -1;
 }
 
@@ -508,7 +541,15 @@ static bool positions(local *h, const scandal_batch *batch) {
 int64_t ibsc_next(local *h, uint64_t cap) {
     if (h->cancelled || h->failed || h->error || !cap) return -1;
     if (h->done) return 0;
-    if (loading(h)) return load_plan(h, false);
+    if (h->team && atomic_load(&h->team->stopped)) return 0;
+    if (!h->worker && loading(h)) {
+        int64_t rc = load_plan(h, false);
+        if (!h->publish) return rc;
+    }
+    if (h->publish) {
+        h->publish = false;
+        return -5;
+    }
     if (!h->worker) return -1;
     h->row += h->n;
     h->n = 0;
@@ -525,12 +566,17 @@ int64_t ibsc_next(local *h, uint64_t cap) {
             return fetch(h, progress == SCANDAL_IDLE) ? -2 : -1;
         case SCANDAL_DONE:
             h->done = true;
-            if (h->mode != TOTALS) return 0;
+            if (!last_worker(h->team) || h->mode != TOTALS) return 0;
             if (ibq_finish(h->builder, &h->whole)) return -1;
             h->total_rows = h->whole;
             return h->whole ? -4 : 0;
         case SCANDAL_OUTPUT:
-            if (h->mode == TOTALS) return ibq_merge(h->builder, batch) ? -1 : -2;
+            if (h->mode == TOTALS) {
+                if (h->team) pthread_rwlock_wrlock(&h->team->builder);
+                int32_t rc = ibq_merge(h->builder, batch);
+                if (h->team) pthread_rwlock_unlock(&h->team->builder);
+                return rc ? -1 : -2;
+            }
             h->rows = scandal_batch_get_info(batch).rows;
             if (h->place_slot && h->rows && !positions(h, batch)) {
                 scandal_batch_free(batch);
@@ -538,7 +584,9 @@ int64_t ibsc_next(local *h, uint64_t cap) {
             }
             // Grouped output appends COUNT(*) after the projected keys.
             size_t width = h->columns + (h->mode == GROUPED);
+            if (h->team && h->text_order) pthread_rwlock_rdlock(&h->team->builder);
             h->vectors = ibq_vectors(h->builder, batch, width, h->dictionaries_enabled, &h->error);
+            if (h->team && h->text_order) pthread_rwlock_unlock(&h->team->builder);
             if (!h->vectors) return -1;
             if (!h->views) h->views = calloc(width, sizeof(*h->views));
             if (!h->views && width) return -1;
@@ -558,6 +606,7 @@ int64_t ibsc_next(local *h, uint64_t cap) {
 
 int32_t ibsc_first(local *h, uint64_t limit) {
     if (!loading(h) || h->mode != PROJECT) return -1;
+    h->ordered = true;
     return ibq_first(h->builder, limit);
 }
 

@@ -119,7 +119,10 @@ int32_t ibsc_finish(local *h) {
         .objects = l->objects, .objects_len = l->len
     };
     if (l->suffixes_remaining) h->config.resources.link = scandal_object_store();
-    else h->config.reads = 1;
+    else {
+        h->local_io = true;
+        h->config.reads = 1;
+    }
     if (l->suffixes_remaining < l->len) {
         l->fds = malloc(l->len * sizeof(*l->fds));
         if (!l->fds) return -1;
