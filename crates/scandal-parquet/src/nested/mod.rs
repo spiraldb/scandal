@@ -204,9 +204,13 @@ struct Window {
 
 impl Window {
     fn chunk_bytes(span: scandal::plan::Span) -> Cell<Bytes> {
-        Cell::keyed_range_in(span, None, (), |bytes, _, allocator| {
+        Cell::keyed_range_in(span, None, (), |bytes, _, session| {
             Ok(Step::Ready(
-                allocator.copy_from(bytes.as_slice()).freeze().into_bytes(),
+                session
+                    .allocator()
+                    .copy_from(bytes.as_slice())
+                    .freeze()
+                    .into_bytes(),
                 bytes.len(),
             ))
         })

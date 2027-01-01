@@ -55,15 +55,17 @@ impl PartialEq for BoundReader {
 }
 impl Eq for BoundReader {}
 
+/// Parsers of cached values never see the host's own plugins, only its allocator.
+/// Building the standard registries costs more than most parses, so a host keeps one.
 #[derive(Debug)]
-struct Protocol(VortexSession);
-impl Protocol {
-    fn session(host: &VortexSession) -> VortexSession {
+pub(super) struct Standard(VortexSession);
+impl Standard {
+    pub(super) fn session(host: &VortexSession) -> VortexSession {
         let allocator = host.allocator();
-        if let Some(protocol) = host.get_opt::<Self>()
-            && protocol.0.allocator().ptr_eq(&allocator)
+        if let Some(standard) = host.get_opt::<Self>()
+            && standard.0.allocator().ptr_eq(&allocator)
         {
-            return protocol.0.clone();
+            return standard.0.clone();
         }
         // Replacing the allocator affects future opens. Never mutate a
         // session already in use by a reader.
@@ -73,7 +75,7 @@ impl Protocol {
     }
 }
 
-impl SessionVar for Protocol {
+impl SessionVar for Standard {
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -114,7 +116,7 @@ impl<I: Send + Sync + 'static> Indexed<I> {
         let recipe = Recipe::new::<F, I, _>(span.offset..span.offset + u64::from(span.len), &opts);
         let host = host.clone();
         let open: Open<I> = Box::new(move || {
-            let session = Protocol::session(&host);
+            let session = Standard::session(&host);
             let file = reader.open(span, &session);
             let index = project(file.clone(), &opts.2, &session);
             Binding {
@@ -189,10 +191,40 @@ mod tests {
     fn changing_allocators_preserves_live_protocol_bindings() {
         let host = new_scan_session();
         let first = host.allocator();
-        let live = Protocol::session(&host);
+        let live = Standard::session(&host);
         let second = default_buffer_pool();
         let host = host.with_allocator(second.clone());
-        assert!(Protocol::session(&host).allocator().ptr_eq(&second));
+        assert!(Standard::session(&host).allocator().ptr_eq(&second));
         assert!(live.allocator().ptr_eq(&first));
+    }
+
+    #[derive(Debug)]
+    struct Seen;
+    impl SessionVar for Seen {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    #[test]
+    fn parsers_of_cached_ranges_share_one_session_apart_from_the_host() -> VortexResult<()> {
+        let host = new_scan_session();
+        let seen = |part: u32| {
+            let bytes = vortex_buffer::ByteBuffer::copy_from([0]);
+            let span = Span::trailer(part, 1);
+            let cell = Cell::keyed_range_in(span, Some(bytes), (), |_, _, session| {
+                let seen = session.get_opt::<Seen>().is_some();
+                session.register(Seen);
+                Ok(Step::Ready(seen, 0))
+            });
+            crate::seam::load(&cell, &host, |_| unreachable!("resident range"))
+        };
+        assert!(!*seen(0)?);
+        assert!(*seen(1)?);
+        assert!(host.get_opt::<Seen>().is_none());
+        Ok(())
     }
 }
