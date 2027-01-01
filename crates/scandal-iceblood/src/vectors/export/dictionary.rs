@@ -157,8 +157,43 @@ mod tests {
     use std::mem::MaybeUninit;
     use std::ptr::null_mut;
     use vortex_array::arrays::{DictArray, PrimitiveArray, VarBinViewArray};
+    use vortex_array::validity::Validity;
     use vortex_array::{IntoArray, VortexSessionExecute};
     use vortex_buffer::buffer;
+
+    #[test]
+    fn nullable_narrow_codes_export_and_translate() {
+        let mut ctx = scandal::session::new_scan_session().create_execution_ctx();
+        let codes = PrimitiveArray::new(buffer![1u8, 0, 1], Validity::AllValid);
+        let entries = VarBinViewArray::from_iter_nullable_bin([Some(&b"a"[..]), Some(b"b")]);
+        let dict = DictArray::try_new(codes.into_array(), entries.into_array())
+            .unwrap()
+            .into_array();
+        let Some(Values::Dictionary(_, _, codes)) = Values::dictionary(&dict, &mut ctx).unwrap()
+        else {
+            panic!("lost dictionary")
+        };
+        assert_eq!(&codes.0[..], &[1, 0, 1]);
+        let mut out = [MaybeUninit::uninit(); 2];
+        codes.translate(1, &[87, 42], &mut out).unwrap();
+        // SAFETY: successful translation initializes every output slot.
+        assert_eq!(out.map(|slot| unsafe { slot.assume_init() }), [87, 42]);
+    }
+
+    #[test]
+    fn dictionary_rejects_codes_outside_u32() {
+        let mut ctx = scandal::session::new_scan_session().create_execution_ctx();
+        let entries = VarBinViewArray::from_iter_nullable_bin([Some(&b"a"[..])]).into_array();
+        for codes in [
+            PrimitiveArray::from_iter([0i32, -1]),
+            PrimitiveArray::from_iter([0u64, u64::from(u32::MAX) + 1]),
+        ] {
+            let dict = DictArray::try_new(codes.into_array(), entries.clone())
+                .unwrap()
+                .into_array();
+            assert!(Values::dictionary(&dict, &mut ctx).is_err());
+        }
+    }
 
     #[test]
     fn raw_codes_retain_the_original_u32_slice() {
