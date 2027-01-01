@@ -21,6 +21,7 @@ pub(crate) fn uses_stats(req: &AggRequest) -> bool {
     req.pure_field_path()
         .is_some_and(|path| path.parts().len() == 1)
         && match req.reduction() {
+            Reduction::Sum(_) if req.allows_float_reassociation() => true,
             Reduction::Sum(SumKind::Mean { .. }) => false,
             Reduction::Sum(_) => !crate::condition::is_float(&req.input_dtype()),
             _ => true,

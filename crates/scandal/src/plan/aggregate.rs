@@ -369,12 +369,13 @@ mod tests {
     use vortex_functions::expr::case_when;
 
     #[test]
-    fn reassociation_survives_case_removal_but_cannot_prove_zone_sums() -> VortexResult<()> {
+    fn reassociation_survives_case_removal_and_allows_zone_sums() -> VortexResult<()> {
         let dtype = DType::Primitive(PType::F64, Nullable);
         let input = case_when(gt(root(), lit(0f64)), root(), lit(None::<f64>)).bind(&dtype)?;
         let opts = NumericalAggregateOpts::default();
         let zone = Zone {
             sum: Some(1f64.into()),
+            nan_count: Some(0),
             null_count: Some(0),
             ..Default::default()
         };
@@ -395,7 +396,7 @@ mod tests {
             assert!(plain.allows_float_reassociation());
             assert!(plain.permits_reordered_partials());
             assert!(plain.permits_concatenated_partials());
-            assert!(zone.partial(&plain, 2, 2, &mut ctx).is_none());
+            assert!(zone.partial(&plain, 2, 2, &mut ctx).is_some());
         }
         Ok(())
     }

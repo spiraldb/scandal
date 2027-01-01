@@ -9,7 +9,7 @@ Five file formats ship in the default bundle, [`scandal_formats::defaults`](http
 | Capability | Parquet | Vortex | Lance (`.lance`) | DuckDB (`.duckdb`) | Arrow IPC |
 | --- | --- | --- | --- | --- | --- |
 | Projection | Columns, struct subfields | Columns, struct subfields | Columns, struct subfields | Columns only | Columns, struct subfields |
-| Statistics | Row-group, page min/max, null counts | File, zone min/max, null counts, non-float sums | Constant pages only | Table, segment min/max, null presence | Batch null counts (non-dict, non-extension) |
+| Statistics | Row-group, page min/max, null counts | File, zone min/max, null counts, stored sums | Constant pages only | Table, segment min/max, null presence | Batch null counts (non-dict, non-extension) |
 | Page-level pruning | Offset, column indexes | `Zoned`, `Chunked` layouts | Mini-block, full-zip row selection | Row-group segments | Record batches |
 | Bloom / dict pruning | Split-block Bloom filters, all-dictionary column chunks | Dictionaries (`vortex.dict`) | Page dictionaries | String `Dictionary`, `DictFsst` | Shared IPC dictionaries |
 | Nested types | Struct, list, fixed-size list, map, Variant | Struct, list, list view, flat nested arrays | Struct, list, fixed-size list, map, blob | None | Struct, list, list view, flat fixed-size list |

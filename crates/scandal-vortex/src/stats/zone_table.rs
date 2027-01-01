@@ -62,6 +62,7 @@ pub(super) fn decode(
         }
         (max, _) => max,
     };
+    let (sum, sum_skips_nans) = super::sums(stats, aggregates, &dtype, ctx)?;
     let mut count = |kind: &Count, possible: bool| -> VortexResult<Option<ArrayRef>> {
         if !possible {
             return Ok(Some(ConstantArray::new(0u64, zones).into_array()));
@@ -116,7 +117,8 @@ pub(super) fn decode(
         nan_count: count(&NANS, dtype.is_float())?,
         min_exact: Some(min_exact.into()),
         max_exact: Some(max_exact.into()),
-        sum: super::sums(stats, aggregates, &dtype, ctx)?,
+        sum,
+        sum_skips_nans,
         ..ZoneColumns::default()
     };
     let row_ends = (1..=zones as u64)

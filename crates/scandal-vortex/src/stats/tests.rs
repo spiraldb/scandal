@@ -18,6 +18,7 @@ use vortex_array::aggregate_fn::fns::bounded_min::{BoundedMin, BoundedMinOptions
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
+use vortex_array::aggregate_fn::fns::sum::Sum;
 use vortex_array::aggregate_fn::{EmptyOptions, NumericalAggregateOpts};
 use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray, VarBinArray};
 use vortex_array::dtype::{DType, Nullability, PType};
@@ -254,6 +255,27 @@ fn equal_legacy_prefixes_require_both_precision_flags() -> VortexResult<()> {
         let zone = table.claim(i, &mut ctx)?;
         assert_eq!(zone.min_exact && zone.max_exact, i == 0);
         assert_eq!(zone.upper.is_some(), i == 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn sum_only_zone_maps_preserve_nan_policy() -> VortexResult<()> {
+    let session = scandal::session::new_scan_session();
+    let mut ctx = session.create_execution_ctx();
+    let include = Sum.bind(NumericalAggregateOpts::include_nans());
+    for (name, aggregates, skips) in [
+        (Stat::Sum.name().to_string(), vec![], true),
+        (include.to_string(), vec![include], false),
+    ] {
+        let values = PrimitiveArray::from_option_iter([Some(3.5_f64), None]).into_array();
+        let stats = StructArray::from_fields(&[(name.as_str(), values)])?;
+        let dtype = DType::Primitive(PType::F64, Nullability::Nullable);
+        let zones = decode(&stats, 4, 7, dtype, &aggregates, &mut ctx)?;
+        let first = zones.claim(0, &mut ctx)?;
+        assert_eq!(first.sum_skips_nans, skips);
+        assert_eq!(first.sum.unwrap().as_primitive().as_::<f64>(), Some(3.5));
+        assert!(zones.claim(1, &mut ctx)?.sum.is_none());
     }
     Ok(())
 }
