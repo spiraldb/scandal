@@ -19,7 +19,7 @@
 +    fn sc_nonempty(h: u64, i: u64) -> i32 = "ibsc_nonempty"
 +    fn sc_text_bound(h: u64, i: u64, descending: i32, present: i32, bytes: [u8]) -> i32 = "ibsc_text_bound"
 +    fn sc_topn(h: u64, i: u64, descending: i32, nulls_first: i32, want: u64) -> i32 = "ibsc_topn"
-+    fn sc_group(h: u64) -> i32 = "ibsc_group"
++    fn sc_group(h: u64, distinct: i32) -> i32 = "ibsc_group"
 +    fn sc_request(h: u64, rows_only: i32) -> i32 = "ibsc_request"
 +    fn sc_count_only(h: u64, i: u64) -> i32 = "ibsc_count_only"
 +    fn sc_answer(h: u64, accept: i32) -> i32 = "ibsc_answer"

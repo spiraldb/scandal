@@ -21,6 +21,22 @@ priv fn scandal_can_group(spec: ScanSpec) -> bool {
         col.inside != .Some(true) && !is_filtered(spec, 0)
 }
 
+/// The sink proves that identical inputs are interchangeable, including
+/// through residual expressions. Shared crews decline that proof. Keep
+/// every projected input so different groups and NULLs stay distinguishable.
+priv fn scandal_can_distinct(spec: ScanSpec) -> bool {
+    if spec.in_order || spec.order is .Some(_) || spec.brief || spec.limit_exact != 0 ||
+       spec.numbers is .Some(_) || spec.members.len() > 0 { return false }
+    let projected: bool = false
+    for col in spec.columns {
+        if col.scandal_expr == "skip" { continue }
+        if col.counted || col.screened || col.screened_only || col.inside == .Some(true) ||
+           col.step > 0 || (col.limits is .Some(_) && col.of is .None) { return false }
+        projected = true
+    }
+    projected
+}
+
 /// totals_ok excludes residual filters. Pruning hints need no row checks:
 /// ranges, membership literals, nonempty tests and expressions bind below.
 /// Dynamic membership and value validation still need individual rows.
@@ -181,7 +197,8 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
             }
         }
     }
-    if (count_rows || (aggregate && spec.scandal_filters.len() == 0 && scandal_can_sum(spec))) && objstore.ScanDAL.sc_request(h, if count_rows { 1 } else { 0 }) != 0 {
+    let totals: bool = count_rows || (aggregate && spec.scandal_filters.len() == 0 && scandal_can_sum(spec))
+    if totals && objstore.ScanDAL.sc_request(h, if count_rows { 1 } else { 0 }) != 0 {
         fail bad_table(f.url, "ScanDAL totals request failed")
     }
     if objstore.ScanDAL.sc_dictionaries(h) != 0 { fail bad_table(f.url, "ScanDAL dictionary binding failed") }
@@ -203,9 +220,12 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
             let empty: [u64; 0] = []
             weighted = w.sink.weighted(shared, w.batch, w.tables, empty[0..0])
         }
-        if (once || weighted) && objstore.ScanDAL.sc_group(h) != 0 {
+        if (once || weighted) && objstore.ScanDAL.sc_group(h, 0) != 0 {
             fail bad_table(f.url, "ScanDAL grouped count request failed")
         }
+    }
+    if aggregate && !totals && !once && !weighted && w.sink.drops_repeats(shared) && scandal_can_distinct(spec) {
+        if objstore.ScanDAL.sc_group(h, 1) != 0 { fail bad_table(f.url, "ScanDAL distinct request failed") }
     }
     if ceded is .Some(c) { w.tables[c].ceded = w.tables[c].loose }
     loop {
@@ -264,7 +284,10 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
         if first_slice {
             let borrowing: bool = if ceded is .Some(c) { w.tables[c].ceded } else { false }
             drop_outgrown(mut w, shared)
-            if ceded is .Some(c) { w.tables[c].ceded = borrowing }
+            if aggregate && !totals && !once && !weighted && w.sink.drops_repeats(shared) && scandal_can_distinct(spec) {
+        if objstore.ScanDAL.sc_group(h, 1) != 0 { fail bad_table(f.url, "ScanDAL distinct request failed") }
+    }
+    if ceded is .Some(c) { w.tables[c].ceded = borrowing }
         }
         let last: bool = objstore.ScanDAL.sc_last(h) != 0
         first_slice = last
