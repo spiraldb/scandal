@@ -204,7 +204,7 @@ static scandal_progress listing_step(local *h) {
 }
 
 static bool loading(local *h) {
-    if (h->cancelled || h->failed || h->error) return false;
-    if (h->listing) return !h->plan && h->builder;
+    if (!h->builder || h->scan || h->cancelled || h->failed || h->error) return false;
+    if (h->listing) return !h->plan;
     return h->load != NULL;
 }

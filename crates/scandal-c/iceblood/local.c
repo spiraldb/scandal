@@ -88,6 +88,9 @@ typedef struct {
     struct team *team;
     size_t joined_workers; // Leader counts successful seat claims, including its own.
     bool ordered, publish, text_order, local_io;
+    uint8_t *bound;
+    size_t bound_len, bound_column;
+    bool descending;
     wake_state *wake;
     uint32_t observed;
     int fd;
@@ -303,6 +306,7 @@ void ibsc_close(local *h) {
     listing_free(h->listing);
     if (h->builder) ibq_free(h->builder);
     if (h->fd >= 0) close(h->fd);
+    free(h->bound);
     free(h->name);
     free(h);
 }
@@ -409,28 +413,67 @@ static size_t column(const local *h, size_t i) {
 
 int32_t ibsc_member(local *h, size_t i, const uint8_t *p, size_t len) {
     i = column(h, i);
-    return i < h->columns ? ibq_member(h->builder, i, p, len) : -1;
+    return loading(h) && i < h->columns ? ibq_member(h->builder, i, p, len) : -1;
 }
 
 int32_t ibsc_nonempty(local *h, size_t i) {
     i = column(h, i);
-    return i < h->columns ? ibq_nonempty(h->builder, i) : -1;
+    return loading(h) && i < h->columns ? ibq_nonempty(h->builder, i) : -1;
 }
 
 int32_t ibsc_contains(local *h, size_t i, const uint8_t *literal, size_t len) {
     i = column(h, i);
-    if (i >= h->columns) return -1;
+    if (!loading(h) || i >= h->columns) return -1;
     return ibq_contains(h->builder, i, literal, len);
 }
 
 int32_t ibsc_text_bound(local *h, size_t i, int32_t descending, int32_t present,
                         const uint8_t *bytes, size_t len) {
     i = column(h, i);
-    if (!h->builder || h->cancelled || h->failed) return -1;
+    if (!h->builder || h->cancelled || h->failed || h->error || h->done ||
+        h->mode == TOTALS || i >= h->columns || (present && len && !bytes)) return -1;
+    if (!h->scan && !loading(h) && !h->plan) return -1;
+    local *owner = h->team ? h->team->leader : h;
     if (h->scan && !h->text_order) return -1;
-    if (!h->scan) h->text_order = true;
     if (h->team) pthread_rwlock_wrlock(&h->team->builder);
-    int32_t rc = ibq_text_bound(h->builder, i, descending, present, bytes, len);
+    int32_t rc = -1;
+    uint8_t *copy = NULL;
+    if (owner->text_order) {
+        if (owner->bound_column != i || owner->descending != !!descending) goto out;
+        // Peers may observe an older cutoff after another worker tightened it.
+        if (!present) {
+            rc = 0;
+            goto out;
+        }
+        if (owner->bound) {
+            size_t n = len < owner->bound_len ? len : owner->bound_len;
+            int cmp = n ? memcmp(bytes, owner->bound, n) : 0;
+            if (!cmp) cmp = (len > owner->bound_len) - (len < owner->bound_len);
+            if (descending ? cmp <= 0 : cmp >= 0) {
+                rc = 0;
+                goto out;
+            }
+        }
+    }
+    if (present) {
+        copy = malloc(len ? len : 1);
+        if (!copy) goto out;
+        if (len) memcpy(copy, bytes, len);
+    }
+    rc = ibq_text_bound(h->builder, i, descending, present, bytes, len);
+    if (!rc) {
+        if (!owner->text_order) {
+            owner->bound_column = i;
+            owner->descending = descending != 0;
+            owner->text_order = true;
+        }
+        free(owner->bound);
+        owner->bound = copy;
+        owner->bound_len = len;
+    } else {
+        free(copy);
+    }
+out:
     if (h->team) pthread_rwlock_unlock(&h->team->builder);
     return rc;
 }
@@ -438,7 +481,7 @@ int32_t ibsc_text_bound(local *h, size_t i, int32_t descending, int32_t present,
 int32_t ibsc_range(local *h, size_t i, int64_t lo, int64_t hi,
                    int32_t has_exclusion, int64_t excluded) {
     i = column(h, i);
-    if (i >= h->columns) return -1;
+    if (!loading(h) || i >= h->columns) return -1;
     if (getenv("SCANDAL_TRACE"))
         fprintf(stderr, "scandal range=%zu lo=%ld hi=%ld file=%s\n", i, lo, hi, h->name);
     return ibq_range(h->builder, i, lo, hi, has_exclusion, excluded);
