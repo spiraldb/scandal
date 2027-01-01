@@ -3,12 +3,16 @@ use std::fmt::{self, Display, Formatter};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
+use parquet::util::bit_util::BitPacking;
 use scandal::kernel::register_code_histogram;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::slice::{Slice, SliceReduce, SliceReduceAdaptor};
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::{DType, PType};
+use vortex_array::dtype::{DType, NativePType, PType};
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::ScalarFnVTable;
+use vortex_array::scalar_fn::builtin::cast::{Cast, CastExecuteAdaptor, CastKernel};
 use vortex_array::validity::Validity;
 use vortex_array::vtable::{ArrayVTable, OperationsVTable, ValidityVTable};
 use vortex_array::{
@@ -22,8 +26,10 @@ use vortex_session::{VortexSession, registry::CachedId};
 use super::PageValues;
 use super::decode::finalize_validity;
 use crate::dictionary::CodeRun;
-use crate::pages::PageValidity;
 use crate::pages::hybrid_codes::SelectedCodes;
+#[cfg(test)]
+use crate::pages::hybrid_codes::{NARROWED, UNPACKED};
+use crate::pages::{HybridRleDecoder, PageValidity};
 
 #[derive(Clone, Debug)]
 struct Codes;
@@ -37,6 +43,9 @@ pub(crate) struct CodePages {
 pub(super) fn register(session: &VortexSession) {
     register_code_histogram(session, Codes.id(), histogram);
     session.kernels().register_execute(Codes);
+    session
+        .kernels()
+        .register_execute_parent_kernel(Cast.id(), Codes, CastExecuteAdaptor(Codes));
     session
         .kernels()
         .register_reduce_parent_rule(Slice, Codes, &SliceReduceAdaptor(Codes));
@@ -74,7 +83,64 @@ fn histogram(array: &ArrayRef, counts: &mut [u64], _: &mut ExecutionCtx) -> Vort
     Ok(true)
 }
 
+impl CastKernel for Codes {
+    fn cast(
+        array: ArrayView<'_, Self>,
+        dtype: &DType,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if array.dtype().nullability() != dtype.nullability() {
+            return Ok(None);
+        }
+        Ok(match dtype {
+            DType::Primitive(PType::U8, _) => CodePages::narrow::<u8>(array, ctx),
+            DType::Primitive(PType::U16, _) => CodePages::narrow::<u16>(array, ctx),
+            _ => None,
+        })
+    }
+}
+
 impl CodePages {
+    fn narrow<T: NativePType + BitPacking + TryFrom<u32>>(
+        array: ArrayView<'_, Codes>,
+        ctx: &mut ExecutionCtx,
+    ) -> Option<ArrayRef> {
+        // Leave malformed streams and overflow to the ordinary decode and cast
+        // so that errors have the same precedence across pages.
+        let pages = &array.data().pages;
+        if pages.iter().any(|p| {
+            !p.validity.is_all_present()
+                || p.rows != (0..p.validity.logical_len())
+                || p.bytes
+                    .first()
+                    .is_none_or(|&w| usize::from(w) > T::BIT_CAPACITY)
+        }) {
+            return None;
+        }
+        let mut out = ctx.allocator().with_capacity::<T>(array.len());
+        let mut remaining = &mut out.spare_capacity_mut()[..array.len()];
+        for page in pages {
+            let (dst, tail) = remaining.split_at_mut(page.rows.len());
+            HybridRleDecoder::decode_narrow(&page.bytes, dst)?;
+            #[cfg(test)]
+            {
+                UNPACKED.set(UNPACKED.get() + dst.len());
+                NARROWED.set(NARROWED.get() + dst.len());
+            }
+            remaining = tail;
+        }
+        debug_assert!(remaining.is_empty());
+        // SAFETY: page lengths sum to array.len() and each successful decode
+        // initialized its entire slice. A declined cast returns before this point.
+        unsafe { out.set_len(array.len()) };
+        let validity = if array.dtype().is_nullable() {
+            Validity::AllValid
+        } else {
+            Validity::NonNullable
+        };
+        Some(PrimitiveArray::new(out.freeze(), validity).into_array())
+    }
+
     pub(crate) fn array(
         pages: Vec<PageValues>,
         dtype: &DType,
@@ -290,67 +356,4 @@ impl SliceReduce for Codes {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::pages::hybrid_codes::UNPACKED;
-    use crate::pages::vortex_page::initialize_session;
-    use bytes::Bytes;
-    use scandal::session::new_scan_session;
-    use vortex_array::arrays::PrimitiveArray;
-    use vortex_array::dtype::Nullability;
-    use vortex_buffer::BitBuffer;
-
-    #[test]
-    fn histogram_matches_decoded_sliced_nullable_runs() -> VortexResult<()> {
-        let session = new_scan_session();
-        initialize_session(&session);
-        let mut ctx = ExecutionCtx::new(session);
-        let dtype = DType::Primitive(PType::U32, Nullability::Nullable);
-        // Five twos, eight packed values, then a long run of zeros.
-        let bytes = Bytes::from_static(&[2, 10, 2, 3, 0xe4, 0x1b, 200, 1, 0]);
-        let required = PageValues::required(bytes.clone(), 113).select(3..110)?;
-        let valid = BitBuffer::collect_bool(169, |i| i % 3 != 1);
-        let optional = PageValues {
-            bytes: bytes.into(),
-            validity: PageValidity::from_bits(valid.clone(), valid.true_count()),
-            rows: 1..168,
-        };
-        let nulls = PageValues {
-            bytes: Default::default(),
-            validity: PageValidity::from_bits(BitBuffer::new_unset(19), 0),
-            rows: 2..17,
-        };
-        let array = CodePages::array(vec![required, nulls, optional], &dtype, ctx.allocator())?;
-        let decoded = array.clone().execute::<PrimitiveArray>(&mut ctx)?;
-        let valid = decoded.validity()?.execute_mask(decoded.len(), &mut ctx)?;
-        for rows in [
-            0..array.len(),
-            1..10,
-            108..119,
-            105..138,
-            127..array.len() - 3,
-        ] {
-            let slice = Codes::slice(array.as_opt::<Codes>().unwrap(), rows.clone())?.unwrap();
-            let mut expected = [0u64; 5];
-            for i in rows {
-                let bin = if valid.value(i) {
-                    decoded.as_slice::<u32>()[i] as usize
-                } else {
-                    4
-                };
-                expected[bin] += 1;
-            }
-            let mut counts = [0; 5];
-            UNPACKED.set(0);
-            assert!(histogram(&slice, &mut counts, &mut ctx)?);
-            assert_eq!(UNPACKED.get(), 0);
-            assert_eq!(counts, expected);
-        }
-        for bytes in [&[2u8, 2, 3][..], &[2, 3, 3], &[2, 3], &[33], &[]] {
-            let page = PageValues::required(Bytes::copy_from_slice(bytes), 1);
-            let bad = CodePages::array(vec![page], &dtype, ctx.allocator())?;
-            assert!(histogram(&bad, &mut [0; 4], &mut ctx).is_err());
-        }
-        Ok(())
-    }
-}
+mod tests;
