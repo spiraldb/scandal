@@ -120,7 +120,7 @@ impl Zone {
             Reduction::Other => self.constant_partial(req, dt, rows, ctx),
             Reduction::Sum(kind) => {
                 let out = req.return_dtype()?;
-                if !req.permits_reordered_partials() && !self.fits(dt, &out, rows, row_bound)? {
+                if !req.exact_sum(kind) && !self.fits(dt, &out, rows, row_bound)? {
                     return None;
                 }
                 if nulls == Some(rows) {

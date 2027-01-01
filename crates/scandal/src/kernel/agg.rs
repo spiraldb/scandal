@@ -66,9 +66,7 @@ impl AccumulatorSlot {
             }
             AccumulatorSlot::Accumulator { acc, reduction, .. } => {
                 let expr = request.input().unwrap();
-                if reduction.supports_widened_cast()
-                    && let Some(inner_expr) = widen::unwrap_int_to_f64_cast(expr)
-                {
+                if let Some(inner_expr) = request.widened_input() {
                     let inner = cse.eval(batch, inner_expr, ctx)?;
                     widen::accumulate_widened(*reduction, acc, &inner, expr.dtype(), ctx)?;
                     return Ok(());
@@ -167,13 +165,7 @@ impl AccumulatorSet {
         {
             ExprUseCounts::default()
         } else {
-            ExprUseCounts::from_requests(requests, |req| {
-                if req.reduction().supports_widened_cast() {
-                    req.input().and_then(widen::unwrap_int_to_f64_cast)
-                } else {
-                    None
-                }
-            })
+            ExprUseCounts::from_requests(requests, AggRequest::widened_input)
         };
         Ok(Self { slots, use_counts })
     }
