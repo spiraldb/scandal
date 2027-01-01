@@ -9,10 +9,12 @@ use vortex_expr::{Expression, and_collect};
 #[derive(Clone, Debug)]
 pub struct UnnestEmit {
     pub(crate) list_path: FieldPath,
+    pub(crate) zip_paths: Vec<FieldPath>,
     pub(crate) null_handling: UnnestNullHandling,
     pub(crate) element_filter_exprs: Vec<Expression>,
     pub(crate) post_filter_exprs: Vec<Expression>,
     pub(crate) scan_projection: Expression,
+    pub(crate) output_fields: Vec<FieldPath>,
     pub(crate) output_col_to_parent_table_expr: Vec<Option<PhysicalExprRef>>,
 }
 
@@ -30,12 +32,19 @@ impl UnnestEmit {
     /// Bind element and post filters in their respective domains.
     pub fn bind(&self, dtype: &DType) -> DFResult<Emit> {
         let elem_dtype = UnnestSpec::elem_dtype(dtype, &self.list_path).map_err(to_df)?;
-        let file_null_handling =
+        let file_null_handling = if self.zip_paths.is_empty() {
             UnnestSpec::effective_null_handling(dtype, &self.list_path, self.null_handling)
-                .map_err(to_df)?;
-        let virtual_row_dtype =
-            UnnestSpec::virtual_row_dtype(dtype, &self.list_path, file_null_handling)
-                .map_err(to_df)?;
+                .map_err(to_df)?
+        } else {
+            self.null_handling
+        };
+        let virtual_row_dtype = UnnestSpec::virtual_row_dtype_zipped(
+            dtype,
+            &self.list_path,
+            &self.zip_paths,
+            file_null_handling,
+        )
+        .map_err(to_df)?;
 
         let bound_elem_filter = and_collect(self.element_filter_exprs.iter().cloned())
             .map(|f| f.bind(&elem_dtype)?.optimize_recursive())
@@ -52,6 +61,8 @@ impl UnnestEmit {
             .map_err(to_df)?;
 
         let spec = UnnestSpec::new(self.list_path.clone(), bound_projection)
+            .with_output_fields(self.output_fields.clone())
+            .with_zip_paths(self.zip_paths.clone())
             .with_null_handling(file_null_handling)
             .with_element_filter(bound_elem_filter)
             .with_post_filter(bound_post_filter);

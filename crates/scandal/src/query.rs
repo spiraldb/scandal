@@ -261,7 +261,16 @@ impl BoundQuery {
             Emit::Unnest(spec) => {
                 let list = fields.named(spec.list_path.parts())?;
                 let element = UnnestSpec::element(&list.dtype)?;
-                let row = UnnestSpec::virtual_row_dtype(root, &spec.list_path, spec.null_handling)?;
+                vortex_ensure!(
+                    spec.zip_paths.is_empty() || spec.element_filter.is_none(),
+                    "zipped UNNEST predicates must use the padded row"
+                );
+                let row = UnnestSpec::virtual_row_dtype_zipped(
+                    root,
+                    &spec.list_path,
+                    &spec.zip_paths,
+                    spec.null_handling,
+                )?;
                 for (filter, dtype) in [(&spec.element_filter, &element), (&spec.post_filter, &row)]
                 {
                     if let Some(expr) = filter {
@@ -275,15 +284,23 @@ impl BoundQuery {
                     spec.projection.is_root_bound_to(&row),
                     "invalid UNNEST projection"
                 );
+                for path in &spec.output_fields {
+                    vortex_ensure!(
+                        path.exists_in(spec.projection.dtype().clone()),
+                        "invalid UNNEST output path {path}"
+                    );
+                }
                 let (masks, paths) = ScanMasks::split_unnest_masks(&spec);
                 let dependencies = fields.read(
                     paths
-                        .into_iter()
-                        .chain([FieldMask::Exact(spec.list_path.clone())]),
+                        .iter()
+                        .cloned()
+                        .chain(spec.paths().cloned().map(FieldMask::Exact)),
                 )?;
                 let root_expr = BoundExpression::new_root(root.clone());
                 let input = fields.input(&dependencies, &root_expr)?;
-                let expansion = Expansion::bind(*spec, masks, &row, &element, &mut fields, &list)?;
+                let expansion =
+                    Expansion::bind(*spec, masks, &paths, &row, &element, &mut fields, &list)?;
                 (input, Output::Unnest(Arc::new(expansion)))
             }
             Emit::Aggregate {

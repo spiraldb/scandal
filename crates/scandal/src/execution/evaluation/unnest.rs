@@ -14,6 +14,27 @@ pub(crate) struct Unnest {
     pub keep: Option<Keep>,
 }
 
+impl Unnest {
+    fn element_masks(masks: &[FieldMask]) -> Vec<FieldMask> {
+        masks
+            .iter()
+            .map(|mask| {
+                let below = match mask {
+                    FieldMask::All => vec![],
+                    FieldMask::Exact(path) | FieldMask::Prefix(path) => path.parts().to_vec(),
+                };
+                FieldMask::Exact(
+                    [Field::ElementType]
+                        .into_iter()
+                        .chain(below)
+                        .collect::<Vec<_>>()
+                        .into(),
+                )
+            })
+            .collect()
+    }
+}
+
 impl BoundQuery {
     pub(super) fn unnest(&mut self, limited: bool, ctx: &mut ExecutionCtx) -> VortexResult<()> {
         let Output::Unnest(spec) = self.output() else {
@@ -41,23 +62,7 @@ impl BoundQuery {
             }
             _ => None,
         };
-        let masks = wanted
-            .elem_total_masks
-            .iter()
-            .map(|mask| {
-                let below = match mask {
-                    FieldMask::All => vec![],
-                    FieldMask::Exact(path) | FieldMask::Prefix(path) => path.parts().to_vec(),
-                };
-                FieldMask::Exact(
-                    [Field::ElementType]
-                        .into_iter()
-                        .chain(below)
-                        .collect::<Vec<_>>()
-                        .into(),
-                )
-            })
-            .collect();
+        let masks = Unnest::element_masks(&wanted.elem_total_masks);
 
         // Projection already drops empty lists and applies the element filter.
         // If the list is the only output input, expanding it to parent numbers
@@ -94,8 +99,12 @@ impl BoundQuery {
                 let Some(unnest) = &self.unnest else {
                     return vec![FieldMask::All].into();
                 };
+                if let Some(sibling) = spec.siblings.iter().find(|s| s.column == column) {
+                    return Unnest::element_masks(&sibling.masks).into();
+                }
                 if column == unnest.column {
-                    let limit = (cap != u64::MAX
+                    let limit = (spec.siblings.is_empty()
+                        && cap != u64::MAX
                         && field.nullable_parents().next().is_none()
                         && self.conditions.len() == 1
                         && self.rows.is_none()

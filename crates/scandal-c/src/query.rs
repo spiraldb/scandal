@@ -89,7 +89,22 @@ impl scandal_emit {
                         .map(|req| req.bind(decoder, root, ordered))
                         .collect::<VortexResult<_>>()?,
                 }),
-                SCANDAL_UNNEST => Ok(Emit::unnest(get(self.unnest).bind(decoder, root)?)),
+                SCANDAL_UNNEST => Ok(Emit::unnest(get(self.unnest).bind(decoder, root, &[])?)),
+                SCANDAL_ZIPPED_UNNEST | SCANDAL_PROJECTED_UNNEST => {
+                    // Both extensions begin with the original UNNEST descriptor.
+                    let lists = get(self.unnest.cast::<scandal_zipped_unnest>());
+                    let paths = slice(lists.zip_paths, lists.zip_paths_len);
+                    let mut spec = lists.first.bind(decoder, root, paths)?;
+                    if self.kind == SCANDAL_PROJECTED_UNNEST {
+                        let request = get(self.unnest.cast::<scandal_projected_unnest>());
+                        spec.output_fields =
+                            slice(request.output_fields, request.output_fields_len)
+                                .iter()
+                                .map(|path| path.bind())
+                                .collect::<VortexResult<_>>()?;
+                    }
+                    Ok(Emit::unnest(spec))
+                }
                 kind => vortex_bail!("invalid emit kind {kind}"),
             }
         }
@@ -126,8 +141,28 @@ impl scandal_agg_request {
     }
 }
 
+impl scandal_field_path {
+    unsafe fn bind(&self) -> VortexResult<FieldPath> {
+        // SAFETY: the host lends the path and each non-null name until return.
+        unsafe {
+            slice(self.parts, self.len)
+                .iter()
+                .map(|&part| match part.as_ref() {
+                    Some(name) => name.text().map(Field::from),
+                    None => Ok(Field::ElementType),
+                })
+                .collect()
+        }
+    }
+}
+
 impl scandal_unnest {
-    unsafe fn bind(&self, decoder: &mut Decoder<'_>, root: &DType) -> VortexResult<UnnestSpec> {
+    unsafe fn bind(
+        &self,
+        decoder: &mut Decoder<'_>,
+        root: &DType,
+        siblings: &[scandal_list_path],
+    ) -> VortexResult<UnnestSpec> {
         let null_handling = match self.null_handling {
             SCANDAL_DROP => UnnestNullHandling::Drop,
             SCANDAL_PRESERVE_NULLS => UnnestNullHandling::PreserveNulls,
@@ -136,18 +171,28 @@ impl scandal_unnest {
         };
         // SAFETY: the UNNEST request owns the field names and expressions through binding.
         unsafe {
-            let list_path = slice(self.list_path, self.list_path_len)
+            let path = |ptr: *const scandal_bytes, len| {
+                slice(ptr, len)
+                    .iter()
+                    .map(|part| part.text().map(Field::from))
+                    .collect::<VortexResult<FieldPath>>()
+            };
+            let list_path = path(self.list_path, self.list_path_len)?;
+            let zip_paths = siblings
                 .iter()
-                .map(|part| part.text().map(Field::from))
-                .collect::<VortexResult<FieldPath>>()?;
+                .map(|p| path(p.names, p.len))
+                .collect::<VortexResult<Vec<_>>>()?;
             let element = UnnestSpec::elem_dtype(root, &list_path)?;
-            let row = UnnestSpec::virtual_row_dtype(root, &list_path, null_handling)?;
+            let row =
+                UnnestSpec::virtual_row_dtype_zipped(root, &list_path, &zip_paths, null_handling)?;
             Ok(UnnestSpec {
                 list_path,
+                zip_paths,
                 null_handling,
                 element_filter: decoder.optional(self.element_filter, &element)?,
                 post_filter: decoder.optional(self.post_filter, &row)?,
                 projection: decoder.bind(self.projection.as_slice(), &row)?,
+                output_fields: Vec::new(),
             })
         }
     }

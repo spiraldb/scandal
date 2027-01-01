@@ -8,6 +8,8 @@ Each comparison runs the same SQL or DataFrame queries on the same files and tim
 
 Speedup is baseline time divided by ScanDAL time, so values above `1.00×` favour ScanDAL. Each cell is the geometric mean of per-query speedups for one suite, host, format, and layout, with `—` marking unmeasured combinations. Of the 19 local cells across 15 file-format combinations, three Iceberg layouts including TPC-H SF10 partitioned by month, and one Delta layout, 18 favour ScanDAL and local Polars Parquet on TPC-H is `0.90×`.
 
+The [nested scans benchmark](benchmarks/nested.md) reports a separate SF10 run with orders and their line items stored together. It includes peak memory and read counts and is excluded from the totals below.
+
 ## Wall time speedup
 
 See [Baselines](#baselines) for each baseline's engine version, measurement date, and worker count.

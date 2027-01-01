@@ -68,29 +68,28 @@ bool is_multi_file_metadata_col(const LogicalGet &get, idx_t storage_idx) {
         storage_idx, bind_data.reader_bind.filename_idx, bind_data.reader_bind.hive_partitioning_indexes);
 }
 
-bool unnest_pushdown(LogicalGet &get,
-                     idx_t col_ids_idx,
-                     idx_t storage_idx,
-                     const LogicalType &elem_type) {
-    if (IsVirtualColumn(storage_idx)) {
-        return false;
+bool unnest_pushdown(LogicalGet &get, const vector<UnnestColumn> &columns) {
+    vector<size_t> indices;
+    vector<duckdb_logical_type> types;
+    for (const auto &col : columns) {
+        if (IsVirtualColumn(col.storage)) {
+            return false;
+        }
+        indices.push_back(col.storage);
+        types.push_back(reinterpret_cast<duckdb_logical_type>(const_cast<LogicalType *>(&col.element)));
     }
-    const auto ffi_elem_type = reinterpret_cast<duckdb_logical_type>(const_cast<LogicalType *>(&elem_type));
     if (!duckdb_vx_unnest_pushdown(
-            table_scan_ffi_bind(get.bind_data.get()), storage_idx, ffi_elem_type)) {
+            table_scan_ffi_bind(get.bind_data.get()), indices.data(), types.data(), types.size())) {
         return false;
-    }
-    if (storage_idx < get.returned_types.size()) {
-        get.returned_types[storage_idx] = elem_type;
-    }
-    auto &col_ids = get.GetMutableColumnIds();
-    if (col_ids_idx < col_ids.size()) {
-        col_ids[col_ids_idx] = ColumnIndex(storage_idx);
     }
     const auto bindings = get.GetColumnBindings();
-    for (idx_t pos = 0; pos < bindings.size() && pos < get.types.size(); ++pos) {
-        if (bindings[pos].column_index == col_ids_idx) {
-            get.types[pos] = elem_type;
+    for (const auto &col : columns) {
+        get.returned_types[col.storage] = col.element;
+        get.GetMutableColumnIds()[col.slot] = ColumnIndex(col.storage);
+        for (idx_t pos = 0; pos < bindings.size() && pos < get.types.size(); ++pos) {
+            if (bindings[pos].column_index == col.slot) {
+                get.types[pos] = col.element;
+            }
         }
     }
     return true;

@@ -901,6 +901,7 @@ enum Fact {
     Zones(FieldZones),
     Membership(FieldZones),
     Index(Arc<Index>),
+    ListLevels(vortex_array::dtype::FieldPath, Cell<Arc<ColumnPlan>>),
 }
 
 impl<const R: bool> Plan<R> {

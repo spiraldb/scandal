@@ -507,7 +507,7 @@ impl<'a, W> Arrived<'a, W> {
             return Ok(Some(lists::empty(plan.dtype())));
         }
         let mut parts = SmallVec::new();
-        let mut all = self.parts(plan, base, rows, &mut parts)?;
+        let mut all = self.parts(plan, base, rows, &wanted.masks, &mut parts)?;
         let mut arrays = SmallVec::<[_; 1]>::new();
         for run in parts.chunk_by(|(_, a), (_, b)| alike(a, b)) {
             match self.run(run, rows, wanted, ctx, all)? {
@@ -600,10 +600,12 @@ impl<'a, W> Arrived<'a, W> {
         plan: &Arc<ColumnPlan>,
         base: u64,
         rows: &RowSet,
+        masks: &[FieldMask],
         out: &mut SmallVec<[(u64, Arc<ColumnPlan>); 1]>,
     ) -> VortexResult<bool> {
         match plan.shape() {
             Shape::Packed(cell) | Shape::Unopened(cell) => {
+                let cell = plan.list_levels(masks).unwrap_or(cell);
                 self.edge(
                     base..base + plan.rows(),
                     rows,
@@ -615,7 +617,7 @@ impl<'a, W> Arrived<'a, W> {
                         // A deferred description can bring a retained tail that
                         // also covers the selected pages.
                         self.hold(&plan);
-                        self.parts(&plan, base, rows, out)
+                        self.parts(&plan, base, rows, masks, out)
                     }
                     None => Ok(false),
                 }
@@ -623,7 +625,7 @@ impl<'a, W> Arrived<'a, W> {
             Shape::Concat { row_ends, .. } => {
                 let mut all = true;
                 for (i, start) in selected_children(row_ends, base, rows) {
-                    all &= self.parts(&plan.get(i)?, start, rows, out)?
+                    all &= self.parts(&plan.get(i)?, start, rows, masks, out)?
                 }
                 Ok(all)
             }
@@ -863,6 +865,7 @@ pub(crate) fn needs<W>(
 pub(crate) fn page_inputs<W>(
     plan: &Arc<ColumnPlan>,
     rows: &RowSet,
+    masks: &[FieldMask],
     scope: &Scope<W>,
     spans: &mut Vec<Address>,
     shared: &mut Vec<Address>,
@@ -881,7 +884,7 @@ pub(crate) fn page_inputs<W>(
                     rows.intersect(&RowSet::from_range(start..row_ends[i]))
                         .shifted_back(start)
                 };
-                let child = page_inputs(&plan.get(i)?, &local, scope, spans, shared, cells)?;
+                let child = page_inputs(&plan.get(i)?, &local, masks, scope, spans, shared, cells)?;
                 parts.push((i, child));
             }
             return ColumnPlan::lazy(plan.dtype().clone(), row_ends.clone(), move |i| {
@@ -893,7 +896,7 @@ pub(crate) fn page_inputs<W>(
             .map(Arc::new);
         }
         Shape::Dict { codes, values } => {
-            let selected = page_inputs(codes, rows, scope, spans, shared, cells)?;
+            let selected = page_inputs(codes, rows, masks, scope, spans, shared, cells)?;
             own(values.entries().erase(), shared, cells);
             if !Arc::ptr_eq(codes, &selected) {
                 return ColumnPlan::dict(selected, values.clone()).map(Arc::new);
@@ -901,15 +904,19 @@ pub(crate) fn page_inputs<W>(
         }
         Shape::Validity { child, valid } => {
             return Ok(plan.with_validity(
-                page_inputs(child, rows, scope, spans, shared, cells)?,
-                page_inputs(valid, rows, scope, spans, shared, cells)?,
+                page_inputs(child, rows, masks, scope, spans, shared, cells)?,
+                page_inputs(valid, rows, masks, scope, spans, shared, cells)?,
             ));
         }
         Shape::Leaf(leaf) => match leaf.codec().array_cell() {
             Some(cell) => own(cell.erase(), spans, cells),
             None => needs(leaf.inputs(), scope, spans, cells),
         },
-        Shape::Packed(cell) | Shape::Unopened(cell) => own(cell.erase(), spans, cells),
+        Shape::Packed(cell) | Shape::Unopened(cell) => own(
+            plan.list_levels(masks).unwrap_or(cell).erase(),
+            spans,
+            cells,
+        ),
         // The elements are known when the offsets are here.
         Shape::List {
             offsets,
@@ -921,10 +928,10 @@ pub(crate) fn page_inputs<W>(
             } else {
                 scandal_list::boundaries(rows).map_err(|e| vortex_err!("offsets: {e:?}"))?
             };
-            let offsets = page_inputs(offsets, &at, scope, spans, shared, cells)?;
+            let offsets = page_inputs(offsets, &at, &[], scope, spans, shared, cells)?;
             let sizes = sizes
                 .as_ref()
-                .map(|s| page_inputs(s, rows, scope, spans, shared, cells))
+                .map(|s| page_inputs(s, rows, masks, scope, spans, shared, cells))
                 .transpose()?;
             return ColumnPlan::list(plan.dtype().clone(), offsets, elements.clone(), sizes)
                 .map(Arc::new);

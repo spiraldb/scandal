@@ -123,9 +123,15 @@ fn physical_rules(mut builder: SessionStateBuilder, enabled: bool) -> SessionSta
                 | "scandal_position_join"
                 | "scandal_aggregate_pushdown"
                 | "scandal_scalar_inputs"
+                | "scandal_reuse_filter_outputs"
         )
     });
     rules.insert(0, Arc::new(PositionJoin));
+    let projections = rules
+        .iter()
+        .position(|r| r.name() == "ProjectionPushdown")
+        .unwrap_or(rules.len());
+    rules.insert(projections, Arc::new(crate::rules::reuse::Reuse));
     let before = rules
         .iter()
         .position(|rule| matches!(rule.name(), "PushdownSort" | "FilterPushdown(Post)"))

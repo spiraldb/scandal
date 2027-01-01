@@ -18,40 +18,52 @@ use crate::duckdb::LogicalType;
 
 use super::BindState;
 use super::UnnestPushdown;
+use super::serde::OutputField;
 
+/// Bind every list before changing any column. A rejected sibling leaves
+/// DuckDB's complete UNNEST and its input schema intact.
 pub fn pushdown_unnest(
     bind_data: &mut BindState,
-    storage_idx: usize,
-    elem_type: LogicalType,
+    columns: &[usize],
+    elem_types: Vec<LogicalType>,
 ) -> bool {
-    if bind_data.has_reduction() || bind_data.unnest.is_some() {
-        return false;
-    }
-    let Some(col_meta) = bind_data.columns.get(storage_idx) else {
+    let Some((&storage_idx, siblings)) = columns.split_first() else {
         return false;
     };
-    if col_meta.projection_expr.is_some() {
-        return false;
-    }
-    let list_col = col_meta.name.to_string();
-    let list_path = FieldPath::from_name(list_col.as_str());
-    let Ok(elem_dtype) = UnnestSpec::elem_dtype(&bind_data.dtype, &list_path) else {
-        return false;
-    };
-    if UnnestSpec::virtual_row_dtype(&bind_data.dtype, &list_path, UnnestNullHandling::Drop)
-        .is_err()
+    if bind_data.has_reduction() || bind_data.unnest.is_some() || columns.len() != elem_types.len()
     {
         return false;
     }
-    let col_meta = &mut bind_data.columns[storage_idx];
-    col_meta.dtype = elem_dtype;
-    col_meta.logical_type = elem_type;
+    let mut types = Vec::with_capacity(columns.len());
+    for (i, &idx) in columns.iter().enumerate() {
+        let Some(column) = bind_data.columns.get(idx) else {
+            return false;
+        };
+        if column.projection_expr.is_some() || columns[..i].contains(&idx) {
+            return false;
+        }
+        let path = FieldPath::from_name(column.name.as_str());
+        let Ok(dtype) = UnnestSpec::elem_dtype(&bind_data.dtype, &path) else {
+            return false;
+        };
+        types.push(if siblings.is_empty() {
+            dtype
+        } else {
+            dtype.as_nullable()
+        });
+    }
+    for ((&idx, dtype), logical_type) in columns.iter().zip(types).zip(elem_types) {
+        let column = &mut bind_data.columns[idx];
+        column.dtype = dtype;
+        column.logical_type = logical_type;
+    }
     bind_data.unnest = Some(UnnestPushdown {
-        list_col,
+        list_col: bind_data.columns[storage_idx].name.clone(),
         storage_idx,
+        zip_columns: siblings.to_vec(),
         element_filters: Vec::new(),
         post_filters: Vec::new(),
-        projected_subfields: None,
+        output_fields: Vec::new(),
     });
     true
 }
@@ -68,8 +80,12 @@ pub fn pushdown_unnest_filter(
     };
     let list_path = FieldPath::from_name(unnest.list_col.as_str());
     let elem_dtype = UnnestSpec::elem_dtype(&bind_data.dtype, &list_path)?;
-    let virtual_dtype =
-        UnnestSpec::virtual_row_dtype(&bind_data.dtype, &list_path, UnnestNullHandling::Drop)?;
+    let virtual_dtype = UnnestSpec::virtual_row_dtype_zipped(
+        &bind_data.dtype,
+        &list_path,
+        &unnest.zip_paths(bind_data),
+        UnnestNullHandling::Drop,
+    )?;
     let Ok(bound_virt) = vx_expr.bind(&virtual_dtype) else {
         debug!(%vx_expr, "leaving unnest filter to DuckDB");
         return Ok(false);
@@ -89,7 +105,13 @@ pub fn pushdown_unnest_filter(
                 if bind_data.columns[index].projection_expr.is_some() {
                     return Ok(false);
                 }
-                if index == unnest.storage_idx {
+                if !unnest.zip_columns.is_empty()
+                    && (index == unnest.storage_idx || unnest.zip_columns.contains(&index))
+                {
+                    // A predicate can select a padded position in a shorter list.
+                    has_elem = true;
+                    has_parent = true;
+                } else if index == unnest.storage_idx {
                     has_elem = true;
                 } else {
                     has_parent = true;
@@ -127,17 +149,37 @@ pub fn pushdown_unnest_filter(
     }
 }
 
+/// The first ordinal identifies the expanded storage column. Each use
+/// contributes a length followed by that many child ordinals.
 pub fn set_unnest_projected_subfields(bind_data: &mut BindState, indices: &[usize]) {
-    if let Some(unnest) = bind_data.unnest.as_mut() {
-        let Some(fields) = bind_data.columns[unnest.storage_idx]
-            .dtype
-            .as_struct_fields_opt()
-        else {
+    let (Some(unnest), Some((&column, mut rest))) =
+        (bind_data.unnest.as_mut(), indices.split_first())
+    else {
+        return;
+    };
+    if column != unnest.storage_idx && !unnest.zip_columns.contains(&column) {
+        return;
+    }
+    let column = column as u64;
+    let mut fields = Vec::new();
+    if rest.is_empty() {
+        fields.push(OutputField {
+            column,
+            path: Vec::new(),
+        });
+    }
+    while let Some((&length, tail)) = rest.split_first() {
+        let Some((path, next)) = tail.split_at_checked(length) else {
             return;
         };
-        unnest.projected_subfields = indices
-            .iter()
-            .map(|&i| fields.names().get(i).map(ToString::to_string))
-            .collect();
+        if path.is_empty() {
+            return;
+        }
+        fields.push(OutputField {
+            column,
+            path: path.iter().map(|&i| i as u64).collect(),
+        });
+        rest = next;
     }
+    unnest.output_fields.extend(fields);
 }

@@ -3,12 +3,14 @@
 
 mod aggregate;
 mod functions;
+mod list;
 mod spatial;
 
 pub use self::aggregate::PushedAggregate;
 pub use self::aggregate::try_from_projection_aggregate;
 pub use self::functions::can_push_expression;
 pub use self::functions::try_from_projection_expression;
+pub(crate) use self::list::wide_list_sum;
 
 use self::functions::integer_cast;
 use self::functions::try_from_bound_function;

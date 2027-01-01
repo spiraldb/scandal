@@ -4,12 +4,33 @@
 use std::panic::Location;
 use std::sync::Arc;
 
-use vortex_array::dtype::{DType, Nullability};
+use vortex_array::dtype::{DType, FieldMask, FieldPath, Nullability};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
-use super::{ColumnPlan, Shape};
+use super::{Cell, ColumnPlan, Fact, Shape};
 
 impl ColumnPlan {
+    /// Another way to open the same packed list. Reading this leaf
+    /// also supplies the list boundaries and any enclosing validity.
+    pub fn add_list_levels(&mut self, field: FieldPath, source: Cell<Arc<Self>>) {
+        self.facts.push(Fact::ListLevels(field, source));
+    }
+
+    /// A single requested field can supply both boundaries and values in
+    /// one read. Keep the default source for length-only and wider requests.
+    pub(crate) fn list_levels(&self, masks: &[FieldMask]) -> Option<&Cell<Arc<Self>>> {
+        let [FieldMask::Exact(only), rest @ ..] = masks else {
+            return None;
+        };
+        if rest.iter().any(|mask| mask != &masks[0]) {
+            return None;
+        }
+        self.facts.iter().find_map(|fact| match fact {
+            Fact::ListLevels(path, source) if path == only => Some(source),
+            _ => None,
+        })
+    }
+
     /// Lists of the type `dtype`, none of them null: lists that can be null are these below
     /// [`ColumnPlan::nullable`].
     ///
