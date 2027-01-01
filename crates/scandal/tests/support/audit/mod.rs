@@ -215,12 +215,22 @@ impl<'a> Audit<'a> {
     }
 
     fn walk<const R: bool>(&mut self, plan: &Plan<R>) -> VortexResult<Rows> {
+        self.walk_under(plan, &Validity::NonNullable)
+    }
+
+    // Carry ancestor validity along row-aligned edges. Independent domains
+    // (dictionary entries, list items, and the flags themselves) start afresh.
+    fn walk_under<const R: bool>(
+        &mut self,
+        plan: &Plan<R>,
+        parents: &Validity,
+    ) -> VortexResult<Rows> {
         let id = std::ptr::from_ref(plan).cast();
         vortex_ensure!(self.ancestors.insert(id), "cyclic plan");
         for held in plan.held() {
             self.cell(held)?;
         }
-        let rows = self.decode(plan)?;
+        let rows = self.decode(plan, parents)?;
         vortex_ensure!(
             rows.array.dtype() == plan.dtype(),
             "decoded {} for {}",
@@ -228,27 +238,27 @@ impl<'a> Audit<'a> {
             plan.dtype()
         );
         if plan.zone_sources().next().is_some() {
-            self.check_zones(plan, &rows, &rows.array, &mut vec![])?;
+            self.check_zones(plan, &rows, &rows.array, parents, &mut vec![])?;
         }
         if let Some(cell) = plan.refinement()
             && !matches!(plan.shape(), Shape::Unopened(_))
         {
             let child = plan.refined((*self.get(cell)?).clone())?;
-            rows.compare(&self.walk(&child)?, &mut self.ctx)?;
+            rows.compare(&self.walk_under(&child, parents)?, &mut self.ctx)?;
         }
         self.ancestors.remove(&id);
         Ok(rows)
     }
 
-    fn decode<const R: bool>(&mut self, plan: &Plan<R>) -> VortexResult<Rows> {
+    fn decode<const R: bool>(&mut self, plan: &Plan<R>, parents: &Validity) -> VortexResult<Rows> {
         match plan.shape() {
             Shape::Unopened(cell) => {
                 let child = plan.refined((*self.get(cell)?).clone())?;
-                self.walk(&child)
+                self.walk_under(&child, parents)
             }
             Shape::Packed(cell) => {
                 let child = self.get(cell)?;
-                let rows = self.walk(&child)?;
+                let rows = self.walk_under(&child, parents)?;
                 vortex_ensure!(
                     rows.array.len() as u64 == plan.rows(),
                     "packed column changed row count"
@@ -256,7 +266,7 @@ impl<'a> Audit<'a> {
                 Ok(rows)
             }
             Shape::Dict { codes, values } => {
-                let keys = self.walk(codes)?;
+                let keys = self.walk_under(codes, parents)?;
                 let entries = self.walk(values)?;
                 let dictionary = self.get(values.entries())?;
                 let codes = keys.array;
@@ -297,11 +307,12 @@ impl<'a> Audit<'a> {
             }
             Shape::Concat { row_ends, .. } => {
                 let (mut arrays, mut addresses, mut deleted) = (vec![], vec![], RowSet::default());
-                let mut start = 0;
+                let mut start = 0u64;
                 for (i, &end) in row_ends.iter().enumerate() {
                     let child = plan.get(i)?;
+                    let valid = parents.slice(start.try_into()?..end.try_into()?)?;
                     let part = self
-                        .walk(&child)
+                        .walk_under(&child, &valid)
                         .map_err(|e| e.with_context(format!("child {i}")))?;
                     arrays.push(part.array);
                     addresses.extend(part.addresses.into_iter().map(|r| start + r));
@@ -317,7 +328,7 @@ impl<'a> Audit<'a> {
                 })
             }
             Shape::Deletes { child, deleted } => {
-                let mut rows = self.walk(child.as_ref())?;
+                let mut rows = self.walk_under(child.as_ref(), parents)?;
                 let flags = self
                     .walk(deleted.as_ref())?
                     .array
@@ -327,10 +338,14 @@ impl<'a> Audit<'a> {
                 Ok(rows)
             }
             Shape::Validity { child, valid } => {
-                let values = self.walk(child.as_ref())?.array;
-                let bits = self.walk(valid.as_ref())?.array;
-                let array = MaskedArray::try_new(values, Validity::Array(bits), &mut self.ctx)?
-                    .into_array();
+                let validity = Validity::Array(self.walk(valid.as_ref())?.array);
+                let nested = if child.dtype().is_struct() {
+                    parents.clone().and(validity.clone())?
+                } else {
+                    parents.clone()
+                };
+                let values = self.walk_under(child, &nested)?.array;
+                let array = MaskedArray::try_new(values, validity, &mut self.ctx)?.into_array();
                 let rows = Rows::dense(array.execute::<Canonical>(&mut self.ctx)?.into_array());
                 Ok(rows)
             }
@@ -370,7 +385,7 @@ impl<'a> Audit<'a> {
                 for i in 0..schema.names().len() {
                     let field = plan.field(i)?;
                     columns.push(
-                        self.walk(&field)
+                        self.walk_under(&field, parents)
                             .map_err(|e| e.with_context(format!("field {i}")))?
                             .array,
                     );

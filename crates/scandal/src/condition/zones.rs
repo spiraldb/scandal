@@ -237,6 +237,19 @@ impl ZoneTable {
 
     /// Read the facts for one zone. Unknown facts never certify an answer.
     pub fn claim(&self, i: usize, ctx: &mut ExecutionCtx) -> VortexResult<Zone> {
+        let mut zone = self.stored_claim(i, ctx)?;
+        // Normalizing a zero for pruning can invent its sign. Float order
+        // also differs across hosts in the presence of NaNs.
+        if super::is_float(&self.dtype) {
+            let usable = |s: &Scalar| zone.nan_count == Some(0) && s.is_zero() == Some(false);
+            zone.min_exact &= zone.min.as_ref().is_some_and(usable);
+            zone.max_exact &= zone.upper.as_ref().is_some_and(|hi| usable(&hi.0));
+        }
+        Ok(zone)
+    }
+
+    // The reader promises attainment even when host float order prevents using it.
+    pub(crate) fn stored_claim(&self, i: usize, ctx: &mut ExecutionCtx) -> VortexResult<Zone> {
         #[cfg(test)]
         crate::tests::work::ZONES.set(crate::tests::work::ZONES.get() + 1);
         vortex_ensure!(i < self.row_ends.len(), "no zone {i}");
@@ -249,14 +262,9 @@ impl ZoneTable {
         let min = bound(&self.min)?;
         let max = bound(&self.max)?;
         let nan_count = self.nan_count.as_ref().and_then(|c| c[i]);
-        // Normalizing a zero for pruning can invent its sign. Float order
-        // also differs across hosts in the presence of NaNs.
-        let usable = |s: &Scalar| {
-            !super::is_float(&self.dtype) || nan_count == Some(0) && s.is_zero() == Some(false)
-        };
         Ok(Zone {
-            min_exact: self.min_exact.value(i) && min.as_ref().is_some_and(usable),
-            max_exact: self.max_exact.value(i) && max.as_ref().is_some_and(usable),
+            min_exact: self.min_exact.value(i) && min.is_some(),
+            max_exact: self.max_exact.value(i) && max.is_some(),
             min,
             upper: max.map(InclusiveUpper),
             sum: bound(&self.sum)?,

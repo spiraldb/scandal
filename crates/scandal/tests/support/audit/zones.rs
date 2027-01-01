@@ -1,36 +1,42 @@
-use crate::FieldOrdinal;
+use num_traits::CheckedAdd;
+use rustc_hash::FxHashSet;
 use vortex_array::ArrayRef;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::dtype::i256;
 use vortex_array::scalar::Scalar;
+use vortex_array::validity::Validity;
 use vortex_error::{VortexResult, vortex_ensure};
 
 use super::{Audit, Rows};
-use crate::condition::ZoneTable;
+use crate::FieldOrdinal;
+use crate::condition::{ZoneTable, is_float};
 use crate::plan::Plan;
 
 impl Audit<'_> {
-    // Ask even about the empty path and intermediate structs. Statistics
-    // can include hidden physical payloads, so don't mask by parent validity.
+    // Keep the payload and ancestor validity separate. Different sources
+    // on the same path can describe physical or logical values.
     pub(super) fn check_zones<const R: bool>(
         &mut self,
         plan: &Plan<R>,
         rows: &Rows,
         array: &ArrayRef,
+        parents: &Validity,
         path: &mut Vec<FieldOrdinal>,
     ) -> VortexResult<()> {
         for get in plan.zone_sources() {
             if let Some(cell) = get(path) {
                 let table = self.get(&cell)?;
-                self.zones(&table, array, rows, plan.rows())
+                self.zones(&table, array, parents, rows, plan.rows())
                     .map_err(|e| e.with_context(format!("zones {path:?}")))?;
             }
         }
         if let Some(fields) = array.dtype().as_struct_fields_opt() {
             let columns = array.clone().execute::<StructArray>(&mut self.ctx)?;
+            let valid = parents.clone().and(columns.validity()?)?;
             for i in 0..fields.names().len() {
                 path.push(FieldOrdinal(i));
-                self.check_zones(plan, rows, columns.unmasked_field(i), path)?;
+                self.check_zones(plan, rows, columns.unmasked_field(i), &valid, path)?;
                 path.pop();
             }
         }
@@ -41,39 +47,67 @@ impl Audit<'_> {
         &mut self,
         table: &ZoneTable,
         array: &ArrayRef,
+        parents: &Validity,
         rows: &Rows,
         extent: u64,
     ) -> VortexResult<()> {
+        let logical = table.includes_parent_nulls && !matches!(parents, Validity::NonNullable);
         vortex_ensure!(
-            table.dtype() == array.dtype(),
+            table.dtype() == array.dtype()
+                || logical && table.dtype() == &array.dtype().as_nullable(),
             "zone type {} for {}",
             table.dtype(),
             array.dtype()
         );
         vortex_ensure!(table.covers(extent), "zone extent mismatch");
+        let visible = if logical {
+            parents.execute_mask(array.len(), &mut self.ctx)?
+        } else {
+            vortex_mask::Mask::new_true(array.len())
+        };
         let mut data = array.repeated_probe();
-        let mut i = 0;
+        let mut addresses = rows.addresses.iter().copied().enumerate().peekable();
         for (zone, &end) in table.row_ends().iter().enumerate() {
-            let claim = table.claim(zone, &mut self.ctx)?;
+            let claim = table.stored_claim(zone, &mut self.ctx)?;
             let (mut seen_min, mut seen_max) = (false, false);
-            let mut sum = 0i128;
+            let mut sum = i256::ZERO;
+            let mut floats = FloatSum::default();
+            // estimated_distinct is a planning hint without an accuracy guarantee.
+            let mut distinct = claim.distinct_count.map(|_| FxHashSet::default());
             let (mut nulls, mut nans) = (0, 0);
-            while i < rows.addresses.len() && rows.addresses[i] < end {
-                let row = rows.addresses[i];
-                let value = data.execute_scalar(i, &mut self.ctx)?;
-                i += 1;
+            while let Some((index, row)) = addresses.next_if(|&(_, row)| row < end) {
+                if !visible.value(index) {
+                    nulls += 1;
+                    continue;
+                }
+                let value = data.execute_scalar(index, &mut self.ctx)?;
                 if value.is_null() {
                     nulls += 1;
-                } else if value.dtype().is_float() && value.as_primitive().is_nan() {
+                    continue;
+                }
+                let nan = is_float(value.dtype())
+                    && value.value().is_some_and(|v| v.as_primitive().is_nan());
+                if claim.sum.is_some() {
+                    if value.dtype().is_float() {
+                        if !nan || !claim.sum_skips_nans {
+                            floats.add(
+                                value
+                                    .as_primitive()
+                                    .as_::<f64>()
+                                    .ok_or_else(|| vortex_error::vortex_err!("missing float"))?,
+                            );
+                        }
+                    } else {
+                        sum = unscaled(&value)
+                            .and_then(|n| sum.checked_add(&n))
+                            .ok_or_else(|| vortex_error::vortex_err!("sum outside audit domain"))?;
+                    }
+                }
+                if nan {
                     nans += 1;
                 } else {
                     seen_min |= claim.min.as_ref() == Some(&value);
                     seen_max |= claim.upper.as_ref().is_some_and(|hi| hi.0 == value);
-                    if claim.sum.is_some() {
-                        sum = unscaled(&value)
-                            .and_then(|n| sum.checked_add(n))
-                            .ok_or_else(|| vortex_error::vortex_err!("sum outside audit domain"))?;
-                    }
                     vortex_ensure!(
                         claim.min.as_ref().is_none_or(|lo| lo <= &value),
                         "zone {zone} row {row} {value:?} below minimum {:?}",
@@ -85,6 +119,16 @@ impl Audit<'_> {
                         claim.upper
                     );
                 }
+                if let Some(values) = &mut distinct {
+                    values.insert(value);
+                }
+            }
+            if let (Some(expected), Some(values)) = (claim.distinct_count, distinct) {
+                vortex_ensure!(
+                    expected == values.len() as u64,
+                    "zone {zone} claims {expected} distinct values, decoded {}",
+                    values.len()
+                );
             }
             vortex_ensure!(
                 !claim.min_exact || seen_min,
@@ -95,10 +139,21 @@ impl Audit<'_> {
                 "zone {zone} unattained maximum"
             );
             if let Some(total) = &claim.sum {
-                vortex_ensure!(
-                    unscaled(total) == Some(sum),
-                    "zone {zone} wrong sum {total}, decoded {sum}"
-                );
+                if total.dtype().is_float() {
+                    vortex_ensure!(
+                        total
+                            .as_primitive()
+                            .as_::<f64>()
+                            .is_some_and(|n| floats.matches(n)),
+                        "zone {zone} wrong sum {total}, decoded {}",
+                        floats.sum
+                    );
+                } else {
+                    vortex_ensure!(
+                        unscaled(total) == Some(sum),
+                        "zone {zone} wrong sum {total}, decoded {sum}"
+                    );
+                }
             }
             vortex_ensure!(
                 claim.null_count.is_none_or(|n| n == nulls),
@@ -115,17 +170,41 @@ impl Audit<'_> {
     }
 }
 
-fn unscaled(value: &Scalar) -> Option<i128> {
+fn unscaled(value: &Scalar) -> Option<i256> {
     if let Some(b) = value.as_bool_opt() {
-        return Some(i128::from(b.value()?));
+        return Some(i256::from(u64::from(b.value()?)));
     }
     if let Some(d) = value.as_decimal_opt() {
-        return d.decimal_value()?.cast::<i128>();
+        return d.decimal_value()?.cast::<i256>();
     }
     let number = value.as_primitive_opt()?;
     if value.dtype().is_unsigned_int() {
-        number.as_::<u64>().map(i128::from)
+        number.as_::<u64>().map(i256::from)
     } else {
-        number.as_::<i64>().map(i128::from)
+        number.as_::<i64>().map(i256::from)
+    }
+}
+
+#[derive(Default)]
+struct FloatSum {
+    sum: f64,
+    roundoff: f64,
+    terms: u64,
+}
+
+impl FloatSum {
+    fn add(&mut self, x: f64) {
+        self.sum += x;
+        // Scale before adding so opposite finite extremes cannot give infinite slack.
+        self.roundoff += f64::EPSILON * x.abs();
+        self.terms += 1;
+    }
+
+    fn matches(&self, total: f64) -> bool {
+        // Both addition orders can round at each of n - 1 additions.
+        let error = self.terms.saturating_sub(1) as f64 * self.roundoff;
+        total == self.sum
+            || total.is_nan() && self.sum.is_nan()
+            || total.is_finite() && self.sum.is_finite() && (total - self.sum).abs() <= error
     }
 }

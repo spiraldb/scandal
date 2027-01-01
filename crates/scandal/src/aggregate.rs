@@ -144,19 +144,20 @@ impl Plan {
         }
         let mut physical = requests.to_vec();
         let layout = StateLayout::bind(&[], &mut physical).ok()?;
-        layout
-            .assemble(&self.bound_scalar_partial(&physical, ctx)?)
-            .ok()
+        let (partial, _) = self.bound_scalar_partial(&physical, ctx)?;
+        layout.assemble(&partial).ok()
     }
 
     pub(crate) fn bound_scalar_partial(
         &self,
         requests: &[AggRequest],
         ctx: &mut ExecutionCtx,
-    ) -> Option<ArrayRef> {
-        self.scalar_state(requests, ctx, None)?
+    ) -> Option<(ArrayRef, u64)> {
+        let (mut state, rows) = self.scalar_state(requests, ctx, None)?;
+        let partial = state
             .flush_partials(group_by_field_names(0, requests.len()))
-            .ok()
+            .ok()?;
+        Some((partial, rows))
     }
 
     pub(crate) fn scalar_state(
@@ -164,7 +165,7 @@ impl Plan {
         requests: &[AggRequest],
         ctx: &mut ExecutionCtx,
         known: Option<u64>,
-    ) -> Option<AccumulatorSet> {
+    ) -> Option<(AccumulatorSet, u64)> {
         let rows = if self.is_dense() {
             self.rows()
         } else if requests.iter().all(AggRequest::is_row_count) {
@@ -205,7 +206,7 @@ impl Plan {
                 return None;
             }
         }
-        Some(fold.state)
+        Some((fold.state, rows))
     }
 }
 

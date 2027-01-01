@@ -29,6 +29,7 @@ pub fn batch(nullable: bool) -> RecordBatch {
 }
 
 pub fn check(open: Open, file: Bytes, session: &VortexSession, nullable: bool, available: bool) {
+    crate::common::audit(open, &file, &batch(nullable), session, 0);
     let plan = resolve(
         &open(0, file.len() as u64, session),
         &file,

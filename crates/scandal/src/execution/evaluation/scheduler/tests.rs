@@ -3,9 +3,9 @@ use crate::condition::{Advice, InclusiveUpper, Zone};
 use crate::execution::Object;
 use crate::execution::evaluation::tests::{case, values};
 use crate::fields::Path;
-use crate::plan::IntegerSum;
 use crate::plan::{AggRequest, Emit, FieldOrdinal, SumWidth};
 use crate::plan::{Cell, Children, FloatOrder, Order, SortDirection, SortKey, Step};
+use crate::plan::{Count, Directory, IntegerSum};
 use crate::scan::{self, Wanted};
 use crate::tests::work::ZONES;
 use std::sync::atomic::AtomicI64;
@@ -669,6 +669,41 @@ fn advance(worker: &mut scan::Worker) -> VortexResult<Progress> {
         }
     }
     panic!("refused work spun")
+}
+
+#[test]
+fn metadata_counts_consider_only_live_rows_in_directory_slots() {
+    for second in [Count::new(3), Count::unknown(Directory::STRIDE)] {
+        let dtype = DType::Struct(StructFields::empty(), NonNullable);
+        let file = Arc::new(Plan::group(3, dtype.clone(), Children::resident(vec![])).unwrap());
+        let plan = Directory::lazy(dtype, 2, move |i| {
+            assert_eq!(second.exact(), None, "opened a counted directory");
+            if i == 0 {
+                return Cell::read(Vec::<Span>::new(), |_| panic!("read a counted footer"));
+            }
+            Cell::ready(file.clone())
+        })
+        .with_counts(vec![Count::new(3).deleting(1, 1), second])
+        .unwrap();
+        let query = Query {
+            rows: None,
+            filter: None,
+            ordered: false,
+            wanted: Wanted::All,
+            emit: Emit::scalar_aggregate(vec![AggRequest::row_count()]),
+        };
+        let config = Config::new(crate::session::new_scan_session());
+        let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
+        let mut worker = scan.worker();
+        loop {
+            match advance(&mut worker).unwrap() {
+                Progress::Output(_) => {}
+                Progress::Done => break,
+                _ => panic!("count needed a read"),
+            }
+        }
+        assert_eq!(scan.stats().rows_considered, 5);
+    }
 }
 
 #[test]

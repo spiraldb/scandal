@@ -702,6 +702,7 @@ fn stored_float_sums_require_reassociation() {
             false,
         ),
     ] {
+        common::audit(open, &file, &batch, &session, 0);
         let run = |relaxed| {
             let plan = common::load(&mut Rng(9), open, &file, &session).unwrap();
             let mut request =
