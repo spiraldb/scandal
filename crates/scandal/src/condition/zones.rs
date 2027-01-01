@@ -15,7 +15,7 @@ use crate::kernel::output;
 use crate::operator::scan::ColumnFacts;
 use vortex_array::arrays::{ExtensionArray, PrimitiveArray, extension::ExtensionArrayExt};
 use vortex_array::builders::builder_with_capacity_in;
-use vortex_array::dtype::DType;
+use vortex_array::dtype::{DType, PType};
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, match_each_float_ptype};
 use vortex_error::{VortexResult, vortex_ensure};
@@ -32,6 +32,7 @@ pub struct ZoneTable {
     min_exact: Mask,
     max_exact: Mask,
     sum: Option<ArrayRef>,
+    sum_skips_nans: bool,
     distinct_count: Option<Arc<[Option<u64>]>>,
     /// Estimated non-null domain, for planning only.
     estimated_distinct: Option<Arc<[Option<u64>]>>,
@@ -61,6 +62,8 @@ pub struct ZoneColumns {
     pub max_exact: Option<Mask>,
     /// Exact sums only. Null for overflow, rounding or unavailable values.
     pub sum: Option<ArrayRef>,
+    /// Whether the stored floating-point sum excludes NaNs.
+    pub sum_skips_nans: bool,
     pub distinct_count: Option<ArrayRef>,
     /// Estimated non-null domain, for planning only.
     pub estimated_distinct: Option<ArrayRef>,
@@ -78,6 +81,8 @@ pub struct Zone {
     pub max_exact: bool,
     /// Exact sum in its accumulator type, never rounded or wrapped.
     pub sum: Option<Scalar>,
+    /// Whether the stored floating-point sum excludes NaNs.
+    pub sum_skips_nans: bool,
     pub distinct_count: Option<u64>,
     /// Estimated non-null domain, for planning only.
     pub estimated_distinct: Option<u64>,
@@ -249,6 +254,7 @@ impl ZoneTable {
             min,
             upper: max.map(InclusiveUpper),
             sum: bound(&self.sum)?,
+            sum_skips_nans: self.sum_skips_nans,
             distinct_count: self.distinct_count.as_ref().and_then(|c| c[i]),
             estimated_distinct: self.estimated_distinct.as_ref().and_then(|c| c[i]),
             null_count: self.null_count.as_ref().and_then(|c| c[i]),
@@ -283,6 +289,7 @@ impl ZoneTable {
             min_exact,
             max_exact,
             sum,
+            sum_skips_nans,
             distinct_count,
             estimated_distinct,
         } = columns;
@@ -327,7 +334,9 @@ impl ZoneTable {
                 (DType::Primitive(p, _), DType::Decimal(total, _)) => {
                     p.is_int() && total.scale() == 0
                 }
-                (DType::Primitive(p, _), DType::Primitive(q, _)) => p.is_int() && q.is_int(),
+                (DType::Primitive(p, _), DType::Primitive(q, _)) => {
+                    p.is_int() && q.is_int() || p.is_float() && *q == PType::F64
+                }
                 (DType::Bool(_), DType::Primitive(q, _)) => q.is_int(),
                 _ => false,
             };
@@ -370,6 +379,7 @@ impl ZoneTable {
             min_exact,
             max_exact,
             sum,
+            sum_skips_nans,
             distinct_count,
             estimated_distinct,
         })
@@ -393,6 +403,7 @@ impl ZoneTable {
             min_exact: self.min_exact.slice(i..i + 1),
             max_exact: self.max_exact.slice(i..i + 1),
             sum: self.sum.as_ref().map(slice).transpose()?,
+            sum_skips_nans: self.sum_skips_nans,
             null_count: self.null_count.as_ref().map(count),
             nan_count: self.nan_count.as_ref().map(count),
             distinct_count: self.distinct_count.as_ref().map(count),
@@ -426,6 +437,12 @@ impl ZoneTable {
         let counts = |get: fn(&Zone) -> Option<u64>| {
             output::nullable(ctx.allocator(), zones.iter().map(get)).into_array()
         };
+        let mut policies = zones.iter().filter(|z| z.sum.is_some()).map(|z| z.sum_skips_nans);
+        let sum_skips_nans = policies.next().unwrap_or_default();
+        vortex_ensure!(
+            policies.all(|skip| skip == sum_skips_nans),
+            "inconsistent sum NaN policies"
+        );
         let mut sums = zones.iter().filter_map(|z| z.sum.as_ref());
         let sum = if let Some(first) = sums.next() {
             let ty = first.dtype().as_nullable();
@@ -455,6 +472,7 @@ impl ZoneTable {
                 .any(|z| z.distinct_count.is_some())
                 .then(|| counts(|z| z.distinct_count)),
             sum,
+            sum_skips_nans,
         };
         Self::try_new(dtype, row_ends, columns, ctx)
     }

@@ -116,6 +116,9 @@ impl Zone {
             }
             Reduction::Wrapping => self.integer_sum(req, SumWidth::Wrapping, rows, nulls),
             Reduction::Sum(SumKind::Wide) => self.integer_sum(req, SumWidth::Wide, rows, nulls),
+            Reduction::Sum(kind) if req.allows_float_reassociation() => {
+                self.float_sum(req, kind, rows, nulls)
+            }
             Reduction::Sum(SumKind::Mean { .. }) => None,
             Reduction::Other => self.constant_partial(req, dt, rows, ctx),
             Reduction::Sum(kind) => {
@@ -186,6 +189,50 @@ impl Zone {
             || self.attained(false, rows).is_some()
             || self.attained(true, rows).is_some()
             || sum.is_zero() == Some(false)
+    }
+
+    fn float_sum(
+        &self,
+        req: &AggRequest,
+        kind: SumKind,
+        rows: u64,
+        nulls: Option<u64>,
+    ) -> Option<Scalar> {
+        if rows == 0 || nulls == Some(rows) {
+            return req.func().accumulator(&req.input_dtype()).ok()?.flush().ok();
+        }
+        let skip = match kind {
+            SumKind::Legacy => req.func().as_opt::<Sum>()?.skip_nans,
+            SumKind::Nullable { skip_nans }
+            | SumKind::SumV2 { skip_nans }
+            | SumKind::Mean { skip_nans, .. } => skip_nans,
+            SumKind::Wide => return None,
+        };
+        let stored = self.sum.as_ref()?;
+        if stored.is_null() || !matches!(stored.dtype(), DType::Primitive(PType::F64, _)) {
+            return None;
+        }
+        let sum = if skip == self.sum_skips_nans || self.nan_count == Some(0) {
+            stored.clone().into_nullable()
+        } else if !skip && self.nan_count? > 0 {
+            Scalar::primitive(f64::NAN, Nullable)
+        } else {
+            return None;
+        };
+        match kind {
+            SumKind::Legacy => Some(sum),
+            SumKind::Mean { skip_count_nans, .. } => {
+                let mut count = rows.checked_sub(nulls?)?;
+                if skip_count_nans {
+                    count = count.checked_sub(self.nan_count?)?;
+                }
+                Some(Scalar::struct_(req.partial_dtype()?, vec![sum, count.into()]))
+            }
+            _ if !self.witness(rows, nulls, &sum) && self.nan_count.unwrap_or(0) == 0 => None,
+            SumKind::Nullable { .. } => Some(sum),
+            SumKind::SumV2 { .. } => SumV2::partial_from_sum(sum, false).ok(),
+            SumKind::Wide => None,
+        }
     }
 
     fn integer_sum(
