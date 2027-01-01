@@ -21,8 +21,8 @@ extern "C" fn ibq_field(
         if index >= fields.nfields() {
             return Ok(0);
         }
-        let field = &fields.names()[index];
-        *name = field.as_bytes().as_ptr();
+        let field: &str = fields.names()[index].as_ref();
+        *name = field.as_ptr();
         *len = field.len();
         let dtype = fields
             .field_by_index(index)
