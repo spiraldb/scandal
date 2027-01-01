@@ -156,7 +156,7 @@ enum CellInner<T> {
     Read {
         inputs: Vec<Need>,
         parse: Parse<T>,
-        share: bool,
+        indexed: Option<u32>,
         key: Option<Box<(u32, crate::values::Recipe)>>,
     },
 }
@@ -228,7 +228,7 @@ impl<T: Send + Sync + 'static> Cell<T> {
         Self(Arc::new(CellInner::Read {
             inputs,
             parse: Box::new(parse),
-            share: false,
+            indexed: None,
             key: None,
         }))
     }
@@ -400,7 +400,7 @@ mod sealed {
 /// The engine's view of a cell. There are no others than [`Cell`].
 pub trait AnyCell: sealed::Sealed + Any + Send + Sync {
     fn recipe(&self) -> Option<(u32, &crate::values::Recipe)>;
-    fn requests(&self) -> (&[Need], bool);
+    fn requests(&self) -> (&[Need], Option<u32>);
     fn inputs(&self) -> &[Need] {
         self.requests().0
     }
@@ -422,10 +422,12 @@ impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
             _ => None,
         }
     }
-    fn requests(&self) -> (&[Need], bool) {
+    fn requests(&self) -> (&[Need], Option<u32>) {
         match self {
-            Self::Ready(_) | Self::Derived(..) => (&[], false),
-            Self::Read { inputs, share, .. } => (inputs, *share),
+            Self::Ready(_) | Self::Derived(..) => (&[], None),
+            Self::Read {
+                inputs, indexed, ..
+            } => (inputs, *indexed),
         }
     }
     fn ready(&self) -> Option<Value> {

@@ -264,7 +264,10 @@ impl<'a, W> Arrived<'a, W> {
     ) -> VortexResult<Option<plan::Value>> {
         // Validate even a resident dependency before accepting a hit.
         if let Some(id) = object
-            && let Some((other, _)) = cell.recipe()
+            && let Some(other) = cell
+                .recipe()
+                .map(|(id, _)| id)
+                .or_else(|| cell.requests().1)
         {
             vortex_ensure!(id == other, "indexed read outside its file");
         }
@@ -292,12 +295,8 @@ impl<'a, W> Arrived<'a, W> {
             let mut args = SmallVec::new();
             let cache_key = owner.key(cell);
             let cache = owner.store.as_ref().zip(cache_key.as_ref());
-            let (inputs, is_index) = cell.requests();
-            let object = if is_index {
-                Some(cell.recipe().expect("indexed file").0)
-            } else {
-                object
-            };
+            let (inputs, indexed) = cell.requests();
+            let object = indexed.or(object);
             let mut needs = Cow::Borrowed(inputs);
             let mut reuse_inputs = if cell.recipe().is_some() {
                 Reuse::Parsed {
@@ -360,13 +359,13 @@ impl<'a, W> Arrived<'a, W> {
                     {
                         let estimate = link.estimate();
                         let remake = estimate.cost_ns(bytes as f64, trips, 0, cpu as f64);
-                        let shared_wait = (bytes == 0 && !is_index)
+                        let shared_wait = (bytes == 0 && indexed.is_none())
                             .then(|| link.gap(link.flying().saturating_add(1)));
                         store.insert(key.clone(), value.clone(), weight, remake, shared_wait);
                     }
                     return Ok(Some(value.clone()));
                 }
-                if is_index {
+                if indexed.is_some() && !args.is_empty() {
                     let Input::Value(file) = &args[1] else {
                         unreachable!()
                     };

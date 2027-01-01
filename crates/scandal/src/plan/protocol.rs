@@ -1,11 +1,12 @@
 //! Auxiliary files whose interpretation is defined by a table protocol.
-use super::{Cell, FileFormat, Plan, Span};
-use super::{CellInner, Handles, Step};
+use super::{
+    Cell, CellInner, FileFormat, Handles, Need, Plan, Requests, Span, Step, erase, sealed,
+};
 use crate::values::Recipe;
 use std::any::Any;
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use vortex_array::memory::MemorySessionExt;
 use vortex_error::VortexResult;
 use vortex_session::{SessionExt, SessionVar, VortexSession};
@@ -52,12 +53,17 @@ impl SessionVar for Protocol {
     }
 }
 
-/// An auxiliary file with a protocol-defined interpretation. The reader
-/// uses standard plugins and the host allocator.
-pub struct Indexed<I> {
+struct Binding<I> {
     index: Cell<I>,
     file: Cell<Arc<Plan>>,
     session: VortexSession,
+}
+type Open<I> = Box<dyn FnOnce() -> Binding<I> + Send + Sync>;
+
+/// An auxiliary file with a protocol-defined interpretation. Open the
+/// reader only when the index or a missing selection needs it.
+pub struct Indexed<I> {
+    binding: Arc<LazyLock<Binding<I>, Open<I>>>,
     object: u32,
     recipe: Recipe,
 }
@@ -72,23 +78,29 @@ impl<I: Send + Sync + 'static> Indexed<I> {
     ) -> Self
     where
         O: Ord + Hash + Send + Sync + 'static,
-        F: Fn(Cell<Arc<Plan>>, &O, &VortexSession) -> Cell<I> + 'static,
+        F: Fn(Cell<Arc<Plan>>, &O, &VortexSession) -> Cell<I> + Send + Sync + 'static,
     {
         const { assert!(size_of::<F>() == 0, "pass captured state as keyed options") }
         let opts = Arc::new((Reader(Arc::downgrade(&reader)), span.object, options));
         let recipe = Recipe::new::<F, I, _>(span.offset..span.offset + u64::from(span.len), &opts);
-        let session = host
-            .get_or_insert_with(|| {
-                Protocol(crate::session::new_scan_session().with_allocator(host.allocator()))
-            })
-            .0
-            .clone();
-        let file = reader.open(span, &session);
-        let index = project(file.clone(), &opts.2, &session);
+        let host = host.clone();
+        let open: Open<I> = Box::new(move || {
+            let session = host
+                .get_or_insert_with(|| {
+                    Protocol(crate::session::new_scan_session().with_allocator(host.allocator()))
+                })
+                .0
+                .clone();
+            let file = reader.open(span, &session);
+            let index = project(file.clone(), &opts.2, &session);
+            Binding {
+                index,
+                file,
+                session,
+            }
+        });
         Self {
-            index,
-            file,
-            session,
+            binding: Arc::new(LazyLock::new(open)),
             object: span.object,
             recipe,
         }
@@ -107,21 +119,38 @@ impl<I: Send + Sync + 'static> Indexed<I> {
         const { assert!(size_of::<F>() == 0, "pass captured state as keyed options") }
         let opts = Arc::new((self.recipe.clone(), options));
         let recipe = Recipe::new::<F, T, _>(0..self.recipe.end(), &opts);
-        let ctx = self.session.clone();
-        let mut index = Cell::read(
-            (
-                self.index.clone(),
-                (self.file.clone(), Vec::<Cell<P>>::new()),
-            ),
-            move |(index, (_, pages))| parse(&index, &opts.1, pages, &ctx),
-        );
-        if let Some(CellInner::Read { share, .. }) = Arc::get_mut(&mut index.0) {
-            *share = true;
-        }
-        index.with_recipe(self.object, recipe)
+        let binding = self.binding.clone();
+        let index = Cell::recipe(Vec::new(), move |inputs, _| {
+            type Args<I, P> = (Cell<I>, (Cell<Arc<Plan>>, Vec<Cell<P>>));
+            if inputs.0.is_empty() {
+                return Ok(Step::More(vec![
+                    Need::Value(binding.index.erase()),
+                    Need::Value(binding.file.erase()),
+                ]));
+            }
+            let (index, (_, pages)) = Args::<I, P>::bind(inputs.0, 0, &(), sealed::Key);
+            erase::<_, Args<I, P>>(
+                parse(&index, &opts.1, pages, &binding.session)?,
+                inputs.0.len(),
+                0,
+            )
+        });
+        self.restrict(index).with_recipe(self.object, recipe)
     }
 
-    pub fn cell(&self) -> Cell<I> {
-        self.index.clone()
+    /// The index can also be inspected before choosing a selection. Apply
+    /// the same file restriction when this path populates the local slot.
+    pub fn cell(&self) -> Cell<Arc<I>> {
+        self.restrict(Cell::read(self.binding.index.clone(), |index| {
+            Ok(Step::Ready(index, 0))
+        }))
+    }
+
+    fn restrict<T>(&self, mut cell: Cell<T>) -> Cell<T> {
+        let Some(CellInner::Read { indexed, .. }) = Arc::get_mut(&mut cell.0) else {
+            unreachable!("new read")
+        };
+        *indexed = Some(self.object);
+        cell
     }
 }
