@@ -8,7 +8,7 @@
 +    fn sc_cancel(h: u64) = "ibsc_cancel"
 +    fn sc_stats(h: u64, mut counts: [u64]) = "ibsc_stats"
 +    fn sc_open(session: u64, path: [u8]) -> u64 = "ibsc_open"
-+    fn sc_listing(session: u64) -> u64 = "ibsc_listing"
++    fn sc_listing(session: u64, capacity: u64) -> u64 = "ibsc_listing"
 +    fn sc_add(h: u64, path: [u8]) -> i32 = "ibsc_add"
 +    fn sc_finish(h: u64) -> i32 = "ibsc_finish"
 +    fn sc_field(h: u64, index: u64, mut name: [u8]) -> i32 = "ibsc_field"
@@ -679,7 +679,7 @@
 -    if given.len() > 0 { return open_given_parquet(call_path(at, view), patterns, given, o, asked, seen, at, pool, mut out, ld)? }
 +    if given.len() > 0 { fail wrong("ScanDAL reads the schema from the file") }
      open_set(call_path(at, view), patterns, o, asked, seen, mentioned, pool, mut sets, mut out, ld)?
-@@ -421,7 +415,11 @@
+@@ -421,7 +415,10 @@
      }
 -    let files: Vec<scan.PlainFile> = scan.find_files(patterns, ".parquet", o.allow_empty, pool, seen) catch { e => fail file_error(e) }
 +    if o != (FileOptions {}) || asked.number || asked.group { fail wrong("ScanDAL requires default file options") }
@@ -689,8 +689,7 @@
 -    let table_at: u64 = open_set_files(path, place, files, o, asked, mentioned, pool, mut out, .None)?
 -    sets.push(FileSet { patterns: patterns.clone(), options: o.clone(), table: table_at })
 +    let (fields, sample): (Vec<tabular.Field>, u64) = scan.scandal_schema(files[0].name) catch { e => fail file_error(e) }
-+    let entries: Vec<tabular.Entry> = [f.entry_as("scandal", []) for f in files]
-+    for entry in mut entries { entry.one_group = false; entry.scandal_estimate = sample }
++    let entries: Vec<tabular.Entry> = [scan.scandal_relation(files, sample)]
 +    let t: tabular.Table = scan.plain_table(std.text.join(patterns, ", "), fields, [], [], true)
 +    sets.push(FileSet { patterns: patterns.clone(), options: o.clone(), table: out.len() })
 +    out.push(TableInfo { path: path.clone(), table: move t, files: move entries, origin: .AdminOnly { what: "reading files or URLs" } })
@@ -703,15 +702,23 @@
      Parquet
 --- a/pkg/scan/table.blood
 +++ b/pkg/scan/table.blood
-@@ -2106,2 +2106,3 @@
+@@ -735,2 +735,5 @@
+     spec.blind = !opt.takes(.Skip)
++    if known is .Some(es) && es.len() == 1 && es[0].format == "scandal" {
++        return Bare.of(scandal_plan(es[0], move spec, opt))
++    }
+     let .Some(snap) = t.snapshot else { return Bare.of(plan_bound([], move spec, opt)) }
+@@ -2106,2 +2109,3 @@
  pub fn format_of(name: str) -> Option<Format> {
 +    if name == "scandal" { return .Some(.Scandal) }
      if name == "parquet" { return .Some(.Parquet) }
 --- a/pkg/tabular/files.blood
 +++ b/pkg/tabular/files.blood
-@@ -66,2 +66,4 @@
+@@ -66,2 +66,6 @@
  pub struct Entry {
-+    /// First file sample for costing only. Never sets counted or rows.
++    /// Opaque to the planner. Only scan resolves these pinned names.
++    pub scandal_manifest: Vec<str> = [],
++    /// Relation estimate for costing only. Never sets counted or rows.
 +    pub scandal_estimate: u64 = 0,
      pub content: Content,
 --- a/pkg/engine/stats.blood
@@ -719,13 +726,19 @@
 @@ -500,2 +500,6 @@
  priv fn file_stats(t: tabular.Table, move files: Vec<tabular.Entry>, w: Wants, told: Telling, pool: objstore.Pool) -> TableStats needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
 +    if files.len() > 0 && files[0].format == "scandal" {
-+        let rows: f64 = files.len().to_f64() * std.num.max(files[0].scandal_estimate, 1).to_f64()
++        let rows: f64 = std.num.max(files[0].scandal_estimate, 1).to_f64()
 +        return TableStats { rows: rows, files: move files }
 +    }
      // Row offsets take the row counts of every file.
 @@ -525 +529 @@
 -priv fn rows_in(st: TableStats, f: tabular.Entry) -> f64 { if !f.counted { if scan.rows_guessed(f) is .Some(n) { n.to_f64() } else { f.size.to_f64() * st.density } } else { f.rows.to_f64() } }
 +priv fn rows_in(st: TableStats, f: tabular.Entry) -> f64 { if f.format == "scandal" { return std.num.max(f.scandal_estimate, 1).to_f64() }; if !f.counted { if scan.rows_guessed(f) is .Some(n) { n.to_f64() } else { f.size.to_f64() * st.density } } else { f.rows.to_f64() } }
+@@ -591,2 +595,5 @@
+     let st: view TableStats = r.stats[d.table]
++    if st.files.len() == 1 && st.files[0].format == "scandal" {
++        return .Listed { table: t.to_owned(), files: st.files.clone(), seen: 1 }
++    }
+     if d.spec.counts() {
 --- a/pkg/exec/program.blood
 +++ b/pkg/exec/program.blood
 @@ -2168 +2168 @@

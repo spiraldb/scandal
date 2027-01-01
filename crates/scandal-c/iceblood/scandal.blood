@@ -129,7 +129,7 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     if spec.only_groups is .Some(_) { fail unsupported(f.url, "ScanDAL: spec.only_groups") }
     if spec.parted is .Some(_) { fail unsupported(f.url, "ScanDAL: spec.parted") }
     let files: u64 = if i == 0 && scandal_listing(plan) { plan.files.len() } else { 1 }
-    let h: u64 = if files > 1 { objstore.ScanDAL.sc_listing(session) } else {
+    let h: u64 = if files > 1 { objstore.ScanDAL.sc_listing(session, pool.cfg.max_conns) } else {
         objstore.ScanDAL.sc_open(session, if plan.src[i].local { plan.src[i].at } else { objstore.plain_url(f.url) })
     }
     if h == 0 { fail bad_table(f.url, "ScanDAL open failed") }
@@ -451,12 +451,31 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     if done { pool.crew.wake_all() }
 }
 
+/// The planner sees a single uncounted relation even for a multi-file scan.
+pub fn scandal_relation(files: Vec<PlainFile>, sample: u64) -> tabular.Entry {
+    let entry: tabular.Entry = files[0].entry_as("scandal", [])
+    entry.one_group = false
+    entry.scandal_estimate = std.u64.saturating_mul(std.num.max(sample, 1), files.len())
+    entry.scandal_manifest = [f.url.clone() for f in files]
+    entry
+}
+
+/// Resolve physical work only after binding. Pinned URLs distinguish repeated
+/// paths and let plan_bound recover the original file numbers for late reads.
+priv fn scandal_plan(entry: tabular.Entry, move spec: ScanSpec, opt: ScanOptions) -> Plan {
+    let files: Vec<DataFile> = [DataFile { url: url.clone(), size: 0, format: .Scandal,
+        same: [false for _ in spec.columns] } for url in entry.scandal_manifest]
+    plan_bound(move files, move spec, opt)
+}
+
 /// Enumerate names only. Even local globs leave metadata to ScanDAL.
 pub fn scandal_files(patterns: Vec<str>, pool: objstore.Pool) -> Vec<PlainFile>
     needs { std.sys.Fs, objstore.Host } fails { ScanError }
 {
     let files: Vec<PlainFile> = []
     for path in patterns {
+        if path.len() == 0 || path.contains("\0") { fail bad_table(path, "Invalid ScanDAL path") }
+        if !objstore.is_local(path) && !path.starts_with("s3://") { fail unsupported(path, "ScanDAL storage") }
         if objstore.has_pattern(path) {
             let before: u64 = files.len()
             add_matches(path, pool, mut files)?
