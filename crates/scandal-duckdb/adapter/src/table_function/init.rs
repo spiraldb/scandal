@@ -141,7 +141,7 @@ pub(crate) fn accepts_parallel(request: &AggRequest) -> bool {
         || (request.func().is::<SumV2>() && request.input_dtype().is_boolean())
 }
 
-fn bind_aggregates(bind_data: &BindState) -> VortexResult<Emit> {
+pub(super) fn bind_aggregates(bind_data: &BindState) -> VortexResult<Emit> {
     if let Some(grouped) = bind_data.grouped_agg() {
         let keys = grouped
             .keys

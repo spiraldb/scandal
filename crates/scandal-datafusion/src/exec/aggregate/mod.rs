@@ -1,5 +1,7 @@
 //! Bind scalar and grouped measures and convert scalar states for DataFusion.
 mod distinct;
+#[cfg(test)]
+mod tests;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;

@@ -316,6 +316,12 @@ fn unordered_double_reductions_match_duckdb() -> VortexResult<()> {
     }
     check("FSUM(val)", false)?;
     check("FAVG(val)", false)?;
+    assert_same(
+        &conn,
+        &source,
+        "SELECT id % 2 AS k, SUM(with_nan), AVG(with_inf), SUM(missing), AVG(val)
+         FROM {t} GROUP BY k ORDER BY k",
+    )?;
 
     conn.query("DELETE FROM native")?;
     conn.query(&format!(
