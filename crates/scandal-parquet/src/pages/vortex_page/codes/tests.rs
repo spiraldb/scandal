@@ -69,18 +69,18 @@ fn narrow_cast_matches_decoded_codes_without_unpacking() -> VortexResult<()> {
     for (target, bytes, nullability) in [
         (
             PType::U8,
-            &[8u8, 4, 255, 6, 7][..],
+            &[8u8, 4, 255, 66, 7, 4, 1][..],
             Nullability::NonNullable,
         ),
         (
             PType::U16,
-            &[16, 4, 255, 255, 6, 0, 1][..],
+            &[16, 4, 255, 255, 66, 0, 1, 4, 1, 0][..],
             Nullability::Nullable,
         ),
     ] {
         let pages = vec![
             PageValues::required(Bytes::from_static(&[0]), 3),
-            PageValues::required(Bytes::copy_from_slice(bytes), 5),
+            PageValues::required(Bytes::copy_from_slice(bytes), 37),
         ];
         let dtype = DType::Primitive(PType::U32, nullability);
         let array = CodePages::array(pages, &dtype, ctx.allocator())?;
