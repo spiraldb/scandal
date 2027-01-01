@@ -384,10 +384,13 @@ impl HybridRleDecoder {
         value: T,
         n: usize,
     ) -> &mut [MaybeUninit<T>] {
-        // One vector store for short runs. Subsequent runs overwrite extra lanes.
+        // Explicit writes keep the fixed-width store inline where slice fill
+        // can call out to SpecFill. Later runs overwrite any extra lanes.
         let lanes = 32 / size_of::<T>();
         if n <= lanes && output.len() >= lanes {
-            output[..lanes].fill(MaybeUninit::new(value));
+            for slot in &mut output[..lanes] {
+                slot.write(value);
+            }
         } else {
             output[..n].fill(MaybeUninit::new(value));
         }
