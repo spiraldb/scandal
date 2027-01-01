@@ -1,8 +1,8 @@
 use super::Values;
 use super::dictionary::scandal_iceblood_codes;
 use crate::vectors::{
-    Column, ibq_vectors, owned, scandal_batch, scandal_iceblood_column, scandal_iceblood_release,
-    scandal_iceblood_vectors_export,
+    Column, ibq_copy, ibq_vectors, owned, scandal_batch, scandal_iceblood_column,
+    scandal_iceblood_release, scandal_iceblood_vectors_export,
 };
 use allocator_api2::alloc::{AllocError, Allocator, Global};
 use scandal::{kernel::RowSet, scan::Batch};
@@ -62,12 +62,15 @@ fn nullable_dictionary_falls_back_to_flat_bytes_with_distinct_empty_values() {
     let input = StructArray::from_fields(&[("text", dict)])
         .unwrap()
         .into_array();
-    let out = super::batch::<false>(input, 1, true, None, &mut ctx).unwrap();
-    let Values::NullableBytes(bytes, offsets) = &out[0] else {
-        panic!()
-    };
-    assert_eq!(bytes.as_slice(), b"abc");
-    assert_eq!(offsets.as_slice(), &[0, 3, 3, 3, 3, 0b0101]);
+    let packed = super::batch::<false>(input.clone(), 1, true, None, &mut ctx).unwrap();
+    let direct = super::batch::<true>(input, 1, true, None, &mut ctx).unwrap();
+    for out in [packed, direct] {
+        let Values::NullableBytes(bytes, offsets) = &out[0] else {
+            panic!()
+        };
+        assert_eq!(bytes.as_slice(), b"abc");
+        assert_eq!(offsets.as_slice(), &[0, 3, 3, 3, 3, 0b0101]);
+    }
 }
 
 #[test]
@@ -333,5 +336,76 @@ fn physical_and_negated_booleans_share_integer_validity() {
         };
         assert_eq!(valid.as_slice(), &[0b101]);
         assert_eq!([data[0], data[2]], expected);
+    }
+}
+
+#[test]
+fn private_text_slices_and_whole_dictionary_match_packed_export() {
+    let entries = VarBinViewArray::from_iter_nullable_bin([
+        Some(&b"discard"[..]),
+        Some(b""),
+        Some(b"outside inline storage"),
+        Some(b"\0\xff"),
+        Some(b""),
+        Some(b"discard"),
+    ])
+    .into_array()
+    .slice(1..5)
+    .unwrap();
+    let codes = PrimitiveArray::from_iter([2u8, 0, 1, 2, 3, 0]);
+    let dict = DictArray::try_new(codes.into_array(), entries.clone())
+        .unwrap()
+        .into_array();
+    for (input, kind) in [(entries, 2), (dict, 3)] {
+        let array = StructArray::from_fields(&[("text", input)])
+            .unwrap()
+            .into_array();
+        let batch = || {
+            owned(scandal_batch {
+                session: scandal::session::new_scan_session(),
+                batch: Batch::new(0, RowSet::empty(), array.clone()),
+            })
+        };
+        // SAFETY: both handles own their batches until release. Each copy has
+        // a disjoint destination bounded by the matching public offsets.
+        unsafe {
+            let public = scandal_iceblood_vectors_export(batch(), 1, true, null_mut());
+            let private = ibq_vectors(None, batch(), 1, true, null_mut());
+            assert!(!public.is_null() && !private.is_null());
+            let mut packed = Column::default();
+            let mut direct = Column::default();
+            assert!(scandal_iceblood_column(public, 0, &mut packed, null_mut()));
+            assert!(scandal_iceblood_column(private, 0, &mut direct, null_mut()));
+            assert_eq!((packed.kind, direct.kind), (kind, kind));
+            assert!(direct.values.is_null());
+            assert_eq!(packed.bytes, direct.bytes);
+            let offsets = std::slice::from_raw_parts(packed.offsets, 5);
+            assert_eq!(offsets, std::slice::from_raw_parts(direct.offsets, 5));
+            let bytes = std::slice::from_raw_parts(packed.values, packed.bytes as usize);
+            for start in 0..4 {
+                for end in start + 1..=4 {
+                    if kind == 3 && (start != 0 || end != 4) {
+                        continue;
+                    }
+                    let expected = &bytes[offsets[start] as usize..offsets[end] as usize];
+                    let mut out = vec![0xaa; expected.len() + 2];
+                    // The first host slice requests the entire dictionary even for one row.
+                    let n = if kind == 3 { 1 } else { end - start };
+                    assert!(ibq_copy(
+                        private,
+                        0,
+                        start,
+                        n,
+                        out.as_mut_ptr().add(1),
+                        expected.len(),
+                        null_mut()
+                    ));
+                    assert_eq!(&out[1..out.len() - 1], expected);
+                    assert_eq!((out[0], out[out.len() - 1]), (0xaa, 0xaa));
+                }
+            }
+            scandal_iceblood_release(private);
+            scandal_iceblood_release(public);
+        }
     }
 }
