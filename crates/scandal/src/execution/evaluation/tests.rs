@@ -215,7 +215,7 @@ impl Codec for Joined {
     }
     fn decode(&self, run: Run<'_, u32>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         assert!(self.codes || !run.prefer_encoded());
-        assert!(!self.require_encoded || run.prefer_encoded());
+        assert!(!self.require_encoded || (run.prefer_encoded() && run.all_selected()));
         let rows = run.iter().flat_map(|p| {
             let from = u64::from(*p.opened);
             (from + p.rows.start..from + p.rows.end)
@@ -274,14 +274,27 @@ fn histogram_request_keeps_plain_whole_leaves_eager() {
 fn unary_filter_requests_encoded_codes_through_concat() -> VortexResult<()> {
     let session = crate::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
-    // Choose dictionary leaves with whole cuts and split at row three.
-    let mut offsets = 0..;
-    let mut pick = |n| match n {
-        2 => 0,
-        6 => 3,
-        _ => offsets.next().unwrap(),
-    };
-    let column = joined(&[7, 9, 8, 9, 7, 8], &mut pick, true)?;
+    // Select one complete code page inside a two-page dictionary.
+    let codec = Arc::new(Joined {
+        require_encoded: true,
+        values: vec![0, 0, 0, 2, 0, 1],
+        codes: true,
+        whole: true,
+    });
+    let parts = [0, 3]
+        .into_iter()
+        .map(|start| {
+            let span = Span {
+                object: 0,
+                offset: u64::from(start),
+                len: 1,
+            };
+            Arc::new(ColumnPlan::leaf(3, codec.leaf(start, span)))
+        })
+        .collect();
+    let codes = ColumnPlan::concat(codec.dtype(), parts)?;
+    let entries = ColumnPlan::resident(PrimitiveArray::from_iter([7i64, 8, 9]).into_array());
+    let column = ColumnPlan::dict(Arc::new(codes), entries)?;
     let root = DType::Struct(
         StructFields::new(["x"].into(), vec![column.dtype().clone()]),
         NonNullable,
@@ -289,7 +302,7 @@ fn unary_filter_requests_encoded_codes_through_concat() -> VortexResult<()> {
     let plan = Plan::group(6, root.clone(), Children::resident(vec![Arc::new(column)]))?;
     let sum = AggRequest::top_field(&root, FieldOrdinal(0), IntegerSum.bind(SumWidth::Wide))?;
     let query = Query {
-        rows: None,
+        rows: Some(RowSet::from_range(3..6)),
         filter: Some(lt(col("x"), lit(9i64)).bind(&root)?),
         emit: Emit::scalar_aggregate(vec![sum]),
         ordered: false,
@@ -305,16 +318,12 @@ fn unary_filter_requests_encoded_codes_through_concat() -> VortexResult<()> {
     while let Poll::Ready(Ok(true)) = poll[0](&|| 0) {}
     drop(poll);
     let state = partial(&finish()[0], 0, &mut ctx)?;
-    assert_eq!(IntegerSum::wide_value(&state)?, Some(30));
+    assert_eq!(IntegerSum::wide_value(&state)?, Some(15));
     Ok(())
 }
 
 /// One page of several leaves, or of several dictionaries over the same entries.
-fn joined(
-    values: &[i64],
-    pick: &mut dyn FnMut(u64) -> u64,
-    require_encoded: bool,
-) -> VortexResult<ColumnPlan> {
+fn joined(values: &[i64], pick: &mut dyn FnMut(u64) -> u64) -> VortexResult<ColumnPlan> {
     let codes = pick(2) == 0;
     let mut table = values.to_vec();
     table.sort_unstable();
@@ -343,7 +352,7 @@ fn joined(
     let n = values.len();
     let spans: [_; 3] = std::array::from_fn(|_| span());
     let codec = Arc::new(Joined {
-        require_encoded,
+        require_encoded: false,
         values,
         codes,
         whole: pick(2) == 0,
@@ -428,11 +437,9 @@ fn shape(
                 Arc::new(entries),
             )
         }
-        8 if n > 0 && number && !dtype.is_nullable() => joined(
-            &values.iter().map(|v| v.unwrap()).collect::<Vec<_>>(),
-            pick,
-            false,
-        ),
+        8 if n > 0 && number && !dtype.is_nullable() => {
+            joined(&values.iter().map(|v| v.unwrap()).collect::<Vec<_>>(), pick)
+        }
         k @ (6 | 7) => {
             let [first, second] = spans;
             let inner = shape(values, dtype, depth - 1, pick);

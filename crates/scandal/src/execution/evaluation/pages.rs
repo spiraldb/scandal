@@ -797,8 +797,7 @@ impl Program {
             && self.query.columns[index].dtype == *plan.dtype()
         {
             wanted.histogram = Some(&histogram);
-        } else if selected.len() == plan.rows() && self.query.columns[index].dtype == *plan.dtype()
-        {
+        } else if self.query.columns[index].dtype == *plan.dtype() {
             wanted.unary_filter = self
                 .query
                 .conditions
