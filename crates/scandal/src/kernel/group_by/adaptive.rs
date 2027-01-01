@@ -267,7 +267,11 @@ pub(super) fn mark_runs(
         return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
     }
     // With no states to reduce, the run heads are the entire partial.
-    if aggs.is_empty() && keys.iter().all(|k| k.is::<Primitive>() && k.dtype().is_int()) {
+    if aggs.is_empty()
+        && keys
+            .iter()
+            .all(|k| k.is::<Primitive>() && k.dtype().is_int())
+    {
         let mask = Mask::from_buffer(starts);
         let fields = keys
             .iter()

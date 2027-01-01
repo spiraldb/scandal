@@ -1,3 +1,4 @@
+use super::super::stream::{SAMPLE, Shape, shape};
 use super::*;
 use crate::plan::NullableSum;
 use vortex_array::arrays::{DecimalArray, VarBinArray};
@@ -471,9 +472,9 @@ fn key_only_runs_match_sliced_nullable_tuples() -> VortexResult<()> {
 #[test]
 fn hashing_runs_requires_enough_recurring_keys() {
     // Each long run occupies one sample stratum.
-    let rows = stream::SAMPLE * 64;
-    let rare = stream::shape(rows, 1, 0, |i| (i / 64) % (stream::SAMPLE - 1));
-    let frequent = stream::shape(rows, 1, 0, |i| (i / 64) % 4);
-    assert!(matches!(rare, stream::Shape::Runs));
-    assert!(matches!(frequent, stream::Shape::RepeatedRuns));
+    let rows = SAMPLE * 64;
+    let rare = shape(rows, 1, 0, |i| (i / 64) % (SAMPLE - 1));
+    let frequent = shape(rows, 1, 0, |i| (i / 64) % 4);
+    assert!(matches!(rare, Shape::Runs));
+    assert!(matches!(frequent, Shape::RepeatedRuns));
 }
