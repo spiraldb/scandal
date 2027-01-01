@@ -119,20 +119,35 @@ pub(super) fn integer(
                     groups.rows.reserve(values.len());
                 }
                 let mut ids = FxHashMap::default();
-                let mut id = 0;
-                for (row, &v) in values.iter().enumerate() {
-                    if row == 0 || values[row - 1] != v {
-                        id = *ids.entry(v).or_insert_with(|| {
-                            let id = groups.first.len() as u32;
-                            groups.first.push(row as u32);
-                            groups.counts.push(0);
-                            id
-                        });
-                    }
-                    groups.counts[id as usize] += 1;
+                let mut row = 0;
+                for run in values.chunk_by(|a, b| a == b) {
+                    let id = *ids.entry(run[0]).or_insert_with(|| {
+                        let id = groups.first.len() as u32;
+                        groups.first.push(row as u32);
+                        groups.counts.push(0);
+                        id
+                    });
+                    row += run.len();
+                    groups.counts[id as usize] += run.len() as u64;
                     if track {
-                        groups.rows.push(id);
+                        groups.rows.resize(row, id);
                     }
+                }
+                if !track && key.is::<Primitive>() {
+                    let representatives = PrimitiveArray::new(
+                        output::buffer(
+                            ctx.allocator(),
+                            groups.first.iter().map(|&i| values[i as usize]),
+                        ),
+                        Validity::from(key.dtype().nullability()),
+                    );
+                    return adaptive::count_partials(
+                        std::iter::once(representatives.into_array()),
+                        groups.counts.iter().copied(),
+                        aggs.len(),
+                        ctx,
+                    )
+                    .map(Some);
                 }
                 let out = groups.aggregate(batch, std::slice::from_ref(key), aggs, ctx)?;
                 return out.map(|out| adaptive::compact(out, 1, ctx)).transpose();
