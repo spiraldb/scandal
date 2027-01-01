@@ -4,6 +4,12 @@ A query engine that aggregates rows after a scan only sees them once they are de
 
 There is a second reason to aggregate in the scan: the values are still compressed there. A sum can multiply the value of a run by its length, and grouping can use the codes of a dictionary without hashing a string per row ([Staying encoded](encoded.md)).
 
+## Shared partial states
+
+The host specifies the input expression, the aggregate and the fields it expects back. At scan open we give each distinct accumulator one slot. For example, DataFusion asks for a count and a sum for `AVG(x)`. If the query also asks for `SUM(x)` and `COUNT(x)` with the same input and arithmetic, four output fields refer to two slots. We keep separate slots when the cast, accumulator type, NaN policy or permission to regroup additions differs.
+
+We also split a Vortex binary aggregate into its two components when the binding supplies them. This lets a stored count satisfy one component while the other consumes encoded values. We assemble the requested fields from the resulting arrays in the host's order, so the host can merge and finalize its own state. For example, DuckDB retains a wide integer sum until it computes the final average.
+
 ## Answering from metadata
 
 Consider `SELECT COUNT(*), MAX(amount) FROM orders WHERE day >= DATE '2026-03-01' AND day < DATE '2026-04-01'` on Parquet files of `orders`. With exact file bounds on non-null `day` and files ordered by date (one straddling each boundary), the [evidence lattice](evidence.md) marks interior March files `in`, outside files `out`, and boundary files `maybe`. The `out` files are skipped. An `in` file with a known row count and exact maximum emits a partial state without reading a data *page* (the smallest piece of a column a format decodes alone). Remaining files contribute surviving rows.
