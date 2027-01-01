@@ -1,4 +1,4 @@
-// Run against an unmodified ClickBench Parquet partition.
+// Run against an unmodified ClickBench Parquet or Vortex partition.
 #include "local.c"
 #include <assert.h>
 
@@ -26,6 +26,33 @@ static size_t mark_once(const uint64_t *positions, size_t count, int64_t place, 
     assert(i < count && !(*seen & (1u << i)));
     *seen |= 1u << i;
     return i;
+}
+
+// Bind the real footer, then check that the host receives microseconds for EventTime.
+static void check_schema(ib_session *session, const char *path) {
+    local *h = ibsc_open(session, path, strlen(path));
+    assert(h);
+    uint8_t name[256];
+    bool user = false, phrase = false, event = false;
+    for (size_t i = 0;; ++i) {
+        int32_t kind = ibsc_field((uintptr_t)h, i, name, sizeof(name));
+        if (!kind) break;
+        assert(kind > 0);
+        if (!strcmp((char *)name, "UserID")) user = kind == 2;
+        if (!strcmp((char *)name, "SearchPhrase")) phrase = kind == 3 || kind == 4;
+        if (!strcmp((char *)name, "EventTime")) event = kind == 9;
+    }
+    assert(user && phrase && event);
+    ibsc_close(h);
+
+    h = ibsc_open(session, path, strlen(path));
+    assert(h && !ibsc_project(h, (const uint8_t *)"EventTime", 9, NULL, 0));
+    int64_t n, value;
+    while ((n = ibsc_next(h, 1)) == -2) {}
+    assert(n == 1 && !ibsc_ints(h, 0, &value, 1));
+    // ClickBench hits are from 2013.
+    assert(value >= INT64_C(1356998400000000) && value < INT64_C(1388534400000000));
+    ibsc_close(h);
 }
 
 int main(int argc, char **argv) {
@@ -69,8 +96,8 @@ int main(int argc, char **argv) {
     scandal_callbacks callbacks = {.clock = tick};
     session->session = scandal_session_new(&allocator, NULL);
     session->host = scandal_host_new(&callbacks, NULL);
-    assert(session->session && session->host);
-    assert(session);
+    assert(session->session && session->host && !ibq_register(session->session));
+    check_schema(session, argv[1]);
     local *h = ibsc_open(session, argv[1], strlen(argv[1]));
     assert(h && !ibsc_project(h, (const uint8_t *)"UserID", 6, NULL, 0));
     assert(!ibsc_project(h, (const uint8_t *)"SearchPhrase", 12, NULL, 0));
