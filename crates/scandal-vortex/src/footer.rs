@@ -1,5 +1,6 @@
 //! Keep positional file statistics in their verified buffer. The upstream
 //! footer constructor otherwise resolves every field type to read them.
+pub(crate) mod binding;
 mod partials;
 use std::sync::{Arc, OnceLock};
 
@@ -113,6 +114,7 @@ pub(super) struct Parsed {
     layouts: ReadContext,
     segments: Arc<[SegmentSpec]>,
     statistics: Option<ByteBuffer>,
+    binding: arc_swap::ArcSwapOption<binding::Binding>,
 }
 
 pub(super) fn read(tail: ByteBuffer, len: u64) -> VortexResult<Step<Parsed, Vec<Span>>> {
@@ -221,13 +223,21 @@ pub(super) fn read(tail: ByteBuffer, len: u64) -> VortexResult<Step<Parsed, Vec<
             layouts,
             segments: segments.into(),
             statistics,
+            binding: Default::default(),
         },
         weight,
     ))
 }
 
+#[cfg(test)]
+thread_local! {
+    static BINDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Parsed {
     pub fn bind(&self, session: &VortexSession) -> VortexResult<(Footer, Option<Columns>)> {
+        #[cfg(test)]
+        BINDS.set(BINDS.get() + 1);
         let dtype = match &self.plain {
             Some(dtype) => dtype.clone(),
             None => DType::from_flatbuffer(self.schema.clone(), session)?,

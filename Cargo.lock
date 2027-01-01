@@ -6872,6 +6872,7 @@ dependencies = [
 name = "scandal-vortex"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "arrow-array 60.2.0",
  "arrow-cast 60.2.0",
  "arrow-row 60.2.0",

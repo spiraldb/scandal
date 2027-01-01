@@ -1,6 +1,9 @@
 use super::*;
 use arrow_array::{ArrayRef, Int32Array, StringArray, StructArray};
 use arrow_schema::Field;
+use scandal::plan::Object;
+use scandal::seam::Load;
+use scandal::values::Store;
 use vortex_arrow::ArrowSessionExt;
 use vortex_buffer::ByteBufferMut;
 use vortex_file::DeserializeStep;
@@ -116,5 +119,69 @@ fn projected_stats_match_the_file_reader() -> VortexResult<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn repeated_scans_bind_once_until_a_registry_changes() -> VortexResult<()> {
+    let session = scandal::session::new_scan_session().with::<RuntimeSession>();
+    vortex_layout::initialize(&session);
+    register_default_encodings(&session);
+    let batch = StructArray::from(vec![(
+        Arc::new(Field::new("x", arrow_schema::DataType::Int32, false)),
+        Arc::new(Int32Array::from(vec![4, 9, 2])) as ArrayRef,
+    )]);
+    let schema = Field::new(
+        "",
+        arrow_schema::DataType::Struct(batch.fields().clone()),
+        false,
+    );
+    let array = session.arrow().from_arrow_array(Arc::new(batch), &schema)?;
+    let mut out = ByteBufferMut::empty();
+    block_on(|handle| async {
+        session
+            .clone()
+            .with_handle(handle)
+            .write_options()
+            .disable_editions()
+            .write(&mut out, array.to_array_stream())
+            .await
+    })?;
+    let bytes = out.freeze();
+    let store = Store::new(1 << 20);
+    let mut reads = 0;
+    let mut scan = || {
+        let plan = crate::open(0, bytes.len() as u64, &session);
+        let opened = Load::new(
+            &plan,
+            &session,
+            &[Object {
+                name: vec![1],
+                revision: vec![1],
+            }],
+        )
+        .with_store(
+            Some(Arc::clone(&store)),
+            scandal::scan::LinkEstimate::LOCAL_DISK,
+            Arc::new(|| 0),
+            Default::default(),
+        )
+        .run(
+            |_| {
+                reads += 1;
+                Ok(bytes.clone())
+            },
+            || unreachable!(),
+        )
+        .unwrap();
+        opened.resident_zones(FieldOrdinal(0), &session).unwrap()
+    };
+    BINDS.set(0);
+    let zones = scan();
+    assert!(Arc::ptr_eq(&zones, &scan()));
+    assert_eq!(BINDS.get(), 1);
+    scandal::session::register_scan_plugins(&session);
+    assert!(!Arc::ptr_eq(&zones, &scan()));
+    assert_eq!((BINDS.get(), reads), (2, 1));
     Ok(())
 }

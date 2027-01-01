@@ -25,7 +25,7 @@ use crate::flat;
 
 /// The whole file as one zone.
 pub(crate) fn file(
-    file: &File,
+    file: &crate::footer::binding::Metadata,
     stats: &vortex_layout::layouts::file_stats::AggregateStats,
     dtype: &DType,
     field: Option<usize>,
@@ -60,7 +60,7 @@ pub(crate) fn file(
         dtype.clone(),
         [file.footer.row_count()].into(),
         &[zone],
-        &mut file.ctx(),
+        &mut ExecutionCtx::new(file.session.clone()),
     )
 }
 

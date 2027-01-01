@@ -140,7 +140,7 @@ pub fn arrow_schema_to_vortex_dtype(
 #[derive(Clone, Debug)]
 pub struct ParquetSchemaMap {
     pub(crate) signed_decimal_bytes: bool,
-    pub(crate) parquet_schema: SchemaDescPtr,
+    parquet_schema: SchemaDescPtr,
     arrow_schema: SchemaRef,
     plain_dtype: Option<OnceLock<VortexResult<DType>>>,
     root_leaf_ranges: Arc<[Range<usize>]>,

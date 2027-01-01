@@ -2,17 +2,13 @@
 
 use std::sync::{Arc, OnceLock};
 
+use crate::footer::binding::{Binding, Metadata};
 use scandal::plan::{Cell, FloatOrder, Order, Plan, SortDirection, SortKey, Span, Step};
 use vortex_array::VortexSessionExecute;
-use vortex_array::aggregate_fn::session::AggregateFnSession;
-use vortex_array::dtype::session::DTypeSession;
-use vortex_array::session::ArraySession;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
-use vortex_file::Footer;
 use vortex_layout::layouts::file_stats::AggregateStats;
 use vortex_layout::segments::SegmentId;
-use vortex_layout::session::LayoutSession;
-use vortex_session::{SessionExt, VortexSession};
+use vortex_session::VortexSession;
 
 use crate::column::Column;
 use crate::stats;
@@ -20,24 +16,16 @@ use crate::stats;
 /// What every part of a file's plan can use without a read.
 pub(crate) struct File {
     object: u32,
-    pub footer: Footer,
-    columns: Option<crate::footer::Columns>,
+    binding: Arc<Binding>,
     pub session: VortexSession,
     len: u64,
 }
 
-// Lazy layout children keep their decoder. Give it only format registries,
-// so sharing the footer cannot retain a host runtime or allocator.
-fn metadata_session(source: &VortexSession) -> VortexSession {
-    let session = VortexSession::empty();
-    session.register((*source.get::<LayoutSession>()).clone());
-    session.register((*source.get::<DTypeSession>()).clone());
-    session.register((*source.get::<ArraySession>()).clone());
-    session.register((*source.get::<AggregateFnSession>()).clone());
-    if source.allows_unknown() {
-        session.allow_unknown();
+impl std::ops::Deref for File {
+    type Target = Metadata;
+    fn deref(&self) -> &Metadata {
+        &self.binding.metadata
     }
-    session
 }
 
 impl File {
@@ -79,7 +67,6 @@ impl File {
             return Ok(plan);
         }
         let count = root.dtype().as_struct_fields().nfields();
-        let zones = OnceLock::new();
         Ok(plan.with_field_zones(move |path| {
             let &[field] = path else {
                 let (values, dtype) =
@@ -103,23 +90,29 @@ impl File {
             {
                 Column::dictionary_entries(file.footer.layout(), field.0, false)?;
             }
-            let slots = zones.get_or_init(|| vec![OnceLock::new(); count]);
+            let slots = file
+                .binding
+                .zones
+                .get_or_init(|| vec![OnceLock::new(); count]);
             Some(
                 slots[field.0]
                     .get_or_init(|| {
-                        let file = Arc::clone(&file);
-                        Cell::derived(move || {
-                            let stats = file
-                                .columns
-                                .as_ref()
-                                .and_then(|c| c.get(field.0, &dtype, &file.session));
-                            stats::file(
-                                &file,
-                                stats.unwrap_or(&AggregateStats::default()),
-                                &dtype,
-                                Some(field.0),
-                            )
-                        })
+                        Cell::derived(
+                            Arc::clone(&file.binding.metadata),
+                            (field, dtype),
+                            |file, (field, dtype)| {
+                                let stats = file
+                                    .columns
+                                    .as_ref()
+                                    .and_then(|c| c.get(field.0, dtype, &file.session));
+                                stats::file(
+                                    file,
+                                    stats.unwrap_or(&AggregateStats::default()),
+                                    dtype,
+                                    Some(field.0),
+                                )
+                            },
+                        )
                     })
                     .clone(),
             )
@@ -137,7 +130,7 @@ pub fn open_tail(tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
     let object = tail.object;
     let len = tail.offset + u64::from(tail.len);
     let session = session.clone();
-    let parsed = Cell::keyed(tail, len, |(tail, mut inputs), &len| {
+    let parsed = Cell::keyed(tail, len, |(tail, mut inputs), &len, _| {
         let prefix = inputs.next();
         let tail: vortex_buffer::ByteBuffer = match prefix {
             Some(head) => [head.as_slice(), tail.as_slice()].concat().into(),
@@ -147,13 +140,12 @@ pub fn open_tail(tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
     });
     Cell::read(parsed, move |parsed| {
         let tail = &parsed.tail;
-        let (footer, columns) = parsed.bind(&metadata_session(&session))?;
+        let binding = parsed.binding(&session)?;
         let file = File {
             object,
             len,
             session: session.clone(),
-            columns,
-            footer,
+            binding,
         };
         let plan = file
             .plan()?
