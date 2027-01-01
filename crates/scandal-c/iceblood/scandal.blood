@@ -15,6 +15,13 @@ priv fn scandal_can_group(spec: ScanSpec) -> bool {
        spec.numbers is .Some(_) || spec.members.len() > 0 || spec.either.len() > 0 || spec.inside.len() > 0 ||
        spec.among.len() > 0 || spec.inner.len() > 0 || spec.fields.len() > 0 || spec.search.len() > 0 { return false }
     let col: view Column = spec.columns[0]
+    // Integer ranges bind through sc_range. The sink still has to accept
+    // weights with tested=false, so no residual screen can be skipped.
+    if col.kind == .Int {
+        return col.output && col.scandal_expr != "skip" && !col.counted && !col.only_null &&
+            !col.screened && !col.screened_only && !col.unread && col.inside != .Some(true) &&
+            col.step == 0 && !(col.limits is .Some(_) && col.of is .None)
+    }
     col.kind == .Str && col.output && !col.counted && !col.only_null && !col.screened &&
         !col.screened_only && !col.measured && !col.unread && col.dull_without is .None &&
         (col.within.len() == 0 || scandal_nonempty(col)) && col.areas.len() == 0 &&
@@ -214,8 +221,8 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     let ceded: Option<u64> = w.sink.borrows(shared)
     // A text column marked once needs only its set of values. The ordinary
     // sink merges keys across partial histograms and may borrow their text.
-    let grouped: bool = aggregate && !count_rows && scandal_can_group(spec) && w.batch.tested.len() > 0
-    let once: bool = grouped && spec.columns[0].once
+    let grouped: bool = aggregate && !totals && scandal_can_group(spec) && w.batch.tested.len() > 0
+    let once: bool = grouped && spec.columns[0].kind == .Str && spec.columns[0].once
     let weighted: bool = false
     if grouped {
         w.batch.tested[0] = false
@@ -291,7 +298,6 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
         }
         let last: bool = objstore.ScanDAL.sc_last(h) != 0
         first_slice = last
-        let consumed: bool = false
         for c in 0..spec.columns.len() {
             if spec.columns[c].scandal_expr == "skip" { continue }
             if w.batch.valid[c].len() == 0 { w.batch.valid[c] = zero_words() }
@@ -362,22 +368,20 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
                         if (w.batch.valid[c][j >> 6] >> (j & 63)) & 1 == 0 { w.batch.ids[c][j] = parquet.NULL_ID }
                     }
                 }
-                if once || weighted {
-                    if w.weights.len() < parquet.BATCH { w.weights = Vec.filled<u64>(parquet.BATCH, 0) }
-                    let rows: i64 = objstore.ScanDAL.sc_weights(h, mut w.weights.slice_mut(0, n))
-                    if rows <= 0 { fail bad_table(f.url, "ScanDAL grouped counts failed") }
-                    w.stats.rows_in += rows.to_u64()
-                    if once {
-                        deliver_values(mut w, shared, spec, n) catch { e => fail parquet_error(f.url, e) }
-                    } else {
-                        deliver_weighted_batch(mut w, shared, spec, n, false) catch { e => fail parquet_error(f.url, e) }
-                        w.stats.rows_out += rows.to_u64()
-                    }
-                    consumed = true
-                }
             }
         }
-        if !consumed {
+        if once || weighted {
+            if w.weights.len() < parquet.BATCH { w.weights = Vec.filled<u64>(parquet.BATCH, 0) }
+            let rows: i64 = objstore.ScanDAL.sc_weights(h, mut w.weights.slice_mut(0, n))
+            if rows <= 0 { fail bad_table(f.url, "ScanDAL grouped counts failed") }
+            w.stats.rows_in += rows.to_u64()
+            if once {
+                deliver_values(mut w, shared, spec, n) catch { e => fail parquet_error(f.url, e) }
+            } else {
+                deliver_weighted_batch(mut w, shared, spec, n, false) catch { e => fail parquet_error(f.url, e) }
+                w.stats.rows_out += rows.to_u64()
+            }
+        } else {
             w.stats.rows_in += n
             deliver_values(mut w, shared, spec, n, .None, spec.members, distinct) catch { e => fail parquet_error(f.url, e) }
         }
