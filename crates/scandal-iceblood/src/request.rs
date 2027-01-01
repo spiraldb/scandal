@@ -79,6 +79,20 @@ impl Builder {
             .collect()
     }
 
+    // Top-N ranks group keys. Each retained group still carries its full count.
+    fn group_count(
+        &self,
+        mode: i32,
+        keys: &[Expression],
+    ) -> VortexResult<Option<scandal_agg_request>> {
+        vortex_ensure!(!keys.is_empty(), "grouping requires keys");
+        match (mode, &self.wanted) {
+            (2, Wanted::All | Wanted::Top(..)) => Ok(Some(scandal_agg_request::default())),
+            (3, Wanted::All) => Ok(None),
+            _ => vortex_bail!("unsupported row selection for grouping"),
+        }
+    }
+
     pub(super) fn publish(&self) -> VortexResult<()> {
         if let (Some((i, descending)), Some(dtype), Some(bytes)) =
             (self.cutoff, &self.dtype, &self.bound)
@@ -192,13 +206,7 @@ impl Builder {
                 }
             }
             2 | 3 => {
-                vortex_ensure!(
-                    !values.is_empty() && matches!(self.wanted, Wanted::All),
-                    "grouping requires keys and all rows"
-                );
-                if mode == 2 {
-                    measures.push(scandal_agg_request::default());
-                }
+                measures.extend(self.group_count(mode, &values)?);
                 inputs = values
                     .iter()
                     .map(|n| n.serialize_proto().map(|e| e.encode_to_vec()))
@@ -314,5 +322,26 @@ impl Builder {
         }
         self.results = results;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Builder, Wanted};
+    use crate::ibq_topn;
+    use vortex_expr::col;
+
+    #[test]
+    fn grouped_top_n_keeps_count_and_rejects_input_limits() {
+        let mut request = Builder::default();
+        request.names.extend(["a".to_owned(), "b".to_owned()]);
+        let keys = [col("a"), col("b")];
+        assert_eq!(ibq_topn(&mut request, 1, 1, 0, 10), 0);
+        let count = request.group_count(2, &keys).unwrap().unwrap();
+        assert_eq!(count.function.len, 0);
+        assert_eq!(count.input.len, 0);
+        assert!(request.group_count(3, &keys).is_err());
+        request.wanted = Wanted::First(10);
+        assert!(request.group_count(2, &keys).is_err());
     }
 }
