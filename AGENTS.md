@@ -21,7 +21,7 @@
 6. **File Hygiene**:
    - Keep files focused (~150–400 LOC), module-level `use` imports only, and promote `foo.rs` to `foo/mod.rs` + `foo/tests.rs` as tests grow.
 7. **Declarative format lowering**
-   - Dependencies point inwards. The engine knows no formats, format crates know only the engine, and host adapters know neither formats nor tables: they open anything through the `FileFormat` and `TableFormat` traits. Only extensions, benchmarks, examples and tests combine them.
+   - Dependencies point inwards. The engine knows no formats, format crates know only the engine, and host adapters know neither formats nor tables. Hosts ask ScanDAL for schemas and statistics through the same opaque interface used for execution. They never read format metadata independently, even during binding or costing. Only extensions, benchmarks, examples and tests combine formats and hosts.
    - Hosts pass one explicit, validated list of file readers to table formats. Keep native storage identifiers separate from Iceberg field IDs. Concatenate same-schema plans to combine sources. Scandal reads only. Keep writes, compaction and key merges outside it.
    - Formats describe physical structure, dependencies, available evidence, legal boundaries and decoding capabilities. Scandal decides which optional work to perform, when to perform it and how much to run concurrently. Hosts supply resources and drive progress. Keeping metadata across scans must never imply fetching optional metadata.
    - A format exposes each natural layout it has, coarse to fine, as refinements, and a refinement can have its own. It never groups, sizes or picks a level for speed. The engine alone decides whether to split and how far. A slowdown caused by a finer refinement is an engine defect.
