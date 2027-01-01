@@ -115,7 +115,7 @@ pub(super) struct Parsed {
     statistics: Option<ByteBuffer>,
 }
 
-pub(super) fn read(tail: ByteBuffer, len: u64, object: u32) -> VortexResult<Step<Parsed, Span>> {
+pub(super) fn read(tail: ByteBuffer, len: u64) -> VortexResult<Step<Parsed, Vec<Span>>> {
     let end = tail
         .len()
         .checked_sub(EOF_SIZE)
@@ -166,11 +166,11 @@ pub(super) fn read(tail: ByteBuffer, len: u64, object: u32) -> VortexResult<Step
         offset = offset.min(s.offset());
     }
     if offset < base {
-        return Ok(Step::More(Span {
-            object,
+        return Ok(Step::More(vec![Span {
+            object: 0,
             offset,
             len: u32::try_from(base - offset)?,
-        }));
+        }]));
     }
     let bytes = |s: fb::PostscriptSegment<'_>| -> VortexResult<ByteBuffer> {
         let start = usize::try_from(s.offset() - base)?;

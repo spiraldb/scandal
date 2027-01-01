@@ -261,13 +261,14 @@ impl Footer {
         };
         let physical = meta.column_type();
         let span = self.need(&range)?;
-        Ok(Some(
-            Cell::read(span, move |bytes| {
+        Ok(Some(Cell::keyed_range(
+            span,
+            physical,
+            |bytes, &physical| {
                 let zones = decode_column_index(bytes, physical).map_err(|e| vortex_err!("{e}"))?;
                 Ok(Step::Ready(zones, bytes.len()))
-            })
-            .keyed_range::<ColumnIndexMetaData>(span, self.ordinal(group, leaf)),
-        ))
+            },
+        )))
     }
 }
 

@@ -22,7 +22,6 @@ pub(crate) struct File {
     object: u32,
     pub footer: Footer,
     columns: Option<crate::footer::Columns>,
-    zones: OnceLock<Arc<[OnceLock<Arc<scandal::condition::ZoneTable>>]>>,
     pub session: VortexSession,
     len: u64,
 }
@@ -80,6 +79,7 @@ impl File {
             return Ok(plan);
         }
         let count = root.dtype().as_struct_fields().nfields();
+        let zones = OnceLock::new();
         Ok(plan.with_field_zones(move |path| {
             let &[field] = path else {
                 let (values, dtype) =
@@ -103,22 +103,26 @@ impl File {
             {
                 Column::dictionary_entries(file.footer.layout(), field.0, false)?;
             }
-            let slots = file
-                .zones
-                .get_or_init(|| vec![OnceLock::new(); count].into());
-            let file = Arc::clone(&file);
-            Some(Cell::derived(Arc::clone(slots), field.0, move || {
-                let stats = file
-                    .columns
-                    .as_ref()
-                    .and_then(|c| c.get(field.0, &dtype, &file.session));
-                stats::file(
-                    &file,
-                    stats.unwrap_or(&AggregateStats::default()),
-                    &dtype,
-                    Some(field.0),
-                )
-            }))
+            let slots = zones.get_or_init(|| vec![OnceLock::new(); count]);
+            Some(
+                slots[field.0]
+                    .get_or_init(|| {
+                        let file = Arc::clone(&file);
+                        Cell::derived(move || {
+                            let stats = file
+                                .columns
+                                .as_ref()
+                                .and_then(|c| c.get(field.0, &dtype, &file.session));
+                            stats::file(
+                                &file,
+                                stats.unwrap_or(&AggregateStats::default()),
+                                &dtype,
+                                Some(field.0),
+                            )
+                        })
+                    })
+                    .clone(),
+            )
         }))
     }
 }
@@ -133,14 +137,14 @@ pub fn open_tail(tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
     let object = tail.object;
     let len = tail.offset + u64::from(tail.len);
     let session = session.clone();
-    let parsed = Cell::read((tail, None::<Span>), move |(tail, prefix)| {
+    let parsed = Cell::keyed(tail, len, |(tail, mut inputs), &len| {
+        let prefix = inputs.next();
         let tail: vortex_buffer::ByteBuffer = match prefix {
             Some(head) => [head.as_slice(), tail.as_slice()].concat().into(),
             None => tail.clone(),
         };
-        crate::footer::read(tail, len, object)
-    })
-    .keyed::<crate::footer::Parsed>(object, len, 0);
+        crate::footer::read(tail, len)
+    });
     Cell::read(parsed, move |parsed| {
         let tail = &parsed.tail;
         let (footer, columns) = parsed.bind(&metadata_session(&session))?;
@@ -149,7 +153,6 @@ pub fn open_tail(tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
             len,
             session: session.clone(),
             columns,
-            zones: OnceLock::new(),
             footer,
         };
         let plan = file

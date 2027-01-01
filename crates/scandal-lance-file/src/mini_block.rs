@@ -402,12 +402,15 @@ fn setup(
         large,
     });
     let (words, data) = (pages.buffer(page, 0)?, pages.buffer(page, 1)?);
-    let index = Cell::read(words, move |words| {
-        let index = Index::parse(words, large, rows, data.len.into())?;
-        let weight = index.0.len() * 16;
-        Ok(Step::Ready(index, weight))
-    })
-    .keyed_range::<Index>(words, 0);
+    let index = Cell::keyed_range(
+        words,
+        (large, rows, data.len),
+        |words, &(large, rows, len)| {
+            let index = Index::parse(words, large, rows, len.into())?;
+            let weight = index.0.len() * 16;
+            Ok(Step::Ready(index, weight))
+        },
+    );
     let dictionary = layout
         .dictionary
         .as_ref()
@@ -418,10 +421,10 @@ fn setup(
             let (items, pages) = (layout.num_dictionary_items, pages.clone());
             let span = pages.buffer(page, 2)?;
             let dtype = pages.dtype.clone();
-            let values = Cell::read(span, move |data| {
+            let values = Cell::read(Cell::bytes(span), move |data| {
                 let block = decompressor
                     .decompress(
-                        Some(LanceBuffer::from_bytes(pages.resident(data), 64)),
+                        Some(LanceBuffer::from_bytes(pages.resident(&data), 64)),
                         items,
                     )
                     .map_err(external)?;
@@ -435,8 +438,7 @@ fn setup(
                 let weight =
                     usize::try_from(values.nbytes()).vortex_expect("buffer fits the address space");
                 Ok(Step::Ready(values, weight))
-            })
-            .keyed_range::<MiniBlockLayout>(span, usize::from(dtype.is_nullable()));
+            });
             VortexResult::Ok(Arc::new(Plan::array(items, dtype, values, |a| {
                 Ok(a.as_ref().clone())
             })))

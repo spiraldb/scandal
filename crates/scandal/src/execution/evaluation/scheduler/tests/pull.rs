@@ -1337,8 +1337,7 @@ fn concurrent_parts_keep_their_handles_and_inherit_host_pins() -> VortexResult<(
                 offset: 0,
                 len: 1,
             };
-            let cell = Cell::read(span, |b| Ok(Step::Ready(i64::from(b[0]), 8)))
-                .keyed_range::<()>(span, 0);
+            let cell = Cell::keyed_range(span, (), |b, _| Ok(Step::Ready(i64::from(b[0]), 8)));
             let col = ColumnPlan::array(1, DType::from(PType::I64), cell.clone(), |n| {
                 Ok(PrimitiveArray::from_iter([*n]).into_array())
             });

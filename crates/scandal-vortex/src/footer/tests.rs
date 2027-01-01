@@ -73,7 +73,7 @@ fn projected_stats_match_the_file_reader() -> VortexResult<()> {
         else {
             vortex_error::vortex_bail!("incomplete footer for complete fixture")
         };
-        let Step::Ready(parsed, _) = read(bytes, len, 0)? else {
+        let Step::Ready(parsed, _) = read(bytes, len)? else {
             vortex_error::vortex_bail!("incomplete footer for complete fixture")
         };
         let (projected, Some(columns)) = parsed.bind(&session)? else {

@@ -16,11 +16,7 @@ use vortex_buffer::ByteBuffer;
 use super::compact::{BINARY, Compact, FALSE, I16, I32, I64, LIST, STRUCT, TRUE};
 use super::index::Index;
 
-pub(super) fn decode(
-    bytes: &ByteBuffer,
-    full: bool,
-    peer: Option<&super::Parsed>,
-) -> Option<(ParquetMetaData, Option<Index>)> {
+pub(super) fn decode(bytes: &ByteBuffer, full: bool) -> Option<(ParquetMetaData, Option<Index>)> {
     let mut input = Compact(bytes);
     let mut id = 0;
     // Keep the file envelope, replacing the two lists already decoded
@@ -36,15 +32,7 @@ pub(super) fn decode(
                 let offset = bytes.len() - input.0.len();
                 input.skip(LIST)?;
                 let range = offset..bytes.len() - input.0.len();
-                let shared = peer.filter(|p| {
-                    p.index
-                        .as_ref()
-                        .is_some_and(|i| i.schema_bytes() == &bytes[range.clone()])
-                });
-                let descriptor = match shared {
-                    Some(p) => p.metadata.file_metadata().schema_descr_ptr(),
-                    None => ParquetMetaDataReader::decode_schema(bytes).ok()?,
-                };
+                let descriptor = ParquetMetaDataReader::decode_schema(bytes).ok()?;
                 schema = Some((descriptor, range));
                 start = input.0;
             }

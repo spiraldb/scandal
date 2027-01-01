@@ -6,7 +6,7 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::{SchemaDescPtr, Type as SchemaType};
 use scandal::plan::FieldOrdinal;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use vortex_array::dtype::{DType, FieldName, MapDType, Nullability, StructFields};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_ensure, vortex_err};
@@ -140,9 +140,9 @@ pub fn arrow_schema_to_vortex_dtype(
 #[derive(Clone, Debug)]
 pub struct ParquetSchemaMap {
     pub(crate) signed_decimal_bytes: bool,
-    parquet_schema: SchemaDescPtr,
+    pub(crate) parquet_schema: SchemaDescPtr,
     arrow_schema: SchemaRef,
-    plain_dtype: std::sync::OnceLock<VortexResult<DType>>,
+    plain_dtype: Option<OnceLock<VortexResult<DType>>>,
     root_leaf_ranges: Arc<[Range<usize>]>,
 }
 
@@ -191,11 +191,19 @@ impl ParquetSchemaMap {
             );
         }
 
+        let plain = arrow_schema.fields().iter().all(|field| {
+            field.extension_type_name().is_none()
+                && !field.data_type().is_nested()
+                && !matches!(
+                    field.data_type(),
+                    DataType::Dictionary(..) | DataType::RunEndEncoded(..)
+                )
+        });
         Ok(Self {
             signed_decimal_bytes: Self::writer_compares_signed_bytes(metadata),
             parquet_schema: metadata.file_metadata().schema_descr_ptr(),
             arrow_schema,
-            plain_dtype: Default::default(),
+            plain_dtype: plain.then(OnceLock::new),
             root_leaf_ranges: Arc::from(root_leaf_ranges),
         })
     }
@@ -205,14 +213,7 @@ impl ParquetSchemaMap {
     }
 
     pub(crate) fn plain(&self) -> bool {
-        self.arrow_schema.fields().iter().all(|field| {
-            field.extension_type_name().is_none()
-                && !field.data_type().is_nested()
-                && !matches!(
-                    field.data_type(),
-                    DataType::Dictionary(..) | DataType::RunEndEncoded(..)
-                )
-        })
+        self.plain_dtype.is_some()
     }
 
     pub(crate) fn for_writer(&self, metadata: &ParquetMetaData) -> Self {
@@ -240,8 +241,8 @@ impl ParquetSchemaMap {
     /// the same interpretation in every session.
     pub fn vortex_dtype(&self, session: &VortexSession) -> VortexResult<DType> {
         let convert = || arrow_schema_to_vortex_dtype(&self.arrow_schema, session);
-        if self.plain() {
-            self.plain_dtype.get_or_init(convert).clone()
+        if let Some(dtype) = &self.plain_dtype {
+            dtype.get_or_init(convert).clone()
         } else {
             convert()
         }

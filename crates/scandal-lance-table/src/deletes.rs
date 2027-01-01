@@ -28,7 +28,7 @@ pub fn cell(
         ..tail
     };
     let offsets = match file.file_type {
-        DeletionFileType::Bitmap => Cell::read(span, |bytes| {
+        DeletionFileType::Bitmap => Cell::keyed_range(span, (), |bytes, _| {
             set(RoaringBitmap::deserialize_from(&bytes[..])?)
         }),
         DeletionFileType::Array => {
@@ -62,8 +62,5 @@ pub fn cell(
             })
         }
     };
-    Ok(offsets.keyed_range::<DeletionFile>(
-        span,
-        usize::from(matches!(file.file_type, DeletionFileType::Array)),
-    ))
+    Ok(offsets)
 }

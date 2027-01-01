@@ -2,6 +2,7 @@
 
 use std::any::Any;
 use std::fmt;
+use std::hash::Hash;
 use std::marker::PhantomData;
 use std::ops::{Range, RangeInclusive};
 use std::panic::Location;
@@ -42,6 +43,7 @@ use vortex_array::arrays::ChunkedArray;
 pub use vortex_array::dtype::Field;
 use vortex_array::dtype::{DType, Nullability};
 pub use vortex_array::expr::BoundExpression;
+use vortex_array::memory::MemorySessionExt;
 pub use vortex_array::scalar::NumericOperator;
 pub use vortex_array::scalar_fn::builtin::operators::{
     BooleanOperator, CompareMode as ScalarCompareMode, CompareOperator, FloatOrder,
@@ -51,7 +53,7 @@ pub use vortex_array::scalar_fn::{
     ScalarFnId, ScalarFnVTable, ScalarFnVTableExt,
 };
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex_buffer::ByteBuffer;
+use vortex_buffer::{BufferAllocatorRef, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 pub use vortex_expr::{
     ArrayExprExt, Expression, ScalarFnExprExt, and, col, compare_with_mode, eq, get_item, gt, lit,
@@ -91,10 +93,9 @@ type FieldZones = Arc<dyn Fn(&FieldPath) -> Option<Cell<ZoneTable>> + Send + Syn
 
 type Parse<T> = Box<dyn Fn(&Inputs, Option<&VortexSession>) -> VortexResult<Step<T>> + Send + Sync>;
 
-/// Something that is made once for several users, such as a footer, an offset index or a dictionary. It
-/// holds no value and no state: these belong to the scan that is resolving it. Its identity is its
-/// allocation, which clones share, so a format makes it once, in the node that all of its users are below,
-/// and hands out clones.
+/// A value shared by several users, such as a footer, an offset index or a dictionary.
+/// Make the cell once at a common ancestor and hand out clones. A keyed parse can
+/// also share a result across scans. A derived cell owns its own slot.
 ///
 /// The value stays for as long as the node that declares the cell with [`Plan::holding`], or names it as
 /// statistics, refinement or deletes, is explored or in use by a batch. Any other value stays while its
@@ -120,6 +121,14 @@ impl Cell<Arc<Plan>> {
     }
 }
 
+impl Cell<ByteBuffer> {
+    /// Reuse the bytes while binding their interpretation separately.
+    pub fn bytes(span: Span) -> Self {
+        Self::read(span, |b| Ok(Step::Ready(b.clone(), b.len())))
+            .with_recipe(span.object, crate::values::Recipe::bytes(span))
+    }
+}
+
 impl Cell<ZoneTable> {
     /// Build a zone table from metadata only when the scan needs it.
     pub fn zones<T: Send + Sync + 'static>(
@@ -136,8 +145,7 @@ impl Cell<ZoneTable> {
 
 enum CellInner<T> {
     Derived(
-        Arc<[OnceLock<Arc<T>>]>,
-        usize,
+        OnceLock<Arc<T>>,
         Box<dyn Fn() -> VortexResult<T> + Send + Sync>,
     ),
     Ready(Arc<T>),
@@ -220,40 +228,115 @@ impl<T: Send + Sync + 'static> Cell<T> {
             key: None,
         }))
     }
-    /// Identify a deterministic conversion of one pinned file. The marker C
-    /// and part must distinguish all options that affect the answer. Apply
-    /// before cloning the recipe. A ready value needs no key.
-    pub fn keyed<C: 'static>(mut self, object: u32, len: u64, part: usize) -> Self {
-        if let CellInner::Read { key, .. } = Arc::get_mut(&mut self.0).expect("key before sharing")
-        {
-            *key = Some(Box::new((
-                object,
-                crate::values::Recipe::file::<C, T>(len, part),
-            )));
-        }
-        self
+
+    /// Parse one pinned range with explicit options. The parser must be a
+    /// function item or a closure without captures. Use `()` for no options.
+    ///
+    /// ```compile_fail,E0080
+    /// use scandal::plan::{Cell, Span, Step};
+    /// let scale = 5u8;
+    /// let _ = Cell::keyed_range(Span::trailer(0, 1), (), move |b, _| {
+    ///     Ok(Step::Ready(b[0] * scale, 1))
+    /// });
+    /// ```
+    pub fn keyed_range<O, F>(span: Span, options: O, parse: F) -> Self
+    where
+        O: Ord + Hash + Send + Sync + 'static,
+        F: Fn(&ByteBuffer, &O) -> VortexResult<Step<T, std::convert::Infallible>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self::pinned::<F, _>(span, options, |opts| {
+            Self::read(span, move |b| parse(b, &opts))
+        })
     }
 
-    /// A physical subrange of a pinned file, interpreted by C. Use
-    /// part to distinguish different interpretations of the same bytes.
-    pub fn keyed_range<C: 'static>(mut self, span: Span, part: usize) -> Self {
-        if let CellInner::Read { key, .. } = Arc::get_mut(&mut self.0).expect("key before sharing")
-        {
-            let mut recipe = crate::values::Recipe::file::<C, T>(span.len.into(), part);
-            recipe.offset = span.offset;
-            *key = Some(Box::new((span.object, recipe)));
-        }
-        self
+    /// Parse a range using the host allocator. Supply the range itself if
+    /// it is already in hand, for example as part of a larger read.
+    pub fn keyed_range_in<O, F>(
+        span: Span,
+        resident: Option<ByteBuffer>,
+        options: O,
+        parse: F,
+    ) -> Self
+    where
+        O: Ord + Hash + Send + Sync + 'static,
+        F: Fn(
+                &ByteBuffer,
+                &O,
+                &BufferAllocatorRef,
+            ) -> VortexResult<Step<T, std::convert::Infallible>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self::pinned::<F, _>(span, options, |opts| {
+            let parse = move |b: &ByteBuffer, session: Option<&VortexSession>| {
+                let allocator = session.map_or_else(
+                    || crate::session::new_scan_session().allocator(),
+                    MemorySessionExt::allocator,
+                );
+                parse(b, &opts, &allocator)
+            };
+            match resident {
+                Some(bytes) => Self::bind(Cell::ready(bytes), move |b, session| {
+                    vortex_ensure!(b.len() == span.len as usize, "wrong resident range length");
+                    parse(&b, session)
+                }),
+                None => Self::bind(span, parse),
+            }
+        })
     }
 
-    /// Lazily convert statistics into the parsed file's own slot. The
-    /// closure belongs to the bind, only its physical answer survives.
-    pub fn derived(
-        slots: Arc<[OnceLock<Arc<T>>]>,
-        field: usize,
-        make: impl Fn() -> VortexResult<T> + Send + Sync + 'static,
+    /// Like [`Self::keyed_range`], with further ranges of the same object
+    /// discovered from its bytes. The engine binds each request to that object.
+    pub fn keyed<O, F>(span: Span, options: O, parse: F) -> Self
+    where
+        O: Ord + Hash + Send + Sync + 'static,
+        F: Fn(Bound<'_, (Span, Vec<Span>)>, &O) -> VortexResult<Step<T, Vec<Span>>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self::pinned::<F, _>(span, options, |opts| {
+            Self::read((span, Vec::<Span>::new()), move |args| {
+                let mut step = parse(args, &opts)?;
+                if let Step::More(ranges) = &mut step {
+                    for range in ranges {
+                        range.object = span.object;
+                    }
+                }
+                Ok(step)
+            })
+        })
+    }
+
+    fn pinned<F: 'static, O: Ord + Hash + Send + Sync + 'static>(
+        span: Span,
+        options: O,
+        make: impl FnOnce(Arc<O>) -> Self,
     ) -> Self {
-        Self(Arc::new(CellInner::Derived(slots, field, Box::new(make))))
+        const { assert!(size_of::<F>() == 0, "pass captured state as keyed options") }
+        let options = Arc::new(options);
+        let recipe = crate::values::Recipe::new::<F, T, _>(span, &options);
+        make(options).with_recipe(span.object, recipe)
+    }
+
+    fn with_recipe(mut self, object: u32, recipe: crate::values::Recipe) -> Self {
+        let Some(CellInner::Read { key, .. }) = Arc::get_mut(&mut self.0) else {
+            unreachable!("new read")
+        };
+        *key = Some(Box::new((object, recipe)));
+        self
+    }
+
+    /// Compute a resident value lazily. Only clones of this cell share its slot.
+    pub fn derived(make: impl Fn() -> VortexResult<T> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(CellInner::Derived(
+            OnceLock::new(),
+            Box::new(make),
+        )))
     }
 
     /// Request cells discovered in an index, with access to the file's
@@ -283,7 +366,7 @@ impl<T: Send + Sync + 'static> Cell<T> {
     /// Borrow a value supplied at construction without resolving anything.
     pub fn resident(&self) -> Option<&T> {
         match &*self.0 {
-            CellInner::Derived(slots, field, _) => slots[*field].get().map(AsRef::as_ref),
+            CellInner::Derived(slot, _) => slot.get().map(AsRef::as_ref),
             CellInner::Ready(value) => Some(value),
             CellInner::Read { .. } => None,
         }
@@ -314,9 +397,11 @@ mod sealed {
 
 /// The engine's view of a cell. There are no others than [`Cell`].
 pub trait AnyCell: sealed::Sealed + Any + Send + Sync {
-    fn recipe(&self) -> Option<(u32, crate::values::Recipe)>;
-    fn indexed(&self) -> bool;
-    fn inputs(&self) -> &[Need];
+    fn recipe(&self) -> Option<(u32, &crate::values::Recipe)>;
+    fn requests(&self) -> (&[Need], bool);
+    fn inputs(&self) -> &[Need] {
+        self.requests().0
+    }
     fn ready(&self) -> Option<Value>;
     fn parse(&self, inputs: &Inputs) -> VortexResult<Step<Value>> {
         self.parse_in(inputs, None)
@@ -329,24 +414,21 @@ pub trait AnyCell: sealed::Sealed + Any + Send + Sync {
 }
 
 impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
-    fn recipe(&self) -> Option<(u32, crate::values::Recipe)> {
+    fn recipe(&self) -> Option<(u32, &crate::values::Recipe)> {
         match self {
-            Self::Read { key, .. } => key.as_deref().copied(),
+            Self::Read { key, .. } => key.as_deref().map(|(object, recipe)| (*object, recipe)),
             _ => None,
         }
     }
-    fn indexed(&self) -> bool {
-        matches!(self, Self::Read { share: true, .. })
-    }
-    fn inputs(&self) -> &[Need] {
+    fn requests(&self) -> (&[Need], bool) {
         match self {
-            Self::Ready(_) | Self::Derived(..) => &[],
-            Self::Read { inputs, .. } => inputs,
+            Self::Ready(_) | Self::Derived(..) => (&[], false),
+            Self::Read { inputs, share, .. } => (inputs, *share),
         }
     }
     fn ready(&self) -> Option<Value> {
         match self {
-            Self::Derived(slots, field, _) => slots[*field].get().map(|v| v.clone() as _),
+            Self::Derived(slot, _) => slot.get().map(|v| v.clone() as _),
             Self::Ready(value) => Some(Arc::clone(value) as _),
             Self::Read { .. } => None,
         }
@@ -357,9 +439,9 @@ impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
         session: Option<&VortexSession>,
     ) -> VortexResult<Step<Value>> {
         Ok(match self {
-            Self::Derived(slots, field, make) => {
+            Self::Derived(slot, make) => {
                 let value = Arc::new(make()?);
-                Step::Ready(slots[*field].get_or_init(|| value).clone() as _, 0)
+                Step::Ready(slot.get_or_init(|| value).clone() as _, 0)
             }
             Self::Ready(value) => Step::Ready(Arc::clone(value) as _, 0),
             Self::Read { parse, .. } => match parse(inputs, session)? {

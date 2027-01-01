@@ -249,8 +249,7 @@ impl Pack {
         let leaf = self.leaves[i];
         Ok(Dictionary::new(
             self.footer.need(&range)?,
-            embedded.map(Cell::ready),
-            self.footer.ordinal(self.group, leaf),
+            embedded.map(|(_, bytes)| bytes),
             self.footer.metadata.row_group(self.group).column(leaf),
             &values.dtype,
             &values.dtype,

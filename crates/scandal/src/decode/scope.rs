@@ -314,7 +314,7 @@ impl<W> Scope<W> {
         if object.revision.is_empty() {
             return None;
         }
-        Some((object, recipe))
+        Some((object, recipe.clone()))
     }
 
     /// A miss names the scope that owns the cell's inputs.
@@ -341,7 +341,7 @@ impl<W> Scope<W> {
     fn id(&self, cell: &Arc<dyn AnyCell>) -> Id {
         if let Some((number, recipe)) = cell.recipe() {
             let source = self.names.source(number);
-            Id::Physical(source, recipe)
+            Id::Physical(source, recipe.clone())
         } else {
             Id::Local(Arc::as_ptr(cell).cast::<()>() as usize)
         }
@@ -552,8 +552,9 @@ fn distinct_handles_share_ranges_and_decodes_only_with_a_revision() {
                 offset: 0,
                 len: 10,
             };
-            let cell = crate::plan::Cell::read(span, |_| Ok(crate::plan::Step::Ready(1u32, 0)))
-                .keyed::<()>(object, 10, 0);
+            let cell = crate::plan::Cell::keyed_range(span, (), |_, _| {
+                Ok(crate::plan::Step::Ready(1u32, 0))
+            });
             (scope.bind(span), scope.intern(cell.erase()))
         };
         let (a, x) = get(0);
@@ -649,9 +650,7 @@ mod tests {
             offset: 1,
             len: 1,
         };
-        let cell = Cell::read(span, |_| Ok(Step::Ready(42usize, 1)))
-            .keyed_range::<()>(span, 0)
-            .erase();
+        let cell = Cell::keyed_range(span, (), |_, _| Ok(Step::Ready(42usize, 1))).erase();
         let key = scope.key(&cell).unwrap();
         store.insert(key.clone(), Arc::new(42usize), 600, 1., None);
         let mut spans = vec![];
