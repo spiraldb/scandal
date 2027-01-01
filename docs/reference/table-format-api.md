@@ -140,12 +140,11 @@ See [`scandal-delta/src/plan.rs`](https://github.com/spiraldb/scandal/blob/devel
 
 Attach root-level [`ZoneTable`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition/zones.rs) facts lazily with [`Cell::zones`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs) and [`Plan::with_field_zones`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs), aligning `row_ends` to `Directory::row_ends(files)` on a strided directory. Follow the zone promises in [File format reference](file-format-api.md#rule-out-rows-without-reading-values). Set `null_count` or `nan_count` to `Some(Directory::STRIDE)` only for an all-null or all-NaN slot, and use [`Zone::from_constant(value, slot_len)`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition/zones.rs) for constant files. When `Plan::with_counts` is attached, ScanDAL rescales full-slot null and NaN counts back to each file's `Count::physical` for planning.
 
-To read auxiliary metadata or deletion files stored in a registered file format, open the file with `formats.named(...)?.open(span, session)` and decode columns through [`Cell::indexed`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs):
+Use [`Indexed`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/protocol.rs) for an auxiliary file whose schema is set by the table protocol. Its reader uses the standard plugins and the host allocator.
 
 ```rust
-let plan = formats.named("arrow")?.open(span, session);
-let session = session.clone();
-Cell::indexed(plan.clone(), plan, move |plan, arrays| {
+let file = Indexed::new(span, formats.named("arrow")?, session, (), |plan, _, _| plan);
+file.read((), |plan, _, arrays, session| {
     let arrays: Vec<_> = arrays.collect();
     if arrays.is_empty() {
         if plan.rows() == 0 {
@@ -159,11 +158,15 @@ Cell::indexed(plan.clone(), plan, move |plan, arrays| {
             .collect::<VortexResult<Vec<_>>>()?;
         return Ok(Step::More(cells));
     }
-    decode_offsets(&arrays, &session) // returns VortexResult<Step<RowSet, _>>
+    decode_offsets(&arrays, session) // returns VortexResult<Step<RowSet, _>>
 })
 ```
 
-`formats.named` returns an error if the reader is unregistered. Pass the opened file cell as `file` and either `plan.clone()` or a derived index cell as `index`. On the first call, `arrays` is empty and the closure returns `Step::More` with the `ColumnPlan::array_value()?` cells to read while `Cell::indexed` retains the file's bytes. On the next call, `arrays` delivers the decoded arrays and the closure returns `Step::Ready`. The store can reuse the pinned input bytes across scans. Each scan runs the bound reader. See [`scandal-lance-table/src/deletes.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-lance-table/src/deletes.rs), [`scandal-delta/src/checkpoint.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-delta/src/checkpoint.rs), and [`scandal-iceberg/src/deletes.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-iceberg/src/deletes.rs).
+`formats.named` returns an error if the reader is unregistered. `Indexed::new` takes a projection that returns an index cell. Here the file plan is the index. Use `file.cell()` to inspect the index before choosing pages.
+
+`file.read` returns a cell for one selection. Return `Step::More` to request pages in this file. The next call receives the decoded arrays. Return `Step::Ready` with the result and its weight.
+
+Neither function can capture. Pass options to each function in place of `()`. The store compares both sets of options and both functions. Reuse also requires the same reader, object, revision and span. See [`scandal-lance-table/src/deletes.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-lance-table/src/deletes.rs), [`scandal-delta/src/checkpoint.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-delta/src/checkpoint.rs), and [`scandal-iceberg/src/deletes.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-iceberg/src/deletes.rs).
 
 ## Bind schemas, defaults and partitions
 
@@ -213,7 +216,7 @@ Expose partition pruning facts on the root directory with [`Plan::with_field_zon
 
 ScanDAL masks physical row positions without renumbering addresses and does not evaluate key-equality anti-joins. Formats must reject snapshots with equality delete files unless they lower them to positions, as in [`scandal-iceberg/src/metadata/resolve.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-iceberg/src/metadata/resolve.rs). For delete-mask polarity and the `ColumnPlan::flags`, `checked_flags`, `selected_flags`, `Plan::deletes`, `deletes_over_exact`, and `deleting` constructors, see [Mark deleted rows](file-format-api.md#mark-deleted-rows).
 
-**Sidecars and physical coordinates.** Register every delete sidecar or deletion-vector file in the root `Plan::with_objects` table alongside data files. Decode sidecars lazily with `Cell::read` or `Cell::indexed`, and translate their positions into each target data file's local `0..file.rows()` physical range before constructing the flag column. When a delete file serves multiple data files, use `ColumnPlan::selected_flags` so narrowed selections read only delete pages overlapping live rows.
+**Sidecars and physical coordinates.** Register every delete sidecar or deletion-vector file in the root `Plan::with_objects` table alongside data files. Decode sidecars lazily with `Cell::read` or `Indexed::read`, and translate their positions into each target data file's local `0..file.rows()` physical range before constructing the flag column. When a delete file serves multiple data files, use `ColumnPlan::selected_flags` so narrowed selections read only delete pages overlapping live rows.
 
 **Trusted manifest delete counts.** `ColumnPlan::checked_flags` checks positions and `set.len() == count` only when the delete mask loads. Because a resident `count == Some(0)` skips loading the delete file and `count == Some(rows)` skips loading the data file, a wrong manifest count silently keeps deleted rows or drops live rows without failing validation. When the manifest count is not guaranteed exact, pass `None` to `checked_flags` and bound live rows with `count.deleting(0, rows)` while leaving physical ends unchanged.
 

@@ -10,7 +10,7 @@ use roaring::RoaringTreemap;
 use scandal::condition::{Zone, ZoneTable};
 use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
-use scandal::plan::{Cell, ColumnPlan, Plan, Shape, Span, Step};
+use scandal::plan::{Cell, ColumnPlan, Indexed, Plan, Shape, Span, Step};
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::{PrimitiveArray, VarBinViewArray};
 use vortex_array::dtype::{DType, PType};
@@ -20,19 +20,18 @@ use vortex_session::VortexSession;
 #[derive(Clone)]
 pub struct Positions {
     pub rows: u64,
-    file: Cell<Arc<Plan>>,
     pub index: Cell<Vec<Arc<Column>>>,
 }
 
-pub struct Column(Vec<Page>);
+pub struct Column<V = Arc<Values>>(Vec<Page<V>>);
 
-struct Page {
+struct Page<V = Arc<Values>> {
     rows: Range<u64>,
     zone: Zone,
-    values: Cell<Values>,
+    values: Cell<V>,
 }
 
-enum Values {
+pub enum Values {
     Paths(Vec<(Range<u64>, String)>),
     Positions { array: Vec<i64>, sorted: bool },
 }
@@ -43,7 +42,7 @@ fn column(
     start: u64,
     names: bool,
     session: &VortexSession,
-) -> VortexResult<Cell<Column>> {
+) -> VortexResult<Cell<Column<Values>>> {
     let plan = group.field(field)?;
     let zones = plan.zone_sources().find_map(|get| get(&[])).or_else(|| {
         group
@@ -92,7 +91,10 @@ fn column(
                 pages.push(Page { rows, zone, values });
                 base = start + end;
             }
-            Ok(Step::Ready(Column(pages), ends.len() * size_of::<Page>()))
+            Ok(Step::Ready(
+                Column(pages),
+                ends.len() * size_of::<Page<Values>>(),
+            ))
         },
     ))
 }
@@ -146,58 +148,95 @@ pub fn positions(
     format: Arc<dyn scandal::format::FileFormat>,
     session: &VortexSession,
 ) -> VortexResult<Positions> {
-    let file = format.open(Span::trailer(object, size), session);
-    let session = session.clone();
-    let columns = Cell::read(file.clone(), move |plan| {
-        vortex_ensure!(plan.rows() == count, "position delete count mismatch");
-        let fields = plan.dtype().as_struct_fields();
-        let field = |name: &str| {
-            fields
-                .names()
-                .iter()
-                .position(|n| n.as_ref() == name)
-                .ok_or_else(|| vortex_err!("missing {name}"))
-        };
-        let path = field("file_path")?;
-        let pos = field("pos")?;
-        vortex_ensure!(
-            matches!(fields.field_by_index(path), Some(DType::Utf8(_)))
-                && matches!(
-                    fields.field_by_index(pos),
-                    Some(DType::Primitive(PType::I64, _))
-                ),
-            "invalid position columns"
-        );
-        let mut columns = Vec::new();
-        let mut pending = vec![(0, Arc::clone(plan.as_ref()))];
-        while let Some((start, group)) = pending.pop() {
-            if let Shape::Concat { row_ends, .. } = group.shape() {
-                for i in (0..row_ends.len()).rev() {
-                    let offset = if i == 0 { 0 } else { row_ends[i - 1] };
-                    pending.push((start + offset, group.get(i)?));
+    let pages = Indexed::new(
+        Span::trailer(object, size),
+        format,
+        session,
+        count,
+        |file, &count, session| {
+            let session = session.clone();
+            let columns = Cell::read(file, move |plan| {
+                vortex_ensure!(plan.rows() == count, "position delete count mismatch");
+                let fields = plan.dtype().as_struct_fields();
+                let field = |name: &str| {
+                    fields
+                        .names()
+                        .iter()
+                        .position(|n| n.as_ref() == name)
+                        .ok_or_else(|| vortex_err!("missing {name}"))
+                };
+                let path = field("file_path")?;
+                let pos = field("pos")?;
+                vortex_ensure!(
+                    matches!(fields.field_by_index(path), Some(DType::Utf8(_)))
+                        && matches!(
+                            fields.field_by_index(pos),
+                            Some(DType::Primitive(PType::I64, _))
+                        ),
+                    "invalid position columns"
+                );
+                let mut columns = Vec::new();
+                let mut pending = vec![(0, Arc::clone(plan.as_ref()))];
+                while let Some((start, group)) = pending.pop() {
+                    if let Shape::Concat { row_ends, .. } = group.shape() {
+                        for i in (0..row_ends.len()).rev() {
+                            let offset = if i == 0 { 0 } else { row_ends[i - 1] };
+                            pending.push((start + offset, group.get(i)?));
+                        }
+                    } else {
+                        columns.push(column(&group, path, start, true, &session)?);
+                        columns.push(column(&group, pos, start, false, &session)?);
+                    }
                 }
-            } else {
-                columns.push(column(&group, path, start, true, &session)?);
-                columns.push(column(&group, pos, start, false, &session)?);
+                let weight = size_of_val(columns.as_slice());
+                Ok(Step::Ready(columns, weight))
+            });
+            Cell::read(
+                (columns, Vec::<Cell<Column<Values>>>::new()),
+                |(columns, parts)| {
+                    if parts.len() == 0 && !columns.is_empty() {
+                        return Ok(Step::More(columns.as_ref().clone()));
+                    }
+                    let parts = parts.collect::<Vec<_>>();
+                    let weight = parts.iter().map(|c| size_of_val(c.0.as_slice())).sum();
+                    Ok(Step::Ready(parts, weight))
+                },
+            )
+        },
+    );
+    // Share each page across all the target data files, independently
+    // of which paths and live rows a scan selects.
+    let index = Cell::read(pages.cell(), move |parts| {
+        let mut columns = Vec::new();
+        let mut weight = 0;
+        for (c, column) in parts.iter().enumerate() {
+            let mut values = Vec::new();
+            for (i, page) in column.0.iter().enumerate() {
+                let cell = pages.read((c, i), |parts, &(c, i), mut found, _| {
+                    let Some(value) = found.next() else {
+                        return Ok(Step::More(vec![parts[c].0[i].values.clone()]));
+                    };
+                    let weight = match value.as_ref() {
+                        Values::Paths(paths) => {
+                            size_of_val(paths.as_slice())
+                                + paths.iter().map(|(_, s)| s.len()).sum::<usize>()
+                        }
+                        Values::Positions { array, .. } => size_of_val(array.as_slice()),
+                    };
+                    Ok(Step::Ready(value, weight))
+                });
+                values.push(Page {
+                    rows: page.rows.clone(),
+                    zone: page.zone.clone(),
+                    values: cell,
+                });
             }
+            weight += size_of_val(values.as_slice());
+            columns.push(Arc::new(Column(values)));
         }
-        let weight = columns.len() * size_of::<Cell<Column>>();
         Ok(Step::Ready(columns, weight))
     });
-    let index = Cell::indexed(columns, file.clone(), |columns, parts| {
-        if parts.len() == 0 && !columns.is_empty() {
-            return Ok(Step::More(columns.as_ref().clone()));
-        }
-        Ok(Step::Ready(
-            parts.collect(),
-            columns.len() * size_of::<Arc<Column>>(),
-        ))
-    });
-    Ok(Positions {
-        rows: count,
-        file,
-        index,
-    })
+    Ok(Positions { rows: count, index })
 }
 
 impl Page {
@@ -274,10 +313,9 @@ fn candidates<'a>(index: &'a [Arc<Column>], path: &str, live: &RowSet, rows: u64
 
 impl Positions {
     fn selected(&self, path: Arc<str>, rows: u64, live: RowSet) -> Cell<RowSet> {
-        Cell::indexed(
-            self.index.clone(),
-            self.file.clone(),
-            move |index, values| {
+        Cell::read(
+            (self.index.clone(), Vec::<Cell<Arc<Values>>>::new()),
+            move |(index, values)| {
                 let wanted = candidates(&index, &path, &live, rows);
                 if values.len() == 0 && !wanted.is_empty() {
                     return Ok(Step::More(
@@ -288,6 +326,7 @@ impl Positions {
                 let mut runs = vec![];
                 let mut positions = vec![];
                 for (page, value) in wanted.into_iter().zip(values) {
+                    let value = value.as_ref().clone();
                     match value.as_ref() {
                         Values::Paths(paths) => {
                             let first = paths.partition_point(|(_, p)| p.as_str() < path.as_ref());
@@ -398,7 +437,7 @@ mod tests {
         let page = |rows| Page {
             rows,
             zone: Zone::default(),
-            values: Cell::ready(Values::Paths(vec![])),
+            values: Cell::ready(Arc::new(Values::Paths(vec![]))),
         };
         let index = [
             Arc::new(Column(vec![page(0..3)])),
@@ -417,18 +456,11 @@ mod tests {
             Arc::new(Column(vec![Page {
                 rows: 0..1,
                 zone: Zone::default(),
-                values: Cell::ready(values),
+                values: Cell::ready(Arc::new(values)),
             }]))
         };
         let source = Positions {
             rows: 1,
-            file: Cell::ready(Arc::new(Plan::concat(
-                DType::Struct(
-                    Default::default(),
-                    vortex_array::dtype::Nullability::NonNullable,
-                ),
-                vec![],
-            )?)),
             index: Cell::ready(vec![
                 page(Values::Paths(vec![(0..1, "a".into())])),
                 page(Values::Positions {

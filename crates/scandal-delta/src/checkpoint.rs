@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use scandal::format::Formats;
-use scandal::plan::{Cell, ColumnPlan, FieldOrdinal, Plan, Shape, Span, Step};
+use scandal::plan::{Cell, ColumnPlan, FieldOrdinal, Indexed, Plan, Shape, Span, Step};
 use serde_json::{Map, Value};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -28,7 +28,7 @@ impl From<Value> for Action {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Projection {
     Checkpoint,
     Sidecar,
@@ -57,19 +57,25 @@ pub(crate) fn read(
     session: &VortexSession,
     projection: Projection,
 ) -> VortexResult<Cell<Vec<Action>>> {
-    let file = formats
-        .named("parquet")?
-        .open(Span::trailer(object, size), session);
-    let index = Cell::read(file.clone(), move |file| {
-        let index = Checkpoint::project(&file, projection)?;
-        let weight = size_of_val(index.columns.as_slice());
-        Ok(Step::Ready(index, weight))
-    });
-    let session = session.clone();
-    Ok(Cell::indexed(index, file, move |index, arrays| {
+    let checkpoint = Indexed::new(
+        Span::trailer(object, size),
+        formats.named("parquet")?,
+        session,
+        projection,
+        |file, &projection, _| {
+            Cell::read(file, move |plan| {
+                let index = Checkpoint::project(&plan, projection)?;
+                let weight = size_of_val(index.columns.as_slice());
+                Ok(Step::Ready(index, weight))
+            })
+        },
+    );
+    Ok(checkpoint.read((), |index, _, arrays, session| {
         if arrays.len() == 0 && !index.columns.is_empty() {
             return Ok(Step::More(index.columns.clone()));
         }
+        #[cfg(test)]
+        DECODES.set(DECODES.get() + 1);
         let arrays = arrays.collect::<Vec<_>>();
         let mut ctx = ExecutionCtx::new(session.clone());
         let mut actions = Vec::new();
@@ -93,6 +99,9 @@ pub(crate) fn read(
         Ok(Step::Ready(actions, weight))
     }))
 }
+
+#[cfg(test)]
+thread_local! { static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 #[derive(Default)]
 struct Checkpoint {
@@ -388,3 +397,6 @@ fn json(s: &Scalar) -> VortexResult<Value> {
         dtype => vortex_bail!("unsupported checkpoint value {dtype}"),
     })
 }
+
+#[cfg(test)]
+mod tests;

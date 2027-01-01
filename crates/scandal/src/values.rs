@@ -78,6 +78,9 @@ impl Hash for Recipe {
 }
 
 impl Recipe {
+    pub(crate) fn end(&self) -> u64 {
+        self.offset + self.len
+    }
     pub(crate) fn bytes(span: crate::plan::Span) -> Self {
         Self {
             offset: span.offset,

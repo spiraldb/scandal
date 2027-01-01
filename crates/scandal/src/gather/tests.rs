@@ -1286,13 +1286,16 @@ fn discovered_pages_use_the_store_for_scan_and_gather() {
     let index = Cell::read(file.clone(), move |_| Ok(Step::Ready(pages.clone(), 0)));
     let files = (0..1000)
         .map(|i| {
-            let set = Cell::indexed(index.clone(), file.clone(), move |pages, mut found| {
-                let Some(page) = found.next() else {
-                    return Ok(Step::More(vec![pages[i % 2].clone()]));
-                };
-                let set = crate::kernel::RowSet::from_indices(vec![u64::from(page[0])])?;
-                Ok(Step::Ready(set, 8))
-            });
+            let set = Cell::read(
+                (index.clone(), Vec::<Cell<Vec<u8>>>::new()),
+                move |(pages, mut found)| {
+                    let Some(page) = found.next() else {
+                        return Ok(Step::More(vec![pages[i % 2].clone()]));
+                    };
+                    let set = crate::kernel::RowSet::from_indices(vec![u64::from(page[0])])?;
+                    Ok(Step::Ready(set, 8))
+                },
+            );
             Cell::ready(Arc::new(Plan::deleting(src.plan.clone(), set).unwrap()))
         })
         .collect();

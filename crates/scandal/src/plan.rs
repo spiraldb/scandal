@@ -81,6 +81,8 @@ mod objects;
 pub use objects::Object;
 mod dict;
 mod inputs;
+mod protocol;
+pub use protocol::Indexed;
 mod interner;
 pub use interner::Interner;
 mod validity;
@@ -357,26 +359,6 @@ impl<T: Send + Sync + 'static> Cell<T> {
             OnceLock::new(),
             Box::new(move || make(&parent, &options)),
         )))
-    }
-
-    /// Request cells discovered in an index, with access to the file's
-    /// retained bytes. Results have the same lifetime as any other cell.
-    pub fn indexed<I: Send + Sync + 'static, P: Send + Sync + 'static>(
-        index: Cell<I>,
-        file: Cell<Arc<Plan>>,
-        parse: impl Fn(Arc<I>, Handles<'_, Cell<P>>) -> VortexResult<Step<T, Vec<Cell<P>>>>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        let mut cell = Self::read(
-            (index, (file, Vec::<Cell<P>>::new())),
-            move |(index, (_, pages))| parse(index, pages),
-        );
-        if let Some(CellInner::Read { share, .. }) = Arc::get_mut(&mut cell.0) {
-            *share = true;
-        }
-        cell
     }
 
     /// Already known, for example from a footer.
