@@ -1,10 +1,10 @@
 # Add a table format
 
-Implement `TableFormat` to add a table format to ScanDAL. The trait requires two methods: `name` and `open`. Its `open` method names the metadata files to read and builds a [plan](../reference/glossary.md#plan "The tree with which a format describes a file or a table.") over the table's data files.
+Implement `TableFormat` to add a table format to ScanDAL. Its `open` method names the metadata files to read and builds a [plan](../reference/glossary.md#plan "The tree with which a format describes a file or a table.") over the table's data files.
 
-You write no file decoders, I/O, threads, or pruning. Registered file formats read the data files. The [host](../reference/glossary.md#host "The program that ScanDAL runs inside: a query engine such as DuckDB, or an application such as a training loop.") executes every listing and byte read. ScanDAL decides which files and bytes each query needs.
+You write no file decoders, I/O, or threads. Registered file formats read the data files, and the [host](../reference/glossary.md#host "The program that ScanDAL runs inside: a query engine such as DuckDB, or an application such as a training loop.") executes every listing and byte read. Filter pruning splits across three layers: `Mini` returns a `ReadyTable` whose `plan` ignores the planning filter, attaches per-file bounds so ScanDAL prunes data files during execution, and leaves manifest-level pruning inside `Table::plan(filter)` to deferred formats ([Return a ready or deferred table](../reference/table-format-api.md#return-a-ready-or-deferred-table)). In every case, the host keeps the bound filter on `Query::filter` so ScanDAL evaluates it against surviving rows.
 
-The tutorial crate lives in [`examples/table-format`](https://github.com/spiraldb/scandal/blob/develop/examples/table-format). It pairs a small format called `mini` with a local host and test fixtures. Its four binaries (`files`, `bounds`, `deletes`, `evolution`) run `mini` on manifests with more metadata at each step. Run the first from a clone of the repository:
+The tutorial crate lives in [`examples/table-format`](https://github.com/spiraldb/scandal/blob/develop/examples/table-format) and pairs a small format called `mini` with a local host across four binaries (`files`, `bounds`, `deletes`, `evolution`). Run the first from a clone of the repository:
 
 ```sh
 cargo run -p tutorial-table-format --bin files
@@ -23,7 +23,7 @@ read part-1.parquet: 1 read(s), 1029 bytes
   (20260314i64, "fay", 50i64)
 ```
 
-`reported count` is `Some(Exact(6))` from the manifest alone, before any Parquet file opens. The filter matches three rows in `part-1.parquet`, yet ScanDAL reads both Parquet files because the manifest gives it no bounds on `day`.
+`reported count` is `Some(Exact(6))` from the manifest alone, before any Parquet file opens. Because the manifest gives no bounds on `day`, ScanDAL reads both Parquet files to find the three matches in `part-1.parquet`.
 
 A `mini` table is a directory holding Parquet files and `manifest.json`:
 
@@ -41,9 +41,11 @@ A `mini` table is a directory holding Parquet files and `manifest.json`:
 }
 ```
 
-[`lib.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/table-format/src/lib.rs#L20-L68) defines the `Manifest` structs and the `schema` helper that turns `columns` into a Vortex `DType`. `DType` is Vortex's logical data type, and a table's type is a non-nullable struct. Column order in `manifest.json` defines the zero-based field ordinals. A trailing `?` marks a column nullable.
+[`lib.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/table-format/src/lib.rs#L20-L68) defines `Manifest` and turns `columns` into a non-nullable Vortex `DType::Struct`. Column order defines zero-based field ordinals, and a trailing `?` marks a column nullable.
 
 ## How the host opens a table
+
+Instead of running an `async fn`, a table format returns a `Lookup` describing what storage question to ask next so the host drives I/O with its own runtime, credentials, and caches. Opening a table takes up to two lookup chains: `TableFormat::open` resolves snapshot identity and schema into a `Table`, and `Table::plan` resolves the files needed for this query into a `Plan`. Because `Mini` returns a `ReadyTable`, its `plan` returns `Lookup::Ready` immediately with no second wait.
 
 In [`host.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/table-format/src/host.rs):
 
@@ -73,10 +75,6 @@ let query = Query {
     wanted: Wanted::All,
 };
 ```
-
-The host runs `Mini.open` through `Lookup::run` to get a `Table`, an open snapshot. It binds any filter against `table.dtype()` and runs `table.plan` to get a `Plan`.
-
-`Mini` returns a `ReadyTable`, whose `plan` method ignores the planning filter because its plan is already complete. The host still passes `bound` into `Query`, so ScanDAL evaluates the filter against the plan during the scan.
 
 ## Read the manifest
 
@@ -122,11 +120,7 @@ impl TableFormat for Mini {
 }
 ```
 
-`Options` is a `BTreeMap<String, String>`. Direct callers can bypass adapter validation, so `Mini` rejects any entries itself.
-
-`Lookup` describes what storage question to ask next instead of running an `async fn`. Keeping I/O out of the format lets the host run reads with its own runtime, credentials, and caches. `Lookup::whole` asks for a small file before its length is known, which permits a single GET on object storage.
-
-`Lookup::whole` takes two closures. The first receives the file size and returns a [cell](../reference/glossary.md#cell "A part of a plan that may still have to be read. Until then it names the bytes it needs and the function that turns them into a value.") describing how to parse the bytes. Inside `Lookup::whole`, object `0` in `Span` refers to the requested file. `Step::Ready(manifest, bytes.len())` finishes the cell and estimates retained memory from the JSON length. The second closure receives `Arc<Manifest>` and returns the next `Lookup` step.
+Direct callers can bypass adapter option validation, so `Mini` rejects any unexpected `Options` itself. `Lookup::whole` fetches a small file in one `GET` before its length is known and passes the discovered size to the first closure. That closure returns a [cell](../reference/glossary.md#cell "A part of a plan that may still have to be read. Until then it names the bytes it needs and the function that turns them into a value.") addressing object `0`, and `Step::Ready(manifest, bytes.len())` supplies the cache weight. The second closure receives `Arc<Manifest>` and returns the next `Lookup` step.
 
 ## Build a lazy plan over files
 
@@ -164,9 +158,7 @@ fn bind(
 }
 ```
 
-`Mini` requires relative paths in its manifest. `TableLocation::relative` checks that rule before `TableLocation::resolve` joins each path to `root`.
-
-`Lookup::sizes` requests every file length in one host call and returns `Option<u64>` entries in request order. The host decides how to perform that I/O. In this tutorial, `LocalHost` stats every path, including `part-0.parquet`, and logs only byte reads. Once sizes arrive, `bind` builds the plan and wraps it and `plan.cardinality(&session)` in `ReadyTable`.
+`TableLocation::relative` rejects traversal or URI schemes before `TableLocation::resolve` joins each path to `root`. `Lookup::sizes` requests every file length in one host call, returning `Option<u64>` in request order. Once sizes arrive, `bind` builds the plan and wraps it and `plan.cardinality(&session)` in `ReadyTable`.
 
 In [`table.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/table-format/src/table.rs):
 
@@ -199,13 +191,7 @@ for (i, entry) in manifest.files.iter().enumerate() {
 }
 ```
 
-The elided lines set up optional per-file deletes. Without delete metadata, `deletes` is `None`. `Mini` fails if any entry in `sizes` is `None`.
-
-Number every file contiguously from `0` in `objects` so spans can address them by `u32`. Leave `Object::revision` empty to isolate a cached handle to this scan. Set a non-empty `revision` only when `(name, revision)` permanently names immutable bytes across scans.
-
-Next, decide what to fetch when a file opens. `formats.of` picks a registered `FileFormat` by extension and skips readers that require options, so `mini` needs no dependency on `scandal-parquet`. `Span::first` picks a trailer suffix or the whole file from `file_count` and `link`.
-
-`Count::new(entry.rows)` records the file's known physical length and starts with live-row bounds equal to it. Calling `.file(reader.as_ref())` keeps those bounds exact because Parquet reports `dense()` as true. A sparse file format drops the lower bound to zero.
+Number every file contiguously from `0` in `objects` so spans can address them by `u32`, and leave `Object::revision` empty unless `(name, revision)` permanently names immutable bytes ([Cache metadata and hold shared cells](../reference/table-format-api.md#cache-metadata-and-hold-shared-cells)). `formats.of` resolves a registered `FileFormat` by extension with no dependency on `scandal-parquet`, and `Span::first` chooses a trailer suffix or whole-file read from `file_count` and `link`. `Count::new(entry.rows).file(reader.as_ref())` keeps live-row bounds exact for dense formats like Parquet and drops the lower bound to zero for sparse formats.
 
 In [`table.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/table-format/src/table.rs):
 
@@ -233,15 +219,13 @@ let plan = plan.with_counts(counts)?.with_objects(objects)?;
 Ok(attach_day_zones(plan, manifest, ends, &dtype, session))
 ```
 
-`Plan::lazy` joins files using exclusive cumulative `ends`. With `[3, 6]`, the table assigns `0..3` to `part-0.parquet` and `3..6` to `part-1.parquet`. Each file keeps its own zero-based positions `0..3`, so `"eva"` in `part-1.parquet` is file position `1` and table position `4`.
+`Plan::lazy` assigns compact cumulative `ends` when every file's row count is known, unlike fixed-stride `Directory::lazy` ([Number objects and lay out file slots](../reference/table-format-api.md#number-objects-and-lay-out-file-slots)). Keep the three integer spaces separate: with `ends = [3, 6]`, `part-1.parquet` is object `1`, `"eva"` is its file-local row `1`, and her root table position is `4` (`3 + 1`, [Random access](../internals/positions.md)).
 
-`Plan::file` wraps an unopened file with its exact row count, promised table `DType`, and footer cell. The closure runs only when a scan visits that child, so files ruled out by filters, `LIMIT`, or metadata counts never open. `bind_footer` checks the file's row count against the manifest and aligns its schema through `SchemaEvolution`.
-
-`with_counts` lets `plan.cardinality(&session)` answer before any child is built. `with_objects` lets the host map object numbers back to paths through `plan.table_paths()`.
+`Plan::file` wraps an unopened file with its exact row count, table `DType`, and footer cell. The closure runs only when a scan visits that child, so files ruled out by filters, `LIMIT`, or metadata counts never open. `with_counts` lets `plan.cardinality(&session)` answer before any child builds, and `with_objects` lets the host map object numbers back to paths through `plan.table_paths()`.
 
 ## Skip files with manifest bounds
 
-Attach table-level [facts](../reference/glossary.md#fact "Something known about stored values without reading them, such as statistics, a dictionary or a Bloom filter.") when your manifest stores per-file bounds or partition values and queries filter on them. ScanDAL can then skip files without opening their footers. The `bounds` fixture adds `min_day` and `max_day` to each file entry in `manifest.json`.
+Attach per-file [facts](../reference/glossary.md#fact "Something known about stored values without reading them, such as statistics, a dictionary or a Bloom filter.") when your manifest stores bounds or partition values so ScanDAL skips non-matching files before opening footers. The `bounds` fixture adds `min_day` and `max_day` to each file entry in `manifest.json`.
 
 In [`bounds.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/table-format/src/bounds.rs):
 
@@ -276,11 +260,7 @@ pub(crate) fn attach_day_zones(
 }
 ```
 
-The elided lines return `plan` unchanged if no bounds are present, or look up `"day"`'s `ordinal` and `day_type` in `dtype`.
-
-`bounds` builds one `Zone` per file in manifest order. `InclusiveUpper` promises that every non-null, non-NaN value in the file is at most that bound. If a format truncates upper bounds, widen them upward or omit them. `ZoneTable::from_zones` aligns those zones to the same `ends` array that `Plan::lazy` uses.
-
-`Cell::zones` defers building the `ZoneTable` until the scan needs `day` bounds. `Plan::with_field_zones` binds those zones to `[FieldOrdinal(ordinal)]`.
+Each `Zone` aligns to the same `ends` array as `Plan::lazy`, and `InclusiveUpper` promises that every non-null, non-NaN value in that file is at most the bound. Widen truncated upper bounds upward or omit them. `Cell::zones` defers building the `ZoneTable` until a query filters on `day`.
 
 ```sh
 cargo run -p tutorial-table-format --bin bounds
@@ -296,15 +276,13 @@ read part-1.parquet: 1 read(s), 1029 bytes
   (20260314i64, "fay", 50i64)
 ```
 
-In `manifest.json`, `part-0.parquet` has `max_day: 20260313`, which is below `20260314`. ScanDAL rules out `part-0.parquet` at the table root, so its 1029-byte read disappears. `LocalHost` still stats `part-0.parquet` during `Lookup::sizes`, but its footer never opens.
+Because `part-0.parquet` has `max_day: 20260313`, ScanDAL rules it out at the table root and skips its 1,029-byte read. `LocalHost` still stats `part-0.parquet` during `Lookup::sizes`, but its footer never opens.
 
 ## Exclude deleted rows
 
-Attach delete masks when your format removes rows with position delete files or deletion vectors instead of rewriting data files. ScanDAL excludes deleted rows without renumbering, so file statistics remain valid ([Plans](../internals/plans.md)).
+Attach delete masks when a format removes rows through sidecars rather than rewriting data files. ScanDAL excludes deleted rows without renumbering, keeping file statistics aligned ([Plans](../internals/plans.md)).
 
-The `deletes` fixture adds `"deletes": { "path": "part-1.del", "count": 1 }` to `part-1.parquet`'s entry in `manifest.json`, never inside the Parquet file. It writes `part-1.del` containing `1`, which is `"eva"`'s file-local position in `part-1.parquet`.
-
-In [`table.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/table-format/src/table.rs):
+The `deletes` fixture adds `"deletes": { "path": "part-1.del", "count": 1 }` to `part-1.parquet` in `manifest.json` and writes `1` into `part-1.del`, naming `"eva"`'s file-local row in `part-1.parquet`. `bind` appends delete paths after data files in `table.rs` so `Lookup::sizes` and `with_objects` number them starting at `file_count`:
 
 ```rust
 // Data files come first so each manifest index is also its object number.
@@ -321,8 +299,6 @@ let paths = manifest
     .map(|path| resolve_path(&root, path))
     .collect::<VortexResult<Vec<_>>>()?;
 ```
-
-In [`table.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/table-format/src/table.rs):
 
 ```rust
 let mut next_delete = file_count;
@@ -341,7 +317,13 @@ if let Some(deletes) = &deletes {
 }
 ```
 
-`bind` appends delete paths after data files so `Lookup::sizes` and `with_objects` cover both. `build_plan` starts `next_delete` at `file_count` so each delete file receives its matching object number.
+Passing `Some(self.count)` to `ColumnPlan::checked_flags` builds a resident `ZoneTable` from the manifest count, and ScanDAL validates the parsed `RowSet` length and bounds only when the mask actually loads. Count distinct positions because `RowSet::from_indices` deduplicates duplicate entries. Pass `None` if the manifest count is not guaranteed exact.
+
+| Manifest delete count | Files ScanDAL may skip | `RowSet` checked? | Risk of a wrong count |
+| --- | --- | --- | --- |
+| `0` | Delete file | No | Keeps deleted rows |
+| `0 < k < rows` | Neither | Yes, on load | Fails scan on mismatch |
+| `rows` | Delete file and data file | No | Drops live rows |
 
 In [`deletes.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/table-format/src/deletes.rs):
 
@@ -362,13 +344,7 @@ pub fn apply(&self, file: Arc<Plan>, session: &VortexSession) -> VortexResult<Ar
 }
 ```
 
-`delete_positions` reads the delete file into a `RowSet` with `RowSet::from_indices`. `RowSet` is ScanDAL's compact set of zero-based `u64` positions. A delete mask is a non-nullable boolean `ColumnPlan` where `true` marks a deleted row and `false` marks a live row. `Plan::deletes_over_exact` attaches that mask to an unopened `Plan::file` with a known physical row count.
-
-Because `ends` still advances by `entry.rows`, row addresses never shift. Deleting `"eva"` at file position `1` removes table position `4` and leaves `"fay"` at file position `2` and table position `5`.
-
-`count.deleting(self.count, self.count)` narrows the live-row bounds on `Count` before any file opens. Because Parquet is dense and `part-1.parquet` has one delete mask, six minus one remains exact `5`. A sparse file or overlapping masks can leave only a live-row range.
-
-Passing `Some(self.count)` to `ColumnPlan::checked_flags` attaches a resident `ZoneTable` built from the manifest count. A zero count lets ScanDAL skip the delete file. A count equal to `file.rows()` lets it skip both the delete file and the data file. ScanDAL checks the parsed `RowSet` length and bounds only if the mask loads, so the manifest count must be trustworthy. Count distinct positions because `RowSet::from_indices` deduplicates them.
+A delete mask is a non-nullable boolean `ColumnPlan` where `true` marks a deleted row. `Plan::deletes_over_exact` attaches it to an unopened `Plan::file` with a known physical row count. Because `ends` still advances by `entry.rows`, deleting `"eva"` at file row `1` removes table position `4` and leaves `"fay"` at table position `5`. `count.deleting(self.count, self.count)` narrows live-row bounds to exact `5` before any file opens.
 
 ```sh
 cargo run -p tutorial-table-format --bin deletes
@@ -384,11 +360,9 @@ read part-1.parquet: 1 read(s), 1029 bytes
   (20260314i64, "fay", 50i64)
 ```
 
-`reported count` drops to `Some(Exact(5))` and `"eva"` is excluded. `part-0.parquet` stays unopened.
-
 ## Bind a column added later
 
-Use `SchemaEvolution` when newer files carry columns that older files in the same table lack. `Mini` already wraps every footer with `bind_footer`. In the `evolution` fixture, `manifest.json` adds a nullable `note` column (`utf8?`), while only `part-1.parquet` writes it.
+Use `SchemaEvolution` when newer files carry columns absent from older files. In the `evolution` fixture, `manifest.json` adds a nullable `note` column (`utf8?`) that only `part-1.parquet` writes.
 
 In [`evolution.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/table-format/src/evolution.rs):
 
@@ -407,9 +381,7 @@ pub(crate) fn bind_footer(
 }
 ```
 
-Binding runs inside the footer cell because `Plan::file` promises the table's `DType` up front. ScanDAL rejects an opened file plan whose schema disagrees with that promise.
-
-`table.bind_file` matches columns by exact name with `Names::Exact` and passes `&[]` because `mini` supplies no per-file constants. A missing nullable column like `note` becomes a constant `NULL` subplan. A missing non-nullable column fails unless you configure an initial default.
+Binding runs inside the footer cell because `Plan::file` promises the table `DType` up front. `table.bind_file` matches columns by exact name with `Names::Exact` and turns a missing nullable column like `note` into a constant `NULL` subplan. A missing required column fails binding unless you configure an initial default.
 
 ```sh
 cargo run -p tutorial-table-format --bin evolution
@@ -432,18 +404,13 @@ read part-1.parquet: 1 read(s), 1319 bytes
   (20260314i64, "fay", 50i64, "vip")
 ```
 
-In the full scan, `part-0.parquet` produces `null` for `note`. In the filtered scan, only `"fay"` matches `note = "vip"`. Manifest bounds on `day` reject `part-0.parquet` before it opens. For `note`, ScanDAL learns the column is absent only after reading `part-0.parquet`'s footer and running `bind_footer`.
+In the full scan, `part-0.parquet` produces `null` for `note`. Unlike the `day` filter in `bounds`, this filtered scan tests only `note = "vip"`, so manifest bounds on `day` do not reject `part-0.parquet`. ScanDAL opens `part-0.parquet`'s footer and runs `bind_footer` to learn that `note` is absent and synthesize `NULL`.
 
 ## What your format promises
 
-ScanDAL trusts what a table format declares and does not recheck manifest statistics against file data. Keep your format crate free of I/O, clocks, threads, and direct file-format dependencies. The tutorial crate depends on `scandal-parquet` only because it bundles the local host and fixtures in one package.
+ScanDAL trusts manifest statistics and delete counts without rechecking them against file data. Keep your format crate free of I/O, clocks, threads, and direct file-format dependencies. The tutorial crate depends on `scandal-parquet` only because it bundles the local host and fixtures in one package.
 
-Run two checks on your format ([Test a format or an engine](testing.md)):
-
-- Enable `scandal`'s `audit` feature and call `scandal::audit::audit(&plan, &objects, &session)` with the numbered object bytes to check plan invariants and visible rows.
-- Add your standalone format crate to `.github/scripts/format-dependencies.sh` and run it to confirm no file-format crates enter its dependency tree.
-
-See the [table format reference](../reference/table-format-api.md) for the full contract and optional capabilities.
+Check your format against an independent visible-row and position oracle as shown for `Mini` in [Check table positions and trusted delete counts](testing.md#check-table-positions-and-trusted-delete-counts), call `scandal::audit::audit(&plan, &objects, &session)` with the `audit` feature enabled, and add your crate to `.github/scripts/format-dependencies.sh` to confirm no file-format crate enters its dependency tree. See [Table format reference](../reference/table-format-api.md) for the full contract.
 
 ## Register it with an engine
 
@@ -454,8 +421,10 @@ let formats = Formats::new().file(scandal_parquet::Parquet).table(Mini);
 formats.validate()?;
 ```
 
-Register your table format with `Formats::table` alongside the file formats its data files use. `Formats::validate` rejects empty or duplicate names within file formats and within table formats, ignoring ASCII case. `Formats::functions` returns lowercase stems such as `mini`, and each engine adapter prepends `scandal_`.
+Register your table format alongside the file formats its data files use. `Formats::validate` rejects empty or duplicate names within file formats and within table formats, ignoring ASCII case. `Formats::functions` returns lowercase stems such as `mini`.
 
-In [DataFusion](../engines/datafusion.md), call `scandal_datafusion::register_table_functions(&ctx, formats)`. This exposes `scandal_mini('<path>')` as a SQL table function and `STORED AS SCANDAL_MINI` for external tables. Calling the SQL table function requires a multi-thread Tokio runtime.
+- In [DataFusion](../engines/datafusion.md), `scandal_datafusion::register_table_functions(&ctx, formats)` registers `scandal_mini('<path>')` and `STORED AS SCANDAL_MINI`. Calling the SQL table function requires a multi-thread Tokio runtime.
+- In [DuckDB](../engines/duckdb.md), `db.register_formats(session, formats)` registers `scandal_mini('<path>')`.
+- Polars Rust accepts a configured `Formats` registry, while the Python package ships fixed `scan_*` entry points and adds no `scandal_mini` for a new Rust format.
 
-In [DuckDB](../engines/duckdb.md), call `db.register_formats(session, formats)`. This registers `scandal_mini('<path>')`. To wire `Formats` into your own host, see [Embed it in an engine](engine.md).
+To wire `Formats` into your own host, see [Embed it in an engine](engine.md).

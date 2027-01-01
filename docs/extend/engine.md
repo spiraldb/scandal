@@ -2,9 +2,7 @@
 
 To embed ScanDAL, you register format readers, open a [plan](../reference/glossary.md#plan "The tree with which a format describes a file or a table."), bind a query, drive workers on your own threads, pull byte-range reads, and export batches. ScanDAL owns pruning, read coalescing, read-ahead, and decoding ([How a scan runs](../internals/overview.md)).
 
-Each worker step runs to completion without blocking. Idle workers wait for a wakeup you deliver. You pull reads when your storage can start them and return bytes in any order, timed with a monotonic nanosecond clock.
-
-Every listing below comes from [`examples/engine`](https://github.com/spiraldb/scandal/tree/develop/examples/engine). Each binary generates a 40,000-row Parquet fixture in eight 5,000-row groups with columns `day`, `status`, `customer`, `amount`, and `note`. Run the serial example on Unix from a clone of the repository. The example crate imports `std::os::unix::fs::FileExt`.
+Every listing below comes from [`examples/engine`](https://github.com/spiraldb/scandal/tree/develop/examples/engine), which uses `std::os::unix::fs::FileExt` on Unix. Each binary generates a 40,000-row Parquet fixture in eight 5,000-row groups with columns `day`, `status`, `customer`, `amount`, and `note`. Run the serial example from a clone of the repository:
 
 ```console
 $ cargo run -p tutorial-engine --bin serial
@@ -42,11 +40,7 @@ pub fn open_orders(session: &VortexSession) -> VortexResult<(LocalFile, Arc<Plan
 }
 ```
 
-Local examples write the generated fixture to an unnamed temporary file. `Formats` registers file and table readers, and `formats.of` picks one by extension. Here `orders.parquet` selects Parquet without naming a file on disk. Before opening a file, a generic host also resolves `reader.check(path)` for path prerequisites. Parquet returns `Lookup::Ready(())`.
-
-A `Span` names a byte range `(object, offset, len)` in a numbered file. `Span::trailer` covers up to the last 65,535 bytes of object `0`. `reader.open` returns a [cell](../reference/glossary.md#cell "A part of a plan that may still have to be read. Until then it names the bytes it needs and the function that turns them into a value.") describing the footer without performing I/O.
-
-`load` resolves that `Cell<Arc<Plan>>` synchronously through `pread`, a tutorial helper in [`src/lib.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/lib.rs) that reads a span into a `ByteBuffer`. Because `load` returns `Arc<T>`, resolving `Cell<Arc<Plan>>` yields `Arc<Arc<Plan>>`. Cloning the inner `Arc` produces the `Arc<Plan>` that `Scan::open` expects.
+`Formats::of` picks a registered reader by extension, and a generic host also resolves `reader.check(path)` before opening. `Span::trailer` covers up to the last 65,535 bytes of object `0`, and `reader.open` returns a [cell](../reference/glossary.md#cell "A part of a plan that may still have to be read. Until then it names the bytes it needs and the function that turns them into a value.") describing the footer without performing I/O. `load` resolves that cell synchronously through `LocalFile::pread`, which reads into a `ByteBuffer` from `session.allocator()`.
 
 In [`bin/serial.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/bin/serial.rs):
 
@@ -65,9 +59,7 @@ config.clock = Arc::new(now);
 let scan = Scan::open(plan, query, config)?;
 ```
 
-`new_scan_session()` builds the `VortexSession` holding expression functions, kernels, and the buffer allocator. In `Query`, `rows: None` scans the whole plan rather than restricting to a `RowSet` of root row positions. `Emit::Project(root().bind(plan.dtype())?)` keeps every column. `ordered: true` numbers batches in row order, and `Wanted::All` asks for every surviving row.
-
-`Config::new` defaults to one worker, a 1 GiB private budget, and local-disk timing estimates. `config.clock` supplies monotonic nanoseconds via `now`, a tutorial helper in [`src/lib.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/lib.rs).
+`new_scan_session()` builds the `VortexSession` holding expression functions, kernels, and the buffer allocator. `Config::new` defaults to one worker, a 1 GiB private budget, and local-disk link priors, while `config.clock` supplies monotonic nanoseconds via `now`.
 
 In [`src/serial.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/serial.rs):
 
@@ -99,20 +91,18 @@ pub fn run_serial(
 }
 ```
 
-A `Worker` claims one slot on the scan and runs one bounded CPU turn per `worker.step(now)`. Each step returns one of four `Progress` outcomes:
+A `Worker` claims one [seat](../reference/glossary.md#seat "One of a scan's fixed worker slots, holding its per-worker scratch state. A host thread claims a seat through a Worker handle while stepping the scan.") and runs one non-blocking CPU turn per `worker.step(now)`:
 
-- `Output(batch)` delivers a `Batch`. Its `array` is a Vortex `ArrayRef` with struct type whose columns may remain encoded. Its `sequence` counts batches from zero without gaps.
-- `Continue` means the worker made progress. Step again.
-- `Idle` means no CPU work is ready, usually because tasks wait on bytes. In this serial driver, drain `scan.next_read(now())` until `None`.
-- `Done` ends the scan for every worker.
+- `Output(batch)` delivers a `Batch`. Its `array` matches the `Emit` type, which is a struct here because `plan.dtype()` is a struct, and columns may stay encoded. Its `sequence` numbers batches from zero without gaps ([Output and ordering](../reference/host-api.md#output-and-ordering)).
+- `Continue` means the worker finished a bounded turn. Step again.
+- `Idle` means no CPU task is ready. Drain `scan.next_read(now())` until `None` in this serial loop.
+- `Done` reports the shared terminal outcome and ends this worker's loop. It does not wait for sibling workers, concurrent exports, or in-flight reads, which the host must join separately ([Driving workers](../reference/host-api.md#driving-workers)).
 
-`bin/serial.rs` only inspects the field count and totals the rows in each `Batch`. An Arrow host enables `scandal`'s `arrow` feature and imports `scandal::kernel::arrow::ScanArrowExt`. Calling `batch.array.export_struct(target, options, ctx)` converts the batch using a target Arrow `Field`, `ArrowExportOptions`, and an `ExecutionCtx`. Another vector format needs a conversion layer that keeps ownership of borrowed buffers until those vectors are released.
-
-Each `Read` from `scan.next_read` is one physical byte range formed when you pull it, possibly coalesced across nearby requests. `complete_timed(sent, now, bytes)` delivers the bytes and separates transfer time from host setup so ScanDAL can estimate latency and throughput ([I/O scheduling](../internals/io.md)). If a read fails, complete it with `Err`. Dropping a `Read` lets the scan ask again and can turn a permanent failure into endless retries.
+Arrow hosts enable `scandal`'s `arrow` feature and export with `ScanArrowExt::export_struct`. Each `Read` from `scan.next_read` is formed at pull time, possibly coalescing nearby ranges. `complete_timed(sent, now, bytes)` separates transfer time from host setup ([I/O scheduling](../internals/io.md)). Complete failed reads with `Err` so ScanDAL decides whether the span was required, because dropping a `Read` lets the scan ask again.
 
 ## Cancel a scan
 
-Cancel a scan when a query is interrupted, a downstream operator fails, or a host `LIMIT` stops pulling rows. In [`cancel.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/bin/cancel.rs):
+Cancel a scan when a query is interrupted, a downstream operator fails, or a host `LIMIT` stops pulling. In [`cancel.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/bin/cancel.rs):
 
 ```rust
 let mut seen = 0;
@@ -132,11 +122,7 @@ assert_eq!(seen, 5_000);
 assert!(scan.next_read(tutorial_engine::now()).is_none());
 ```
 
-`scan.cancel(err)` drops queued tasks and wakes waiting workers so their next step returns `err`. If the scan already finished or failed, that earlier outcome stays. `scan.next_read` returns `None`, and dropping `Scan` also cancels unfinished work.
-
-Stopping reader threads and aborting in-flight async reads stays your job. Late completions are discarded safely.
-
-Here the printed error comes from the callback's `return Err(err)` exiting `run_serial`. The program then verifies that `scan.next_read` is empty without stepping another worker.
+`scan.cancel(err)` drops queued work, makes `next_read` return `None`, and wakes waiting workers to return `err` unless a terminal outcome already won. Stopping reader threads and aborting in-flight async reads stay your job ([Errors and cancellation](../reference/host-api.md#errors-and-cancellation)).
 
 ```console
 $ cargo run -p tutorial-engine --bin cancel
@@ -145,7 +131,7 @@ cancel result: host stopped after 5000 rows
 
 ## Push a filter and a projection
 
-Push projections and predicates so ScanDAL skips row groups from statistics, filters encoded columns directly, and leaves unused columns unread. In the fixture, four row groups hold `day = "2026-03-13"` and four hold `day = "2026-03-14"`. `status` is dictionary-encoded, with one row in twenty set to `"refunded"`.
+Push projections and predicates so ScanDAL skips row groups from statistics, filters encoded columns directly, and avoids decoding unused columns. In the fixture, four row groups hold `day = "2026-03-13"` and four hold `day = "2026-03-14"`, while `status` is dictionary-encoded with one row in twenty set to `"refunded"`.
 
 In [`src/filter.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/filter.rs):
 
@@ -177,11 +163,7 @@ fn project(plan: &Plan, filter: Expression) -> VortexResult<Query> {
 }
 ```
 
-`vortex_expr` builds both expressions. `pack` constructs the output struct, while `and`, `eq`, `col`, and `lit` build the predicate. Bind every expression to `plan.dtype()`, the plan's Vortex `DType`, before `Scan::open`.
-
-ScanDAL owns every conjunct in `Query::filter` and never emits a failing row. Do not re-check pushed conjuncts above the scan. Here footer statistics prune the four `2026-03-13` row groups, the dictionary settles `status`, and `note` is never read.
-
-Keep any predicate you cannot express with matching semantics, such as a host UDF, above the scan. Omit it from `Query::filter` and keep its input columns in `Emit::Project`.
+Bind every `vortex_expr` expression to `plan.dtype()` before `Scan::open`. ScanDAL owns every pushed conjunct in `Query::filter`, so do not recheck it above the scan. Here footer statistics prune the four `2026-03-13` groups, the dictionary settles `status`, and `note` is never decoded. Keep unsupported predicates such as host UDFs above the scan and retain their input columns in `Emit::Project`.
 
 ```console
 $ cargo run -p tutorial-engine --bin filter
@@ -192,35 +174,50 @@ batch 3: 250 rows, first={customer: 1001i64, amount: 5100i64}
 total: 1000 rows
 ```
 
-## Overlap work across worker and reader threads
+## Read profile counters
 
-To overlap I/O and decoding across OS threads, configure `config.workers`, `config.reads`, and two wake callbacks. `config.notify` fires when CPU work is ready for idle workers. `config.reader` fires when a reader that got `None` from `next_read` should ask again.
-
-In [`threads.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/bin/threads.rs):
+In [`profile.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/bin/profile.rs):
 
 ```rust
-#[derive(Default)]
-struct Bell {
-    rung: Mutex<u64>,
-    heard: Condvar,
+let mut query = daily_refunds(&plan)?;
+query.ordered = true;
+let scan = Scan::open(plan, query, local_config(session))?;
+assert_eq!(count_rows(&scan, &file)?, 1_000);
+for (name, value) in scan.stats().metrics() {
+    println!("{name}={value}");
 }
+```
 
-impl Bell {
-    fn ring(&self) {
-        *self.rung.lock() += 1;
-        self.heard.notify_all();
-    }
-    fn count(&self) -> u64 {
-        *self.rung.lock()
-    }
-    fn wait(&self, seen: u64) {
-        let mut rung = self.rung.lock();
-        while *rung == seen {
-            self.heard.wait(&mut rung);
-        }
-    }
-}
-// ...
+`scan.stats()` returns a snapshot, and `Stats::metrics()` yields counters, gauges, and non-zero pruning counts. Against the 40,000-row fixture, `daily_refunds` prunes four row groups and leaves 20,000 rows considered and 1,000 delivered. See [Counters](../reference/host-api.md#counters) for metric definitions and which counters require the `counters` Cargo feature.
+
+```console
+$ cargo run -p tutorial-engine --bin profile
+files=1
+files_opened=1
+files_excluded=0
+rows_considered=20000
+rows_delivered=1000
+reads=6
+bytes_read=233329
+bytes_decoded=252192
+store_hits=0
+read_ns=138053
+decode_ns=4867781
+pages_decoded=12
+values_tested=20000
+peak_bytes=212448
+...
+```
+
+## Scale out with OS threads or async I/O
+
+Overlap I/O and decoding with either OS threads or an async runtime. Both drivers follow the wake, callback, `ReaderQueue`, and shutdown rules documented in [Driving workers](../reference/host-api.md#driving-workers) and [Driving reads](../reference/host-api.md#driving-reads).
+
+### Alternative 1: Worker and reader threads
+
+For thread-pool hosts, wire `config.notify` and `config.reader` to a generation-counted condvar such as `Bell` in [`threads.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/bin/threads.rs).
+
+```rust
 let work_bell = Arc::new(Bell::default());
 let read_bell = Arc::new(Bell::default());
 let mut config = Config::new(session);
@@ -235,15 +232,7 @@ config.clock = Arc::new(now);
     let b = Arc::clone(&read_bell);
     config.reader = Arc::new(move || b.ring());
 }
-```
-
-`work_bell` wakes idle worker threads through `config.notify`. `read_bell` wakes idle reader threads through `config.reader`. Each `Bell` tracks a generation counter so a thread sleeps only when no wake arrived since it last checked.
-
-ScanDAL calls both callbacks on whichever thread publishes work or lands a read. Neither callback may re-enter `Scan` or block on a lock held by a `Scan` caller. Keep both to signaling a condvar, atomic, or channel.
-
-In [`threads.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/bin/threads.rs):
-
-```rust
+// ...
 thread::scope(|scope| -> VortexResult<()> {
     for _ in 0..readers {
         scope.spawn(|| {
@@ -289,64 +278,20 @@ thread::scope(|scope| -> VortexResult<()> {
 })?;
 ```
 
-`Scan` is shared across threads. Any thread may call `next_read`, `cancel`, and `stats`, or complete and drop a `Read`. Each `Worker` claims one of `config.workers` seats ([Workers](../internals/workers.md)) and frees it on drop. One caller drives a `Worker` at a time, though you can move it between threads between steps.
-
-Take `bell.count()` before calling `worker.step` or `scan.next_read`, then wait only if the count is unchanged. Otherwise a reader can land bytes and ring `config.notify` after `step` returns `Idle` and before the worker enters `wait`. After joining every worker, set `done` and ring `read_bell` so sleeping readers exit.
-
-`daily_refunds` sets `ordered: false`, emitting batches as each [stretch](../reference/glossary.md#stretch "A range of rows in a file that is filtered together.") finishes. Set `ordered: true` and reorder on `batch.sequence` if your host needs row order.
-
-Sample run. Worker IDs and batch arrival order vary across runs:
+Sampling `bell.count()` before `worker.step` or `scan.next_read` prevents lost wakeups, and setting `done` plus ringing `read_bell` after joining workers exits sleeping readers. Because `daily_refunds` sets `ordered: false`, batches arrive as each [stretch](../reference/glossary.md#stretch "A range of rows in a file that is filtered together.") finishes. Set `ordered: true` and reorder on `batch.sequence` when downstream needs row order.
 
 ```console
 $ cargo run -p tutorial-engine --bin threads
-worker 3 -> batch 0: 250 rows
-worker 0 -> batch 1: 250 rows
-worker 3 -> batch 2: 250 rows
-worker 0 -> batch 3: 250 rows
+worker 1 -> batch 0: 250 rows
+worker 1 -> batch 1: 250 rows
+worker 1 -> batch 2: 250 rows
+worker 1 -> batch 3: 250 rows
 total: 1000 rows in 4 batches
 ```
 
-## Drive an async host over an object store
+### Alternative 2: Async tasks over object storage
 
-Use an async driver instead of OS reader threads on an executor such as Tokio or over high-latency object storage. The example loads the fixture into an in-memory `object_store::memory::InMemory` store.
-
-In [`object-store.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/bin/object-store.rs):
-
-```rust
-let tail = Span::trailer(0, file_len);
-let plan = Load::new(&reader.open(tail, &session), &session, &[])
-    .run_async(|s| fetch(store.as_ref(), &key, s), || async {})
-    .await?;
-let plan = Arc::clone(plan.as_ref());
-```
-
-`Load::run_async` resolves the footer without blocking executor threads. Passing `&[]` leaves objects unnamed for caching.
-
-In [`object-store.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/bin/object-store.rs):
-
-```rust
-let progress = Arc::new(Notify::new());
-let reader_wake = Arc::new(Notify::new());
-let mut config = Config::new(session);
-config.workers = workers;
-config.reads = 32;
-config.link = LinkEstimate::OBJECT_STORE;
-config.clock = Arc::new(now);
-{
-    let p = Arc::clone(&progress);
-    config.notify = Arc::new(move || p.notify_waiters());
-}
-{
-    let r = Arc::clone(&reader_wake);
-    config.reader = Arc::new(move || r.notify_waiters());
-}
-```
-
-`Config::new` defaults `config.reads` to `usize::MAX`. Setting `config.reads = 32` caps concurrent reads for this store. Separately, `config.link = LinkEstimate::OBJECT_STORE` seeds the initial link estimate until live timings replace it.
-
-`config.notify` wakes idle workers through `progress`, and `config.reader` wakes the reader driver through `reader_wake`. Wire `config.reader` only to a task that pulls reads, never to an idle worker calling `more_reads`.
-
-In [`object-store.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/bin/object-store.rs):
+For async executors or high-latency object storage, open footers with `Load::run_async`, set `config.link = LinkEstimate::OBJECT_STORE`, and spawn read tasks through `ReaderQueue::fill` so each task calls `slot.next_read` only when it starts. In [`object-store.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/bin/object-store.rs):
 
 ```rust
 impl Readers {
@@ -371,20 +316,13 @@ impl Readers {
         }
     }
 }
-```
-
-`ReaderQueue::fill` yields one `QueuedReader` slot per task to spawn. Follow four rules when queuing async reads:
-
-1. Queue a chance to pull with `ReaderQueue::fill` instead of calling `scan.next_read` before `tokio::spawn`.
-2. Call `slot.next_read` only when the spawned task runs, so ScanDAL forms the read from current demand.
-3. Accept `None` and exit if demand has disappeared or coalesced away.
-4. Refill the queue after every worker step and every read completion.
-
-A formed read can still span gaps between needed ranges ([I/O scheduling](../internals/io.md)).
-
-In [`object-store.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/bin/object-store.rs):
-
-```rust
+// ...
+let tail = Span::trailer(0, file_len);
+let plan = Load::new(&reader.open(tail, &session), &session, &[])
+    .run_async(|s| fetch(store.as_ref(), &key, s), || async {})
+    .await?;
+let plan = Arc::clone(plan.as_ref());
+// ...
 // A memory reservation can become available while every worker is asleep.
 let driver = Arc::clone(&readers);
 let mut wake_driver = JoinSet::new(); // Dropping the set aborts the task on every exit.
@@ -433,22 +371,72 @@ while let Some(res) = tasks.join_next().await {
 }
 ```
 
-Each worker task loops until `Progress::Done` and returns its row count to the `JoinSet`. Yielding periodically keeps CPU-bound decoding from starving network tasks. Registering `progress.notified()` before `worker.step` closes the same lost-wakeup race as `Bell::count`. Calling `worker.handoff(None)` excludes asynchronous batch consumption from ScanDAL's host-cost estimate.
-
-Abort `wake_driver` once workers finish, because it holds an `Arc<Readers>` that retains `Scan`. Stop it on error paths too. In this example, an early `?` inside the `join_next` loop returns before `wake_driver.abort()`.
-
-Sample run. The read count varies with concurrency:
+Keeping `wake_driver` in a `JoinSet` aborts it on every exit, including early worker errors, so it cannot keep `Scan` alive. Periodic `yield_now()` prevents CPU-bound decoding from starving network tasks, and `worker.handoff(None)` excludes async consumption from ScanDAL's host-cost estimate. Sample run, where read count varies with concurrency:
 
 ```console
 $ cargo run -p tutorial-engine --bin object-store
-total: 1000 rows (8 reads)
+total: 1000 rows (6 reads)
 ```
 
-## Add a runtime filter from a join
+## Fetch shuffled rows by position
 
-Use a [runtime filter](../reference/glossary.md#runtime-filter "A filter that a join or a Top-N produces while the scan is running.") on a hash-join probe side where unmatched rows can be discarded, such as an inner or semi join ([Runtime filters](../internals/runtime-filters.md)). Never apply it to an outer join where unmatched probe rows must survive.
+Training loops and external indexes read arbitrary row addresses out of order, often with duplicates and several batches announced ahead. Enable `scandal`'s `gather` feature and drive [`Gather`](../internals/positions.md) over the same pinned `Plan`. In [`positions.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/bin/positions.rs):
 
-In [`join.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/bin/join.rs):
+```rust
+let gather = Gather::open(plan, vec![2], local_config(session))?; // customer
+let requests = [[5_008, 40_000, 2, 5_008], [19, 0, 8, 2], [39_999, 7, 5, 4]];
+for (id, rows) in requests.iter().enumerate() {
+    gather.announce(id as u64, Arc::from(*rows))?;
+}
+gather.end();
+
+let mut delivered = 0;
+loop {
+    let batch = match gather.pop()? {
+        Poll::Ready(Some(batch)) => batch,
+        Poll::Ready(None) => break,
+        Poll::Pending => {
+            if !gather.turn()? {
+                let read = gather
+                    .next_read(now())
+                    .ok_or_else(|| vortex_err!("gather stalled"))?;
+                let sent = now();
+                let bytes = file.pread(read.span());
+                read.complete_timed(sent, now, bytes);
+            }
+            continue;
+        }
+    };
+    // ...
+    let mut missing = batch.missing().iter().copied().peekable();
+    for (slot, row) in (0u32..).zip(rows) {
+        if missing.next_if_eq(&slot).is_some() {
+            assert_eq!(row, 40_000);
+            result.push("missing".to_owned());
+        } else {
+            let customer = values.next().ok_or_else(|| vortex_err!("short batch"))?;
+            assert_eq!(*customer, i64::try_from(row % 2_000 + 1)?);
+            result.push(customer.to_string());
+        }
+    }
+```
+
+Announce upcoming batches with `gather.announce(id, positions)` and call `gather.end()` after the last one. Drive `gather.pop()`, `gather.turn()`, and `gather.next_read(now())` until `Poll::Ready(None)`. Results arrive in announcement order with request order and duplicates preserved, so `5_008` appears twice in batch 0. Deleted or out-of-range positions such as `40_000` are omitted from `batch.array` and reported by zero-based request ordinal in `batch.missing()` ([Output and ordering](../reference/host-api.md#output-and-ordering)).
+
+```console
+$ cargo run -p tutorial-engine --bin positions
+batch 0: [5008, 40000, 2, 5008] -> customers [1009, missing, 3, 1009]
+batch 1: [19, 0, 8, 2] -> customers [20, 1, 9, 3]
+batch 2: [39999, 7, 5, 4] -> customers [2000, 8, 6, 5]
+```
+
+## Pushdown recipes
+
+The join and Top-N recipes below use `refunds`, which filters only `status = "refunded"` across both days. Full eligibility and merge rules live in [Describing a query](../reference/host-api.md#describing-a-query) and [Runtime filters](../reference/host-api.md#runtime-filters).
+
+### Runtime filter from a join
+
+Use a [runtime filter](../reference/glossary.md#runtime-filter "A filter that a join or a Top-N produces while the scan is running.") on a hash-join probe side where unmatched rows can be dropped ([Runtime filters](../internals/runtime-filters.md)). In [`join.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/bin/join.rs):
 
 ```rust
 let join = JoinFilter::default();
@@ -465,22 +453,16 @@ keys.finish();
 let scan = Scan::open(plan, query, local_config(session))?;
 ```
 
-Unlike `daily_refunds`, `refunds` filters only `status = "refunded"` across both days. Wrap a `JoinFilter` in an `Advice` and pass it in `Wanted::Candidates`. Feed non-null integer build keys into `join.build(estimated_rows, budget_bytes)`. Call `finish()` only after exhausting the build side without error, because calling it early or on failure drops matches.
-
-This example publishes the keys before opening the scan. A concurrent engine can open the probe scan first and publish while it runs.
-
-Candidates pass `Query::filter`, but they can still include nonmembers even after publication. Keys outside the bitset budget fall back to a `[min, max]` range, and null probe keys always survive. Probing your join hash table stays your job.
+Pass the `Advice` in `Wanted::Candidates` and call `keys.finish()` only after exhausting the build side without error, or you will drop valid matches. Candidates can still include nonmembers and null probe keys, so probing your join hash table stays your job.
 
 ```console
 $ cargo run -p tutorial-engine --bin join
 join candidates: 60 rows
 ```
 
-## Push LIMIT and Top-N
+### LIMIT and Top-N
 
-Push row limits and leading `ORDER BY ... LIMIT` keys only when no host filter or join check sits above the scan. Otherwise rows rejected by the host count toward the limit. Here `refunds` covers both days, unlike `daily_refunds`.
-
-In [`topn.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/bin/topn.rs):
+Push row limits and leading `ORDER BY ... LIMIT` keys only when no host filter or join check sits above the scan. In [`topn.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/bin/topn.rs):
 
 ```rust
 let mut limit = refunds(&plan)?;
@@ -506,18 +488,16 @@ query.wanted = if key.supported() {
 };
 ```
 
-Pass `Wanted::First(n)` for a row limit, using `limit + offset` if your host strips an offset above the scan. ScanDAL returns at most `n` rows. For aggregated queries, `First` counts surviving input rows before aggregation.
-
-Pass `Wanted::TopN` after checking `OrderKey::supported()`. Match `FloatOrder` to your engine's `NaN` and `-0.0` rules. Set `complete: false` when trailing sort keys remain in your host so ties at the cutoff survive. ScanDAL narrows candidates with a tightening cutoff, but `TopN` can still return extra rows. Final sorting, tie-breaking, and applying `offset` and `limit` stay your job.
+Pass `limit + offset` to `Wanted::First`, and set `complete: false` on `Wanted::TopN` when trailing sort keys remain in your host. `TopN` can still return extra candidates, so final sorting, tie-breaking, and applying `offset` and `limit` stay your job.
 
 ```console
 $ cargo run -p tutorial-engine --bin topn
 first-10: 10 rows; top-5 candidates: 5 rows
 ```
 
-## Push aggregates
+### Aggregates
 
-Push scalar or grouped reductions when a query aggregates directly over a scan. ScanDAL can answer from metadata or aggregate encoded columns directly ([Aggregates](../internals/aggregates.md)). In [`aggregate.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/bin/aggregate.rs):
+Push scalar or grouped reductions when a query aggregates directly over a scan ([Aggregates](../internals/aggregates.md)). In [`aggregate.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/bin/aggregate.rs):
 
 ```rust
 let keys = vec![col("status").bind(plan.dtype())?];
@@ -535,9 +515,6 @@ let query = Query {
     ordered: false,
     wanted: Wanted::All,
 };
-let config = local_config(session.clone());
-let scan = Scan::open(Arc::clone(&plan), query, config)?;
-let mut ctx = ExecutionCtx::new(session);
 // ...
 // The footer alone can answer an unfiltered COUNT(*).
 let scalar_q = Query {
@@ -555,9 +532,7 @@ merger.merge(&partial, &mut ctx)?;
 let values = merger.finish()?;
 ```
 
-For grouped aggregates, pass key expressions and `AggRequest` measures in `Emit::grouped_aggregate`. ScanDAL emits partial states, not final groups. Each batch carries keys `k0..` and states `a0..`, and the same key can repeat across batches. Merging partials, finalizing, and running `HAVING` stay your job. On `2026-03-14`, the four `refunded` partials sum to 1,000 rows and 5,090,000 in amount.
-
-For scalar aggregates, pass `AggRequest` items in `Emit::scalar_aggregate`. When the query is unfiltered (`rows: None`, `filter: None`, `Wanted::All`), check `Query::metadata_partial` before `Scan::open`. If it returns `Some`, merge the partial with `PartialMerger` or your own reducer and skip the scan, using zero additional reads after opening the footer. If it returns `None`, open and run the scan normally. The example errors on `None` only because it expects this fixture to qualify.
+Grouped scans emit partial states (`k0..`, `a0..`), and the same key can repeat across batches or within a single batch. Merging partials, finalizing, and evaluating `HAVING` stay your job. For unfiltered scalar aggregates, check `Query::metadata_partial` before `Scan::open` to answer from metadata with zero extra reads.
 
 ```console
 $ cargo run -p tutorial-engine --bin aggregate
@@ -570,7 +545,7 @@ metadata COUNT(*): 40000u64 (0 reads, 12 grouped partials)
 
 ## Install an allocator, a memory budget, and a cache
 
-Install an allocator, a shared budget, or a metadata store when your engine tracks heap use, shares memory limits across scans, or reads the same files repeatedly. In [`memory.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/bin/memory.rs):
+In [`memory.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/bin/memory.rs):
 
 ```rust
 let alloc = CountingAllocator::default();
@@ -592,66 +567,18 @@ config.store = Some(Arc::clone(&store));
 config.objects = objects.clone();
 ```
 
-- **Allocating buffers.** Pass an `allocator_api2::alloc::Allocator` to `MemorySessionExt::with_allocator` so decoded buffers come from your heap. Supply read bytes backed by the same session allocator when completing reads. The tutorial helper `pread` allocates a plain `Vec` instead.
-- **Sharing reservations.** A shared bank is optional, and `Config::new` defaults to a 1 GiB private budget per scan. To share one across scans, build a `Memory` with `Memory::shared_accounted`, passing a stable `pool_id` and a `MemoryAccount`. Keep `grow` and `shrink` non-blocking, infallible, and free of calls back into `Memory`. The budget is soft: speculative work stops at the cap, while each scan can exceed it to finish its oldest work ([Memory](../internals/memory.md)). Taking a `Batch` releases the queued output charge from ScanDAL's bank, so retained batches count against yours. Borrowed read buffers keep their charge in the bank until you drop the array.
-- **Reusing metadata.** Share a `Store` across scans and name each file in `Config::objects` with `Sources` of `Object` entries ([Caching](../internals/caching.md)). Set `Object::revision` (such as `b"v1"`) only when `(name, revision)` permanently names immutable bytes. Leave `revision` empty otherwise.
+Install an `allocator_api2::alloc::Allocator` via `MemorySessionExt::with_allocator` and allocate read buffers through the same session allocator, as `LocalFile::pread` does, so both read bytes and decoded arrays count under your allocator. Share one `Memory` across concurrent scans with `Memory::shared_accounted` and non-blocking `MemoryAccount` hooks. The budget is soft: speculative work pauses at the cap while each scan's oldest work finishes. See [Charges follow buffers](../internals/memory.md#charges-follow-buffers) for who pays for each buffer and when charges end. Share a `Store` across scans with non-empty `Object::revision` only when `(name, revision)` permanently names immutable bytes ([Metadata cache](../internals/caching.md)).
 
 ```console
 $ cargo run -p tutorial-engine --bin memory
-run 1: peak_bytes=212448, store_hits=0, alloc_live=454392
-run 2: peak_bytes=212448, store_hits=40, alloc_live=454392
+run 1: peak_bytes=212448, store_hits=0, alloc_live=520183
+run 2: peak_bytes=212448, store_hits=40, alloc_live=520183
 ```
 
-Run 2 hits the metadata store instead of re-parsing cached entries.
-
-## Read profile counters
-
-In [`profile.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/bin/profile.rs):
-
-```rust
-let mut query = daily_refunds(&plan)?;
-query.ordered = true;
-let scan = Scan::open(plan, query, local_config(session))?;
-assert_eq!(count_rows(&scan, &file)?, 1_000);
-for (name, value) in scan.stats().metrics() {
-    println!("{name}={value}");
-}
-```
-
-Call `scan.stats()` during or after a scan to obtain a `Stats` snapshot. `Stats::metrics()` yields `(name, u64)` pairs mixing cumulative counters (such as `reads` and `rows_delivered`) with current gauges (such as `peak_bytes` and `bytes_in_flight`), plus non-zero pruning counts.
-
-Against the 40,000-row fixture, `daily_refunds` prunes the four `2026-03-13` row groups from footer statistics. That leaves 20,000 rows considered in the four `2026-03-14` groups and 1,000 refunded rows delivered.
-
-Sample run. Reads and timings vary across runs:
-
-```console
-$ cargo run -p tutorial-engine --bin profile
-files=1
-files_opened=1
-files_excluded=0
-rows_considered=20000
-rows_delivered=1000
-reads=6
-bytes_read=233329
-bytes_decoded=252192
-store_hits=0
-read_ns=94949
-decode_ns=4669878
-pages_decoded=12
-values_tested=20000
-peak_bytes=212448
-...
-```
+Run 2 reuses cached entries from `Store` instead of re-parsing them.
 
 ## Open tables through Formats
 
-To open table formats such as Iceberg or Delta Lake through the same registry:
+Register table formats alongside file readers on `Formats::new().file(...).table(...)` and drive `TableFormat::open` and `Table::plan` through `Lookup::run` or `Lookup::run_async` ([How the host opens a table](table-format.md#how-the-host-opens-a-table)). Probe `table.plan(None)` first: if it returns `Lookup::Ready(plan)`, use that plan immediately without a second lookup, and always keep the bound filter on `Query::filter`.
 
-1. Register table formats alongside file readers on `Formats::new().file(...).table(...)`.
-2. Drive `TableFormat::open` with `Lookup::run` or `Lookup::run_async` over your `lookup::Host` or `lookup::AsyncHost`.
-3. Inspect `table.dtype()` and pre-filter `table.count()` on the returned `Table`.
-4. Probe `table.plan(None)`. If it returns `Lookup::Ready(plan)`, use that plan without driving pending work.
-5. Otherwise bind your filter to `table.dtype()` and drive `table.plan(bound.as_ref())` to resolve the plan.
-6. Keep the bound filter on `Query::filter`, because a table format may ignore the planning filter ([Add a table format](table-format.md)).
-
-Every `Config`, `Query`, `Wanted`, and `Emit` option and what each adapter supplies is listed in the [Host API reference](../reference/host-api.md).
+For every `Config`, `Query`, `Wanted`, `Emit`, and C API option, see [Host reference](../reference/host-api.md).

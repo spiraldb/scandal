@@ -6,7 +6,7 @@ ScanDAL prices each choice in expected nanoseconds added or saved. A wrong estim
 
 ## Ordering conditions
 
-To price a condition on a [stretch](../reference/glossary.md#stretch "A range of rows in a file that is filtered together."), we track two elimination rates—the share of tested rows it removes (`c`) and the share of stretches it leaves empty (`e`)—starting both at `0.5` with a Laplace prior:
+To price a condition on a [stretch](../reference/glossary.md#stretch "A range of rows in a file that is filtered together."), we track two elimination rates, the share of tested rows it removes (`c`) and the share of stretches it leaves empty (`e`), starting both at `0.5` with a Laplace prior:
 
 ```text
 c  =  (rejected + 0.5) / (tested + 1)
@@ -39,7 +39,7 @@ e₁·P₂ + c₁·R₂  >  e₂·P₁ + c₂·R₁
 
 In general, we insert each remaining condition before delivery at the legal position minimizing `T`, keeping fallible conditions such as division or checked casts behind their guards. A plain sort cannot replace this: pairwise preferences can cycle when `e ≠ c`, conditions can share columns, and guards restrict legal positions. When every remaining condition is unguarded, reads disjoint columns, and has `e = c`, the rule reduces to [Hellerstein and Stonebraker](https://doi.org/10.1145/170035.170078) and we sort by `(P + R) / c`.
 
-Clustered values, such as dates or bulk loads, push `e` toward `c`; scattered values keep `e` near zero. Table 1 evaluates the two-condition rule for a cheap condition (`P = 3 ms`, `R = 0`, `c = 0.9`) and a slower one (`P = 5 ms`, `R = 1 ms`, `c = e = 0.8`).
+Clustered values, such as dates or bulk loads, push `e` toward `c`. Scattered values keep `e` near zero. Table 1 evaluates the two-condition rule for a cheap condition (`P = 3 ms`, `R = 0`, `c = 0.9`) and a slower one (`P = 5 ms`, `R = 1 ms`, `c = e = 0.8`).
 
 | Passing rows of cheap condition | Cheap `e` | Saved by cheap | Saved by expensive | Runs first |
 | --- | ---: | ---: | ---: | --- |
@@ -65,13 +65,13 @@ bytes / throughput
 - `D` — `max(1, min(depth, parallel))`, effective read depth bounded by current depth and useful storage concurrency ([I/O scheduling](io.md)).
 - `W` — `min(workers, spans)`, effective workers.
 
-The `1 / spans` term amortizes a round trip over remaining stretches; `new_reads / D` charges each fresh request for one storage slot. With one stretch left, `spans = 1` and `W = 1`, so it pays the full round trip and full CPU time even on eight workers. Latency, throughput, and concurrency come from [completed reads](io.md), CPU time from earlier stretches, and bytes in memory cost nothing.
+The `1 / spans` term amortizes a round trip over remaining stretches. `new_reads / D` charges each fresh request for one storage slot. With one stretch left, `spans = 1` and `W = 1`, so it pays the full round trip and full CPU time even on eight workers. Latency, throughput, and concurrency come from [completed reads](io.md), CPU time from earlier stretches, and bytes in memory cost nothing.
 
 ## Optional facts
 
-A Bloom filter, page index, or separate dictionary is an optional [fact](../reference/glossary.md#fact "Something known about stored values without reading them, such as statistics, a dictionary or a Bloom filter.") fetched only when expected saving exceeds its `price` per covered stretch. Rejecting a stretch skips this condition and everything ordered ahead of it, saving `reject`; later steps would have been skipped by the condition itself. Proving all rows pass skips only this condition.
+A Bloom filter, page index, or separate dictionary is an optional [fact](../reference/glossary.md#fact "Something known about stored values without reading them, such as statistics, a dictionary or a Bloom filter.") fetched only when expected saving exceeds its `price` per covered stretch. Rejecting a stretch skips this condition and everything ordered ahead of it, saving `reject`. Later steps would have been skipped by the condition itself. Proving all rows pass skips only this condition.
 
-A cold fact starts with a `0.5` rejection prior; afterward, observed rejection and acceptance rates weight those two outcomes. When expected saving falls below `price`, credit and debt schedule probes:
+A cold fact starts with a `0.5` rejection prior. Afterward, observed rejection and acceptance rates weight those two outcomes. When expected saving falls below `price`, credit and debt schedule probes:
 
 ```text
 credit  =  1  +  age × saving / (saving + price)

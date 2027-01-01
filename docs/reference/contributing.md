@@ -202,7 +202,7 @@ Planning, scheduling, and decoding are sans-IO. The scan library holds no future
 
 ## Measuring performance
 
-Count physical work first using `Scan::stats()`. Enable `--features counters` on `scandal`, or `--features counts` on `scandal-datafusion`, before reading detailed decoder and condition counters, which otherwise print zero. Profile hotspots with the `samply` Cargo profile, `perf stat`, or `valgrind --tool=cachegrind`.
+Count physical work first using `Scan::stats()`. Enable `--features counters` on `scandal`, or `--features counts` on `scandal-datafusion`, to collect detailed work counters, which are otherwise absent from the profile. Profile hotspots with the `samply` Cargo profile, `perf stat`, or `valgrind --tool=cachegrind`.
 
 Next, compare two builds on the smallest workload that runs the changed path with [`benchmarks/ab.py`](https://github.com/spiraldb/scandal/blob/develop/benchmarks/ab.py). On Linux, `ab.py` pins both processes to the same cores, alternates them in short time slices, and swaps start order each round so background load slows both alike. Project convention treats differences under 3% as noise, not a statistical guarantee.
 

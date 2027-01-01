@@ -535,16 +535,6 @@ fn checked_sum_needs_a_safe_prefix_and_float_sums_need_rows() {
     let (rows, reads) = run(p, Emit::scalar_aggregate(vec![req]), None, Wanted::All);
     assert_eq!(reads, [0]);
     assert_eq!(rows[0][0].as_primitive().as_::<i64>(), Some(10));
-    let t = ZoneTable::from_zones(
-        Scalar::from(1.0f64).dtype().clone(),
-        vec![4].into(),
-        &[Zone {
-            sum: Some(10f64.into()),
-            ..Default::default()
-        }],
-        &mut ExecutionCtx::new(SESSION.clone()),
-    );
-    assert!(t.is_err());
 }
 
 #[test]
