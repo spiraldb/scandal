@@ -153,6 +153,7 @@ int main(int argc, char **argv) {
         assert(!ibsc_project(h, (const uint8_t *)"flag", 4, flag, sizeof(flag) - 1));
         assert(ibsc_group(h, 2) < 0);
         assert(!ibsc_group(h, distinct));
+        assert(ibsc_project(h, (const uint8_t *)"UserID", 6, NULL, 0) < 0);
         uint64_t empty_groups = 0, nonempty_groups = 0;
         while ((n = ibsc_next(h, 1)) != 0) {
             if (n == -2) continue;

@@ -215,7 +215,7 @@ fail:
 
 int32_t ibsc_project(local *h, const uint8_t *name, size_t len,
                      const uint8_t *expr, size_t n) {
-    if (!h->load) return -1;
+    if (!h->load || h->mode != PROJECT) return -1;
     int32_t rc = ibq_project(h->builder, name, len, expr, n);
     if (!rc && n) h->expressions = true;
     if (!rc) h->columns++;
