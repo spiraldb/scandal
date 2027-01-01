@@ -12,7 +12,7 @@ arrow-schema.workspace = true
 object_store.workspace = true
 parking_lot.workspace = true
 parquet.workspace = true
-scandal = { path = "../../crates/scandal" }
+scandal = { path = "../../crates/scandal", features = ["gather"] }
 scandal-parquet = { path = "../../crates/scandal-parquet" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync"] }
