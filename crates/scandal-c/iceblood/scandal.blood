@@ -69,13 +69,15 @@ priv fn scandal_can_total(spec: ScanSpec) -> bool {
 /// steps. Scan filters run below those steps and must be ruled out separately.
 /// Keep every tie on the first key for the sink to resolve with later keys.
 priv fn scandal_can_count_places(spec: ScanSpec, order: ScanOrder) -> bool {
+    // scan_order sets want to zero for residual filters. A necessary
+    // substring alongside an exact pushed LIKE cannot remove another row.
     if !spec.brief || order.want == 0 || spec.limit_exact != 0 || spec.numbers is .Some(_) ||
        spec.members.len() > 0 || spec.either.len() > 0 || spec.inside.len() > 0 || spec.among.len() > 0 ||
        spec.inner.len() > 0 || spec.fields.len() > 0 || spec.search.len() > 0 { return false }
     for c in 0..spec.columns.len() {
         let col: view Column = spec.columns[c]
         if col.counted || col.only_null || col.screened || col.screened_only || (col.within.len() > 0 && !scandal_nonempty(col)) ||
-           col.areas.len() > 0 || col.inside == .Some(true) || is_filtered(spec, c) || col.step > 0 ||
+           col.areas.len() > 0 || col.inside == .Some(true) || (is_filtered(spec, c) && !(col.holds is .Some(_) && spec.scandal_filters.len() > 0 && col.one_of.len() == 0 && spec.ranges.len() == 0)) || col.step > 0 ||
            (col.limits is .Some(_) && col.of is .None) { return false }
     }
     true
@@ -87,20 +89,9 @@ priv fn scandal_order_key(key: Column) -> bool {
     key.kind == .Int && !key.uuid && !key.counted && (key.unit is .None | .Micros)
 }
 
-/// A totals request has no file identity in its output. Keep file-relative
-/// selections, ordering and per-file inputs on the individual file path.
+/// The scheduler claims the entire manifest under the scan lock.
 priv fn scandal_listing(plan: Plan) -> bool {
-    let spec: view ScanSpec = plan.spec
-    if plan.files.len() < 2 || plan.files[0].format != .Scandal || spec.place is .Some(_) ||
-       spec.only is .Some(_) || spec.emit_ordered || !scandal_can_total(spec) { return false }
-    for i in 0..plan.files.len() {
-        let f: view DataFile = plan.files[i]
-        if f.format != .Scandal || plan.src[i].local || !objstore.plain_url(f.url).starts_with("s3://") ||
-           f.keep.len() > 0 || f.beside != 0 || f.same.any(|v: bool| -> bool { v }) ||
-           f.tallies.len() > 0 || f.fars.len() > 0 || f.inline.len() > 0 ||
-           f.encryption_key.len() > 0 || !f.deleted.is_empty() || f.keyed.len() > 0 { return false }
-    }
-    true
+    plan.files.len() > 1 && plan.files[0].format == .Scandal
 }
 
 /// Each worker drives its scan to completion on the calling thread.
@@ -109,21 +100,25 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
 {
     let f: view DataFile = plan.files[i]
     let spec: view ScanSpec = plan.spec
-    if f.beside != 0 { fail unsupported(f.url, "ScanDAL: f.beside") }
-    if f.same.any(|v: bool| -> bool { v }) { fail unsupported(f.url, "ScanDAL: f.same") }
-    if f.tallies.len() > 0 { fail unsupported(f.url, "ScanDAL: f.tallies") }
-    if f.fars.len() > 0 { fail unsupported(f.url, "ScanDAL: f.fars") }
+    for k in i..plan.files.len() {
+        let f: view DataFile = plan.files[k]
+        if f.format != .Scandal { fail unsupported(f.url, "ScanDAL mixed formats") }
+        if f.beside != 0 { fail unsupported(f.url, "ScanDAL: f.beside") }
+        if f.same.any(|v: bool| -> bool { v }) { fail unsupported(f.url, "ScanDAL: f.same") }
+        if f.tallies.len() > 0 { fail unsupported(f.url, "ScanDAL: f.tallies") }
+        if f.fars.len() > 0 { fail unsupported(f.url, "ScanDAL: f.fars") }
+        if !plan.src[k].local && !objstore.plain_url(f.url).starts_with("s3://") { fail unsupported(f.url, "ScanDAL storage") }
+        if f.inline.len() > 0 { fail unsupported(f.url, "ScanDAL: f.inline") }
+        if f.encryption_key.len() > 0 { fail unsupported(f.url, "ScanDAL: f.encryption_key") }
+        if !f.deleted.is_empty() { fail unsupported(f.url, "ScanDAL: !f.deleted.is_empty()") }
+        if f.keyed.len() > 0 { fail unsupported(f.url, "ScanDAL: f.keyed") }
+    }
     if spec.nearest is .Some(_) { fail unsupported(f.url, "ScanDAL: spec.nearest") }
     if spec.emit_trim is .Some(_) { fail unsupported(f.url, "ScanDAL: spec.emit_trim") }
     if spec.whole { fail unsupported(f.url, "ScanDAL: spec.whole") }
     // by_line keeps a sorted Top sink. Its bar can skip later files, but
     // ScanDAL batches within this file may arrive in any order.
     if spec.in_order && spec.line() is .None { fail unsupported(f.url, "ScanDAL: spec.in_order") }
-    if !plan.src[i].local && !objstore.plain_url(f.url).starts_with("s3://") { fail unsupported(f.url, "ScanDAL storage") }
-    if f.inline.len() > 0 { fail unsupported(f.url, "ScanDAL: f.inline") }
-    if f.encryption_key.len() > 0 { fail unsupported(f.url, "ScanDAL: f.encryption_key") }
-    if !f.deleted.is_empty() { fail unsupported(f.url, "ScanDAL: !f.deleted.is_empty()") }
-    if f.keyed.len() > 0 { fail unsupported(f.url, "ScanDAL: f.keyed") }
     if spec.sieves.len() > 0 { fail unsupported(f.url, "ScanDAL: spec.sieves") }
     if spec.emit_ordered { fail unsupported(f.url, "ScanDAL: spec.emit_ordered") }
     if spec.only_groups is .Some(_) { fail unsupported(f.url, "ScanDAL: spec.only_groups") }
@@ -135,14 +130,21 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     if h == 0 { fail bad_table(f.url, "ScanDAL open failed") }
     defer objstore.ScanDAL.sc_close(h)
     if files > 1 {
-        for file in plan.files {
-            if objstore.ScanDAL.sc_add(h, objstore.plain_url(file.url)) != 0 { fail bad_table(file.url, "ScanDAL listing add failed") }
+        for k in 0..files {
+            let file: view DataFile = plan.files[k]
+            if objstore.ScanDAL.sc_add(h, if plan.src[k].local { plan.src[k].at } else { objstore.plain_url(file.url) }) != 0 { fail bad_table(file.url, "ScanDAL listing add failed") }
         }
         if objstore.ScanDAL.sc_finish(h) != 0 { fail bad_table(f.url, "ScanDAL listing open failed") }
     }
     // kept_files resolves the URL and preserves the first scan's file number.
     let subset: bool = spec.only is .Some(_) || f.keep.len() > 0
-    if subset && objstore.ScanDAL.sc_only(h, f.keep) != 0 { fail bad_table(f.url, "ScanDAL row selection failed") }
+    if subset {
+        let rows: Vec<u64> = []
+        for k in 0..files {
+            for row in plan.files[k].keep { rows.push(place_of(k, row).to_u64()) }
+        }
+        if objstore.ScanDAL.sc_only(h, rows) != 0 { fail bad_table(f.url, "ScanDAL row selection failed") }
+    }
     // by_line includes OFFSET and only counts safe, row-preserving steps.
     // A file prefix suffices only if every physical row reaches that Top.
     if spec.scandal_filters.len() == 0 && !subset && spec.in_order && spec.place is .Some(_) && spec.limit_exact > 0 &&
@@ -328,7 +330,12 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
             if spec.columns[c].kind == .Int {
                 if objstore.ScanDAL.sc_ints(h, c, mut w.batch.ints[c].slice_mut(0, parquet.BATCH)) != 0 { fail unsupported(f.url, "ScanDAL expected integer") }
                 if spec.place == .Some(c) {
-                    for j in 0..n { w.batch.ints[c][j] = place_of(f.number ?? i, w.batch.ints[c][j].to_u64()) }
+                    if subset {
+                        for j in 0..n {
+                            let (k, row) = split_place(w.batch.ints[c][j])
+                            w.batch.ints[c][j] = place_of(plan.files[k].number ?? k, row)
+                        }
+                    }
                 }
             } else {
                 let entries: i64 = objstore.ScanDAL.sc_codes(h, c)
@@ -445,7 +452,7 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
         s.open -= files
         s.settled.add(i << 32, 1)
         s.settled.done(i << 32)
-        s.settled.plan(i)
+        for k in i..i + files { s.settled.plan(k) }
         s.open == 0
     })
     if done { pool.crew.wake_all() }

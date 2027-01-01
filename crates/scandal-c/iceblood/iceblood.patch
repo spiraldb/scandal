@@ -764,3 +764,18 @@
 +    }
 +    if s.spec.kind != .SumInt { return }
      s.spill()
+--- a/pkg/engine/winners.blood
++++ b/pkg/engine/winners.blood
+@@ -90,2 +90,12 @@
+     if later.len() == 0 { return .None }
++    // Give ScanDAL the projection and ordering together so it can defer
++    // payload reads within the same execution. Break ties by source row.
++    if r.stats[table].files.len() == 1 && r.stats[table].files[0].format == "scandal" {
++        let order: Vec<exec.SortKey> = keys.clone()
++        let place: u64 = new_id(mut r, .Int)
++        order.push(exec.SortKey { id: place, descending: false, nulls_first: false })
++        let from: Pipe = lower(mut r, with_place(input, place), [], pool)?
++        let end: exec.Finish = .Top { ids: input.outputs(), keys: move order, limit: limit, offset: offset }
++        return .Some(finish_own(mut r, mut from, move end, pool)?)
++    }
+     // One more round trip than reading everything at once, which few rows don't repay.
