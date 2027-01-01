@@ -102,8 +102,6 @@ pub enum ScandalAggExpr {
     AvgPartial {
         /// Open Vortex scalar expression in `table_schema` coordinates.
         expr: Expression,
-        /// Whether the input expression is provably non-nullable (`COUNT(*)` fast path).
-        non_null: bool,
         /// Target Arrow sum state type (`Float64` or the host decimal accumulator type).
         sum_data_type: DataType,
     },
@@ -111,8 +109,6 @@ pub enum ScandalAggExpr {
     AvgSingle {
         /// Open Vortex scalar expression in `table_schema` coordinates.
         expr: Expression,
-        /// Whether the input expression is provably non-nullable (`COUNT(*)` fast path).
-        non_null: bool,
     },
 }
 
@@ -123,9 +119,8 @@ impl ScandalAggExpr {
         match self {
             Self::AvgPartial {
                 expr,
-                non_null,
                 sum_data_type: DataType::Float64,
-            } => Self::AvgSingle { expr, non_null },
+            } => Self::AvgSingle { expr },
             other => other,
         }
     }
@@ -164,7 +159,7 @@ impl ScandalAggExpr {
             Self::SumExpr { expr, data_type } => {
                 AggRequest::expr(bind(expr)?, bind_sum_fn(data_type)?)
             }
-            Self::AvgPartial { expr, non_null, .. } | Self::AvgSingle { expr, non_null } => {
+            Self::AvgPartial { expr, .. } | Self::AvgSingle { expr } => {
                 let input = bind(expr)?;
                 let sum_dtype = match self {
                     Self::AvgPartial { sum_data_type, .. } if sum_data_type.is_decimal() => {
@@ -172,7 +167,7 @@ impl ScandalAggExpr {
                     }
                     _ => DType::Primitive(PType::F64, input.dtype().nullability()),
                 };
-                out.extend(AggRequest::average(input, *non_null, sum_dtype, opts).map_err(to_df)?);
+                out.extend(AggRequest::average(input, sum_dtype, opts).map_err(to_df)?);
                 return Ok(());
             }
         };

@@ -20,16 +20,12 @@ fn float_reassociation_survives_grouped_sum_and_avg_lowering() -> Result<()> {
         },
         ScandalAggExpr::AvgPartial {
             expr: col("x"),
-            non_null: false,
             sum_data_type: DataType::Float64,
         },
         ScandalAggExpr::CountCol {
             col: FieldOrdinal(0),
         },
-        ScandalAggExpr::AvgSingle {
-            expr: col("k"),
-            non_null: true,
-        },
+        ScandalAggExpr::AvgSingle { expr: col("k") },
     ];
     for keys in [vec![], vec![col("k")]] {
         let emit = AggregateEmit::bind(&scope, &measures, &keys)?;

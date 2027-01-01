@@ -506,7 +506,6 @@ pub(super) fn try_lower_aggs_full(
             if !is_supported_avg_input(&in_dt) {
                 return Ok(None);
             }
-            let non_null = !table_expr.nullable(table_schema)?;
             let Some(vx_expr) =
                 convert_table_expr(&table_expr, table_schema, scandal_exec.vortex_session())?
             else {
@@ -532,7 +531,6 @@ pub(super) fn try_lower_aggs_full(
                 }
                 out.push(ScandalAggExpr::AvgPartial {
                     expr: vx_expr,
-                    non_null,
                     sum_data_type: sum_dt.clone(),
                 });
             } else {
@@ -547,10 +545,7 @@ pub(super) fn try_lower_aggs_full(
                 ) {
                     return Ok(None);
                 }
-                out.push(ScandalAggExpr::AvgSingle {
-                    expr: vx_expr,
-                    non_null,
-                });
+                out.push(ScandalAggExpr::AvgSingle { expr: vx_expr });
             }
         } else {
             return Ok(None);
