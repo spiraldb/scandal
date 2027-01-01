@@ -8,26 +8,30 @@
 <text x="532.0" y="14.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="400" fill="#475569" text-anchor="middle">28,000</text>
 <text x="587.0" y="14.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="400" fill="#475569" text-anchor="middle">30,000</text>
 <text x="730.0" y="14.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="400" fill="#475569" text-anchor="middle">40,000</text>
+<line x1="420.0" y1="22" x2="420.0" y2="232" stroke="#475569" stroke-width="1" stroke-dasharray="2 3"/>
 <rect x="181.3" y="24" width="15.5" height="206" fill="#1d4ed8" fill-opacity="0.16"/>
 <rect x="367.3" y="24" width="15.5" height="206" fill="#1d4ed8" fill-opacity="0.16"/>
 <rect x="460.3" y="24" width="15.5" height="206" fill="#1d4ed8" fill-opacity="0.16"/>
-<text x="96.0" y="57.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" font-weight="600" fill="#0f172a" text-anchor="end">status</text>
+<text x="96.0" y="50.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" font-weight="600" fill="#0f172a" text-anchor="end">status</text>
+<text x="96.0" y="66.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#475569" text-anchor="end">filter</text>
 <rect x="111.5" y="30.0" width="307.0" height="44.0" rx="4" fill="#f8fafc" stroke="#cbd5e1" fill-opacity="0.75"/>
 <text x="265.0" y="57.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#0f172a" text-anchor="middle">stretch 1</text>
 <rect x="421.5" y="30.0" width="307.0" height="44.0" rx="4" fill="#f8fafc" stroke="#cbd5e1" fill-opacity="0.75"/>
 <text x="575.0" y="57.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#0f172a" text-anchor="middle">stretch 2</text>
-<text x="96.0" y="127.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" font-weight="600" fill="#0f172a" text-anchor="end">customer</text>
+<text x="96.0" y="120.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" font-weight="600" fill="#0f172a" text-anchor="end">customer</text>
+<text x="96.0" y="136.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#475569" text-anchor="end">returned</text>
 <rect x="111.5" y="100.0" width="214.0" height="44.0" rx="4" fill="#f8fafc" stroke="#cbd5e1" fill-opacity="0.75"/>
 <text x="218.5" y="127.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#0f172a" text-anchor="middle">decoded</text>
 <rect x="328.5" y="100.0" width="214.0" height="44.0" rx="4" fill="#eff6ff" stroke="#93c5fd" fill-opacity="0.75"/>
-<text x="435.5" y="127.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#1d4ed8" text-anchor="middle">decoded once for both</text>
+<text x="435.5" y="127.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#1d4ed8" text-anchor="middle">decoded once, after both</text>
 <rect x="545.5" y="100.0" width="183.0" height="44.0" rx="4" fill="none" stroke="#94a3b8" stroke-dasharray="4 3" fill-opacity="0.75"/>
-<text x="637.0" y="127.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">skipped</text>
-<text x="96.0" y="197.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" font-weight="600" fill="#0f172a" text-anchor="end">amount</text>
+<text x="637.0" y="127.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">not decoded</text>
+<text x="96.0" y="190.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" font-weight="600" fill="#0f172a" text-anchor="end">amount</text>
+<text x="96.0" y="206.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#475569" text-anchor="end">returned</text>
 <rect x="111.5" y="170.0" width="462.0" height="44.0" rx="4" fill="#eff6ff" stroke="#93c5fd" fill-opacity="0.75"/>
-<text x="342.5" y="197.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#1d4ed8" text-anchor="middle">decoded once for both</text>
+<text x="342.5" y="197.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#1d4ed8" text-anchor="middle">decoded once, after both</text>
 <rect x="576.5" y="170.0" width="152.0" height="44.0" rx="4" fill="none" stroke="#94a3b8" stroke-dasharray="4 3" fill-opacity="0.75"/>
-<text x="652.5" y="197.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">skipped</text>
+<text x="652.5" y="197.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">not decoded</text>
 <rect x="110" y="246" width="16" height="12" fill="#1d4ed8" fill-opacity="0.16"/>
-<text x="134.0" y="256.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#475569" text-anchor="start">rows that pass the filter on status</text>
+<text x="134.0" y="256.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#475569" text-anchor="start">rows that pass the filter on status. Each box is a page, and only these rows of it are kept.</text>
 </svg>

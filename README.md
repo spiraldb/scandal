@@ -22,7 +22,7 @@ The engine lives in `crates/scandal` and `crates/scandal-core`, with format read
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg">
-  <img alt="ScanDAL architecture turning N by M bespoke readers into N + M adapters over one sans-I/O scan core" src="docs/assets/architecture-light.svg">
+  <img alt="A host gives ScanDAL a query, threads, memory and bytes and receives read requests and batches. Formats give it plans, statistics and decoders." src="docs/assets/architecture-light.svg">
 </picture>
 
 ## Results

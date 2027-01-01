@@ -53,6 +53,11 @@ Outward-rounded string bounds stay sound for range tests and for `out` on equali
 
 A [runtime filter](../reference/glossary.md#runtime-filter "A filter that a join or a Top-N produces while the scan is running.") from a join or Top-N changes while the scan runs, and each update may only tighten it ([Runtime filters](runtime-filters.md)). A row rejected by one version fails every stricter version, so `out` is final. An `in` verdict holds only for the version that produced it: under `amount >= 440`, a row of 600 is `in`, and once the cutoff reaches 950 it is `out`.
 
+![Five pages judged against a cutoff of 440 and then of 950](../assets/tightening-cutoff-light.svg#only-light)
+![Five pages judged against a cutoff of 440 and then of 950](../assets/tightening-cutoff-dark.svg#only-dark)
+
+*Figure 1. Page verdicts from statistics before and after a cutoff tightens.*
+
 We number versions and tag each `in` with its version, whether from statistics or row tests. A fixed condition has one version, so its `in` holds for good.
 
 When the cutoff tightens, only rows marked `in` under an older version reopen. We judge them against statistics already on hand, which can move whole pages to `out` or back to `in`. Remaining `maybe` rows may be retested before we decode output columns, or left untested because the host checks every surviving row itself.

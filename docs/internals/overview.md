@@ -29,7 +29,7 @@ A stretch that finishes early may have to wait for its neighbour before the page
 ![Pages of three columns over 40,000 rows, with the rows that pass the filter](../assets/misaligned-pages-light.svg#only-light)
 ![Pages of three columns over 40,000 rows, with the rows that pass the filter](../assets/misaligned-pages-dark.svg#only-dark)
 
-*Figure 1. Two stretches follow the pages of `status`, while `customer` and `amount` are only returned. A `customer` page and an `amount` page cross both stretches and are each decoded once; pages without surviving rows are skipped.*
+*Figure 1. Two stretches follow the pages of `status`, while `customer` and `amount` are only returned. A `customer` page and an `amount` page cross both stretches. Each is decoded once, after both stretches are filtered. Pages without surviving rows aren't decoded.*
 
 ## Tasks
 
