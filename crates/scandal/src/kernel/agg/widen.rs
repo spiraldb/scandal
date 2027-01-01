@@ -81,7 +81,7 @@ pub(super) fn accumulate_widened(
         let v_f64 = match_each_integer_ptype!(p.ptype(), |T| {
             p.as_::<T>().map(|v| v as f64).unwrap_or(0.0)
         });
-        let total = sum_constant_f64(v_f64, n);
+        let total = v_f64 * n as f64;
         return feed_f64_sum(acc, total, target_dtype, ctx);
     }
 
@@ -96,7 +96,13 @@ pub(super) fn accumulate_widened(
         match &valid {
             Mask::AllFalse(_) => None,
             Mask::AllTrue(_) => Some(data.iter().map(|&v| v as f64).sum()),
-            Mask::Values(bits) => Some(bits.indices().iter().map(|&i| data[i] as f64).sum()),
+            Mask::Values(bits) => Some(
+                bits.slices()
+                    .iter()
+                    .flat_map(|&(start, end)| &data[start..end])
+                    .map(|&v| v as f64)
+                    .sum(),
+            ),
         }
     });
     if let Some(total) = maybe_total {
@@ -118,12 +124,6 @@ fn feed_f64_sum(
     };
     let single = PrimitiveArray::new(Buffer::from_iter([total]), validity).into_array();
     acc.accumulate(&single, ctx)
-}
-
-#[inline]
-fn sum_constant_f64(v: f64, len: usize) -> f64 {
-    // Fast O(1) constant fold; `len` fits losslessly in f64 for any realistic batch size.
-    v * (len as f64)
 }
 
 #[cfg(test)]

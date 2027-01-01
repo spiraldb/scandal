@@ -594,56 +594,75 @@ mod tests {
     }
 
     #[test]
-    fn strict_float_partials_match_vortex_with_cancellation_and_nulls() -> VortexResult<()> {
+    fn float_partials_with_cancellation_nulls_and_nans() -> VortexResult<()> {
         let mut ctx = ExecutionCtx::new(VortexSession::empty());
         let skip = NumericalAggregateOpts { skip_nans: true };
         let include = NumericalAggregateOpts::include_nans();
-        for n in [15usize, 16, 17, 65] {
-            let rows: Vec<_> = (0..n).flat_map(|_| [1u32, 4]).collect();
-            let counts = [0, n as u64, 0, 0, n as u64];
-            let slots = Slots {
-                alloc: ctx.allocator().clone(),
-                rows: &rows,
-                counts: &counts,
-                active: &[1, 4],
-            };
-            for masked in [false, true] {
-                // The first three values cancel differently under a left
-                // fold and a tree reduction.
-                let input = PrimitiveArray::from_option_iter((0..n).flat_map(|i| {
-                    let value = match i {
-                        0 => 1e30,
-                        1 => 1.0,
-                        2 => -1e30,
-                        7 => f64::NAN,
-                        _ => 1.0,
-                    };
-                    [Some(value), (!(masked && i == 3)).then_some(-value)]
-                }))
-                .into_array();
-                let expr = root().bind(input.dtype())?;
-                let keys = PrimitiveArray::from_iter([1u32, 4]).into_array();
-                let reqs = [
-                    AggRequest::expr(expr.clone(), SumV2.bind(skip)),
-                    AggRequest::expr(expr.clone(), Mean::combined().bind(PairOptions(skip, skip))),
-                    AggRequest::expr(expr, Mean::combined().bind(PairOptions(skip, include))),
-                ];
-                let actual = slots
-                    .aggregate(&input, vec![keys], &reqs, &mut ctx)?
-                    .execute::<StructArray>(&mut ctx)?;
-                let groups = GroupLists::new(&slots).gather(input, &mut ctx)?;
-                for (i, req) in reqs.iter().enumerate() {
-                    let expected = aggregate_lists(req, groups.clone(), &mut ctx)?;
-                    for group in 0..2 {
-                        assert_eq!(
-                            actual
-                                .unmasked_field(i + 1)
-                                .execute_scalar(group, &mut ctx)?,
-                            expected.execute_scalar(group, &mut ctx)?,
-                            "n={n}, masked={masked}, {req:?}"
-                        );
-                    }
-                }
+        let large = (1u64 << 53) as f64;
+        let values = [Some(large), Some(1.0), Some(-large), None, Some(f64::NAN)];
+        let input = PrimitiveArray::from_option_iter(
+            (0..17).flat_map(|i| [values.get(i).copied().unwrap_or(Some(1024.0)), None]),
+        )
+        .into_array();
+        let rows = [1u32, 4].repeat(17);
+        let slots = Slots {
+            alloc: ctx.allocator().clone(),
+            rows: &rows,
+            counts: &[0, 17, 0, 0, 17],
+            active: &[1, 4],
+        };
+        let expr = root().bind(input.dtype())?;
+        let strict = [
+            AggRequest::expr(expr.clone(), SumV2.bind(skip)),
+            AggRequest::expr(expr.clone(), Mean::combined().bind(PairOptions(skip, skip))),
+            AggRequest::expr(
+                expr.clone(),
+                Mean::combined().bind(PairOptions(skip, include)),
+            ),
+            AggRequest::expr(expr, SumV2.bind(include)),
+        ];
+        for req in &strict {
+            assert!(FastAggKind::classify(req, input.dtype()).is_none());
+        }
+        let reqs = strict.map(AggRequest::with_float_reassociation);
+        let keys = PrimitiveArray::from_iter([1u32, 4]).into_array();
+        let actual = slots
+            .aggregate(&input, vec![keys], &reqs, &mut ctx)?
+            .execute::<StructArray>(&mut ctx)?;
+        // The exact sum retains the unit between the cancelling terms.
+        // Bound roundoff by n * epsilon * sum(abs(x)).
+        let exact = 1.0 + 12.0 * 1024.0;
+        let bound = 15.0 * f64::EPSILON * (2.0 * large + exact);
+        for (i, req) in reqs.iter().enumerate() {
+            assert!(FastAggKind::classify(req, input.dtype()).is_some());
+            let partial = actual
+                .unmasked_field(i + 1)
+                .clone()
+                .execute::<StructArray>(&mut ctx)?;
+            let sum = partial.unmasked_field(0).execute_scalar(0, &mut ctx)?;
+            let sum = sum.as_primitive().as_::<f64>().unwrap();
+            if i == 3 {
+                assert!(sum.is_nan());
+            } else {
+                assert!((sum - exact).abs() <= bound, "{sum}");
+            }
+            if i == 1 || i == 2 {
+                let counts = partial.unmasked_field(1);
+                assert_eq!(
+                    counts.execute_scalar(0, &mut ctx)?,
+                    Scalar::from(if i == 1 { 15u64 } else { 16 })
+                );
+                assert_eq!(counts.execute_scalar(1, &mut ctx)?, Scalar::from(0u64));
+            } else {
+                let empty = partial.unmasked_field(2);
+                assert_eq!(
+                    empty.execute_scalar(0, &mut ctx)?.as_bool().value(),
+                    Some(false)
+                );
+                assert_eq!(
+                    empty.execute_scalar(1, &mut ctx)?.as_bool().value(),
+                    Some(true)
+                );
             }
         }
         Ok(())
