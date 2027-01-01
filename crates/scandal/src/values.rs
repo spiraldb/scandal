@@ -89,14 +89,14 @@ impl Recipe {
     }
 
     pub(crate) fn new<F: 'static, T: 'static, O: Ord + Hash + Send + Sync + 'static>(
-        span: crate::plan::Span,
+        range: std::ops::Range<u64>,
         options: &Arc<O>,
     ) -> Self {
         let mut hash = rustc_hash::FxHasher::default();
         options.hash(&mut hash);
         Self {
-            offset: span.offset,
-            len: span.len.into(),
+            offset: range.start,
+            len: range.end - range.start,
             parser: TypeId::of::<(F, T, O)>(),
             hash: hash.finish(),
             options: (size_of::<O>() != 0).then(|| Arc::clone(options) as _),
@@ -278,14 +278,7 @@ impl Store {
 #[cfg(test)]
 impl Recipe {
     fn fixture<T: 'static>(len: u32, option: usize) -> Self {
-        Self::new::<(), T, _>(
-            crate::plan::Span {
-                object: 0,
-                offset: 0,
-                len,
-            },
-            &Arc::new(option),
-        )
+        Self::new::<(), T, _>(0..len.into(), &Arc::new(option))
     }
 }
 
@@ -390,6 +383,22 @@ mod models {
 #[cfg(all(test, not(scandal_loom)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_amount_read_ahead_does_not_identify_a_footer() {
+        let footer = |offset, end: u32| {
+            let span = crate::plan::Span {
+                object: 0,
+                offset,
+                len: end - offset as u32,
+            };
+            crate::plan::Cell::keyed(span, (), |_, _, _| Ok(crate::plan::Step::Ready(1u32, 1)))
+                .erase()
+        };
+        let (suffix, whole, other) = (footer(90, 100), footer(0, 100), footer(0, 90));
+        assert!(suffix.recipe() == whole.recipe());
+        assert!(suffix.recipe() != other.recipe());
+    }
 
     #[test]
     fn an_expansion_returns_its_buffer_until_another_consumer_makes_it() {

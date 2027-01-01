@@ -210,11 +210,11 @@ Clone a `Cell` held with `Plan::holding` to share its resolved value across sibl
 | [`Cell::keyed`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs)`(span, options, parse)` | `(bytes, further_ranges), &options, intern` | [`scandal-vortex/src/file.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-vortex/src/file.rs) |
 | [`Cell::keyed_range_in`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs)`(span, resident, options, parse)` | `bytes, &options, &allocator` | [`scandal-parquet/src/dictionary.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-parquet/src/dictionary.rs) |
 
-Pass a function item or a closure without captures. Options must implement `Ord + Hash + Send + Sync + 'static`. Use `()` for no options. For `Cell::keyed`, return `Step::More(Vec<Span>)` to request more bytes. ScanDAL reads every range from the initial object. `Cell::keyed_range_in` supplies the session allocator. Pass the exact bytes of `span` in `Some(bytes)` if already available, or `None` to read them.
+Pass a function item or a closure without captures. Options must implement `Ord + Hash + Send + Sync + 'static`. Use `()` for no options. For `Cell::keyed`, return `Step::More(Vec<Span>)` to request more bytes. ScanDAL reads every range from the initial object. Only the end of `span` identifies the value, because the amount read ahead of a footer differs between opens. Return an equivalent value for any start. `Cell::keyed_range_in` supplies the session allocator. Pass the exact bytes of `span` in `Some(bytes)` if already available, or `None` to read them.
 
 Use `intern.parse(bytes, parse)` inside `Cell::keyed` to share a value such as a schema across files. The function takes `&[u8]` and returns `Option<Arc<T>>`. It cannot capture. Reuse requires the same parser and identical bytes.
 
-[`values::Store`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/values.rs) shares results across scans when `Object::revision` is nonempty. It compares the object, revision, initial byte range, parser and result types, and the type and value of the options. Cached buffers keep their allocators alive.
+[`values::Store`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/values.rs) shares results across scans when `Object::revision` is nonempty. It compares the object, revision, byte range, parser and result types, and the type and value of the options. Cached buffers keep their allocators alive.
 
 If parsing needs a session or a bound schema, share the bytes with `Cell::bytes(span)` and interpret them in `Cell::read`. A reader can also share a physical parse and bind its result in `Cell::read`.
 

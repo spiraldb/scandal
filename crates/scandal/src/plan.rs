@@ -249,7 +249,7 @@ impl<T: Send + Sync + 'static> Cell<T> {
             + Sync
             + 'static,
     {
-        Self::pinned::<F, _>(span, options, |opts| {
+        Self::pinned::<F, _>(span, span.offset, options, |opts| {
             Self::read(span, move |b| parse(b, &opts))
         })
     }
@@ -273,7 +273,7 @@ impl<T: Send + Sync + 'static> Cell<T> {
             + Sync
             + 'static,
     {
-        Self::pinned::<F, _>(span, options, |opts| {
+        Self::pinned::<F, _>(span, span.offset, options, |opts| {
             let parse = move |b: &ByteBuffer, session: Option<&VortexSession>| {
                 let allocator = session.map_or_else(
                     || crate::session::new_scan_session().allocator(),
@@ -293,6 +293,10 @@ impl<T: Send + Sync + 'static> Cell<T> {
 
     /// Like [`Self::keyed_range`], with further ranges of the same object
     /// discovered from its bytes. The engine binds each request to that object.
+    ///
+    /// Only the end of `span` identifies the value. Its start is a guess at how
+    /// much to read, which differs between a cold and a later open of one file.
+    /// The parser must return an equivalent value for any start.
     pub fn keyed<O, F>(span: Span, options: O, parse: F) -> Self
     where
         O: Ord + Hash + Send + Sync + 'static,
@@ -301,7 +305,7 @@ impl<T: Send + Sync + 'static> Cell<T> {
             + Sync
             + 'static,
     {
-        Self::pinned::<F, _>(span, options, |opts| {
+        Self::pinned::<F, _>(span, 0, options, |opts| {
             Self::bind((span, Vec::<Span>::new()), move |args, session| {
                 let mut step = parse(args, &opts, Interner(session))?;
                 if let Step::More(ranges) = &mut step {
@@ -316,12 +320,14 @@ impl<T: Send + Sync + 'static> Cell<T> {
 
     fn pinned<F: 'static, O: Ord + Hash + Send + Sync + 'static>(
         span: Span,
+        start: u64,
         options: O,
         make: impl FnOnce(Arc<O>) -> Self,
     ) -> Self {
         const { assert!(size_of::<F>() == 0, "pass captured state as keyed options") }
         let options = Arc::new(options);
-        let recipe = crate::values::Recipe::new::<F, T, _>(span, &options);
+        let end = span.offset + u64::from(span.len);
+        let recipe = crate::values::Recipe::new::<F, T, _>(start..end, &options);
         make(options).with_recipe(span.object, recipe)
     }
 
