@@ -2,6 +2,7 @@
 use super::scheduler::tests::{Ask, ints, table};
 use super::*;
 use crate::condition::Advice;
+use crate::kernel::list_reduce::{ListReduce, Reduction};
 use crate::plan::{Children, Plan};
 use crate::plan::{Emit, UnnestSpec};
 use crate::scan::Wanted;
@@ -10,7 +11,7 @@ use vortex_array::dtype::FieldPath;
 use vortex_array::dtype::{DType, Nullability::NonNullable, PType, StructFields};
 use vortex_array::scalar::NumericOperator;
 use vortex_array::{IntoArray, arrays::PrimitiveArray};
-use vortex_expr::{Expression, and, col, get_item, gt, lit, lt, pack};
+use vortex_expr::{Expression, ScalarFnExprExt, and, col, get_item, gt, lit, lt, pack};
 use vortex_expr::{binary, root};
 use vortex_functions::expr::list_length;
 
@@ -84,6 +85,40 @@ fn a_list_reads_its_offsets_and_then_the_elements_of_the_selected_rows() {
         assert_eq!(rows, [&[3][..], &[3], &[4]].map(some));
         assert_eq!(reads, [0, 6], "{workers}");
     }
+}
+
+#[test]
+fn list_count_reads_nullable_codes_without_the_dictionary_values() {
+    let codes = ColumnPlan::resident(
+        PrimitiveArray::from_option_iter::<u32, _>([Some(0), None, Some(0), Some(1)]).into_array(),
+    );
+    let elements = ColumnPlan::dict(codes, ints([40, 60], &[2], 100)).unwrap();
+    let list = ColumnPlan::list(
+        DType::List(Arc::new(elements.dtype().clone()), NonNullable),
+        ints([0, 2, 2, 4], &[4], 0),
+        Arc::new(elements),
+        None,
+    )
+    .unwrap();
+    let plan = table(vec![Arc::new(list)]);
+    let count = ListReduce.new_expr(Reduction::Count, [col("a")]);
+    let emit = Emit::Project(
+        pack([("n", count)], NonNullable)
+            .bind(plan.dtype())
+            .unwrap(),
+    );
+    let (rows, reads) = Ask {
+        workers: 1,
+        plan,
+        filter: None,
+        rows: None,
+        wanted: Wanted::All,
+        emit: Some(emit),
+    }
+    .reads(None)
+    .unwrap();
+    assert_eq!(rows, [vec![Some(1)], vec![Some(0)], vec![Some(2)]]);
+    assert_eq!(reads, [0]);
 }
 
 #[test]
