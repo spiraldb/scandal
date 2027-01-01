@@ -264,8 +264,32 @@ impl Conditions {
         Ok(Self(conditions, watch))
     }
 
-    /// A filter and a live bound can each admit entries but share none.
-    /// Only the current decision may use this joint proof.
+    // Required predicates precede advice. A dynamic body can fail to bind
+    // or expose a fallible operation. Leave advice at its initial true
+    // predicate in that case so it cannot hide an error in this strip.
+    pub(crate) fn freeze_tests(
+        &self,
+        snapshot: &mut Snapshot,
+    ) -> Vec<Option<VortexResult<Arc<Proofs>>>> {
+        let mut safe = true;
+        self.iter()
+            .map(|c| {
+                if !c.local() {
+                    safe &= !c.can_fail();
+                    return None;
+                }
+                if c.is_advice() && !safe {
+                    return Some(Ok(c.proofs()));
+                }
+                let proof = c.freeze(snapshot);
+                safe &= proof.as_ref().is_ok_and(|p| !may_fail(&p.expr));
+                Some(proof.map(Arc::new))
+            })
+            .collect()
+    }
+
+    /// Intersect the entry domains only for this decision. A nullable
+    /// ancestor can also admit a row without any dictionary entry.
     pub(crate) fn excludes_dictionary(
         &self,
         test: &Condition,
@@ -279,45 +303,48 @@ impl Conditions {
         if field.dtype.is_struct() || test.can_fail() || test.expands {
             return false;
         }
-        self.iter().any(|hint| {
-            if !(hint.local() || hint.is_advice())
-                || hint.expands
-                || !matches!(&hint.fields[..], [other] if other.path == field.path)
-                || hint.input.columns != test.input.columns
-                || self.iter().any(|c| c.id != hint.id && c.can_fail())
-            {
-                return false;
-            }
-            // Required live expressions share their snapshot with output.
-            // Only a safe, concrete predicate can eliminate rows early.
-            let bound = if hint.local() {
-                let Some(proof) = frozen(hint.id) else {
+        let mut masks = SmallVec::<[_; 4]>::new();
+        for c in self.iter() {
+            let proof = if c.local() {
+                let Some(p) = frozen(c.id) else {
                     return false;
                 };
-                proof
+                if may_fail(&p.expr) {
+                    return false;
+                }
+                p
+            } else if c.can_fail() {
+                return false;
             } else {
-                hint.proofs()
+                c.proofs()
             };
-            if !bound.is_usable || may_fail(&bound.expr) || is_true(&bound.expr) {
-                return false;
+            if !c.expands
+                && matches!(&c.fields[..], [other] if other.path == field.path)
+                && c.input.columns == test.input.columns
+                && proof.is_usable
+                && !is_true(&proof.expr)
+            {
+                masks.push((c, proof));
             }
-            let filter = test.proofs();
-            // Null codes have no entry. Every nullable ancestor is a
-            // separate way for a row to escape an entry-only proof.
-            if (0..filter.nulls.len()).any(|i| {
-                test.null_passes(&filter, i, ctx) != Some(false)
-                    && hint.null_passes(&bound, i, ctx) != Some(false)
-            }) {
+        }
+        if masks.len() < 2
+            || (0..test.proofs().nulls.len()).any(|i| {
+                !masks.iter().any(|(c, p)| c.null_passes(p, i, ctx) == Some(false))
+            })
+        {
+            return false;
+        }
+        let mut live = Mask::new_true(dict.array.len());
+        for (c, proof) in masks {
+            let Ok(Some((hits, _))) = dict.mask(c, &proof, ctx) else {
                 return false;
+            };
+            live = &live & &*hits;
+            if live.all_false() {
+                return true;
             }
-            let Ok(Some((left, _))) = dict.mask(test, &filter, ctx) else {
-                return false;
-            };
-            let Ok(Some((right, _))) = dict.mask(hint, &bound, ctx) else {
-                return false;
-            };
-            (&*left & &*right).all_false()
-        })
+        }
+        false
     }
 
     /// One more test, before those that are there.
