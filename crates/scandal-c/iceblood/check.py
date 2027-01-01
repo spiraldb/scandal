@@ -196,13 +196,15 @@ def check_integer_groups(directory):
 def check_weighted_tuples(directory):
     # Repeat keys across files and distinguish NULL text from the empty string.
     names = ["weighted_0.parquet", "weighted_1.parquet"]
-    rows = "(1, 'a'), (1, 'a'), (2, 'a'), (1, ''), (1, NULL), (NULL, 'a'), (NULL, NULL)"
+    rows = ("(1, 'a', 7), (1, 'a', -2), (2, 'a', 8), (1, '', 4), "
+            "(1, NULL, 0), (NULL, 'a', NULL), (NULL, NULL, 5)")
     for name in names:
         path = pathlib.Path(directory) / name
-        query(args.native, f"COPY (SELECT * FROM (VALUES {rows}) t(k, s)) TO '{path}' (FORMAT PARQUET)")
+        query(args.native, f"COPY (SELECT * FROM (VALUES {rows}) t(k, s, amount)) TO '{path}' (FORMAT PARQUET)")
     for extra, predicate, weight in [
         ("", "", 14),
         (", COUNT(k), COUNT(s), SUM(k)", "", 14),
+        (", SUM(amount)", "", 0),
         (", COUNT(DISTINCT s)", "", 0),
         ("", "WHERE k % 2 = 1", 0),
     ]:
