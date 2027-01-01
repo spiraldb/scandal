@@ -85,9 +85,13 @@ fn narrow_cast_matches_decoded_codes_without_u32_unpacking() -> VortexResult<()>
         ];
         // Exercise the u32 reference and both narrow stores at their lane
         // boundaries, with no spare space, one spare lane or a full vector.
+        let start: usize = pages.iter().map(|p| p.rows.len()).sum();
+        let mut expected = Vec::new();
         for lanes in [8_u8, 16, 32] {
             for n in [lanes - 1, lanes, lanes + 1] {
                 for tail in [0, 1, lanes] {
+                    expected.extend(std::iter::repeat_n(1_u32, usize::from(n)));
+                    expected.extend(std::iter::repeat_n(0, usize::from(tail)));
                     let mut runs = vec![1, n * 2, 1];
                     if tail != 0 {
                         runs.extend([tail * 2, 0]);
@@ -112,6 +116,8 @@ fn narrow_cast_matches_decoded_codes_without_u32_unpacking() -> VortexResult<()>
         let dtype = DType::Primitive(PType::U32, nullability);
         let array = CodePages::array(pages, &dtype, ctx.allocator())?;
         let decoded = array.clone().execute::<PrimitiveArray>(&mut ctx)?;
+        let boundary = &decoded.as_slice::<u32>()[start..start + expected.len()];
+        assert_eq!(boundary, expected);
         let target = DType::Primitive(target, nullability);
         UNPACKED.set(0);
         NARROWED.set(0);
@@ -168,16 +174,19 @@ fn narrow_cast_preserves_decode_and_overflow_errors() -> VortexResult<()> {
     initialize_session(&session);
     let mut ctx = ExecutionCtx::new(session);
     let dtype = DType::Primitive(PType::U32, Nullability::NonNullable);
-    for (ptype, bytes) in [
-        (PType::U8, &[9u8, 2, 0, 1][..]),
-        (PType::U16, &[17, 2, 0, 0, 1][..]),
-        (PType::U8, &[1, 2, 2][..]),
-        (PType::U8, &[8, 2][..]),
-        (PType::U8, &[33][..]),
-        (PType::U16, &[9, 3, 255][..]),
-        (PType::U8, &[][..]),
+    for (ptype, bytes, rows) in [
+        (PType::U8, &[9u8, 2, 0, 1][..], 1),
+        (PType::U16, &[17, 2, 0, 0, 1][..], 1),
+        (PType::U8, &[1, 2, 2][..], 1),
+        (PType::U8, &[8, 2][..], 1),
+        (PType::U8, &[33][..], 1),
+        (PType::U16, &[9, 3, 255][..], 1),
+        (PType::U8, &[][..], 1),
+        // A speculative vector store for the first code cannot satisfy the missing run value.
+        (PType::U8, &[1, 2, 1, 62][..], 32),
+        (PType::U16, &[1, 2, 1, 30][..], 16),
     ] {
-        let page = PageValues::required(Bytes::copy_from_slice(bytes), 1);
+        let page = PageValues::required(Bytes::copy_from_slice(bytes), rows);
         let array = CodePages::array(vec![page], &dtype, ctx.allocator())?;
         let target = DType::Primitive(ptype, Nullability::NonNullable);
         let expected = array
