@@ -266,21 +266,21 @@ impl Scheduler {
     ) -> VortexResult<()> {
         let program = &self.program;
         let op = (g, Goal::Describe);
-        // A dense catalog may settle the whole reduction before we visit a group.
+        // An exact count or dense catalog may settle the whole reduction before we visit a group.
         if g == 0
             && !self.prefix
             && program.query.rows.is_none()
             && program.query.conditions.len() == usize::from(program.query.deletes)
             && let Output::Aggregate { keys, requests } = program.query.output()
             && keys.is_empty()
-            && let Some(answer) = program
+            && let Some((answer, live)) = program
                 .plan
                 .bound_scalar_partial(requests, &mut program.ctx.clone())
         {
             if let Some(credit) =
                 self.output_credit(op, &answer, &[], || after.delay((op, None), 0))
             {
-                Event::rows_considered.add(program.plan.rows());
+                Event::rows_considered.add(live);
                 self.scan.partition().finish();
                 self.enqueue(Batch::new(0, RowSet::empty(), answer), credit);
             }
@@ -353,6 +353,7 @@ impl Scheduler {
         let mut partial = None;
         let (mut rows, mut cols, mut strips, mut cold) = (0, vec![], vec![0..0], vec![]);
         if !skip {
+            let mut live_rows = None;
             // The footer, then the layouts of the columns. Each turn asks for all it lacks.
             let read = |s: &Address| io::bytes(&args, s);
             let mut seen = Arrived::new(&read, &program.ctx, &scope);
@@ -362,7 +363,7 @@ impl Scheduler {
                     && program.query.conditions.len() == usize::from(program.query.deletes)
                     && let Output::Aggregate { keys, requests } = program.query.output()
                     && keys.is_empty()
-                    && let Some(mut state) = root.scalar_state(
+                    && let Some((mut state, live)) = root.scalar_state(
                         requests,
                         &mut program.ctx.clone(),
                         file.and_then(|i| catalog.plan.records()?.get(i)?.exact()),
@@ -370,6 +371,7 @@ impl Scheduler {
                 {
                     // A footer contributes to the same reduction as decoded
                     // rows. Its attained extrema can settle later groups.
+                    live_rows = Some(live);
                     program.publish_extrema(&state);
                     partial = Some(state.flush_partials(group_by_field_names(0, requests.len()))?);
                     break;
@@ -497,7 +499,7 @@ impl Scheduler {
                 return Ok(());
             }
             scope.hold(held);
-            considered = root.rows();
+            considered = live_rows.unwrap_or_else(|| root.rows());
             histogram_column = program.histogram_column(root.is_dense());
             if !self.ordered
                 && let Some(answer) = partial.take()
