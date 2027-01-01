@@ -256,19 +256,19 @@ int main(int argc, char **argv) {
         ibsc_close(h);
     }
 
-    enum { NO_INPUT, PHRASE_INPUT, NO_MATCH, DECLINE, TEXT_SUM };
-    for (int mode = NO_INPUT; mode <= TEXT_SUM; ++mode) {
+    enum { BARE_COUNT, NO_INPUT, PHRASE_INPUT, NO_MATCH, DECLINE, TEXT_SUM };
+    for (int mode = BARE_COUNT; mode <= TEXT_SUM; ++mode) {
         h = ibsc_open(session, argv[1], strlen(argv[1]));
         assert(h);
         if (mode == DECLINE)
             assert(!ibsc_project(h, (const uint8_t *)"size", 4, projection, sizeof(projection) - 1));
         else if (mode == PHRASE_INPUT || mode == TEXT_SUM)
             assert(!ibsc_project(h, (const uint8_t *)"SearchPhrase", 12, NULL, 0));
-        else if (mode != NO_INPUT)
+        else if (mode != NO_INPUT && mode != BARE_COUNT)
             assert(!ibsc_project(h, (const uint8_t *)"SearchPhrase", 12, (const uint8_t *)"skip", 4));
         if (mode == PHRASE_INPUT)
             assert(!ibsc_nonempty(h, 0));
-        else
+        else if (mode != BARE_COUNT)
             assert(!ibsc_filter(h, filter, sizeof(filter) - 1));
         if (mode == NO_MATCH) assert(!ibsc_filter(h, empty, sizeof(empty) - 1));
         assert(!ibsc_request(h, mode != TEXT_SUM));
@@ -297,7 +297,7 @@ int main(int argc, char **argv) {
             if (mode == DECLINE) assert(emitted_bytes == flat_bytes);
             assert(emitted_rows == survivors && !h->total_rows);
         } else {
-            uint64_t expected_count = mode == NO_MATCH ? 0 : survivors;
+            uint64_t expected_count = mode == BARE_COUNT ? rows : mode == NO_MATCH ? 0 : survivors;
             assert(n == (expected_count ? -4 : 0));
             assert(ibsc_whole(h) == expected_count && h->total_rows == expected_count);
             if (mode == PHRASE_INPUT) {
