@@ -370,8 +370,10 @@ mod tests {
         let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
         let codes = |index: u32| -> VortexResult<ArrayRef> {
             let part = PrimitiveArray::from_option_iter([Some(index), None]).into_array();
-            Ok(ChunkedArray::try_new([part.clone(), part.clone()], part.dtype().clone())?
-                .into_array())
+            Ok(
+                ChunkedArray::try_new([part.clone(), part.clone()], part.dtype().clone())?
+                    .into_array(),
+            )
         };
         for len in [256u32, 257, 65536, 65537] {
             let entries = PrimitiveArray::from_iter(0..len).into_array();

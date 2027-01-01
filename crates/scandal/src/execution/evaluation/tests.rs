@@ -428,13 +428,11 @@ fn shape(
                 Arc::new(entries),
             )
         }
-        8 if n > 0 && number && !dtype.is_nullable() => {
-            joined(
-                &values.iter().map(|v| v.unwrap()).collect::<Vec<_>>(),
-                pick,
-                false,
-            )
-        }
+        8 if n > 0 && number && !dtype.is_nullable() => joined(
+            &values.iter().map(|v| v.unwrap()).collect::<Vec<_>>(),
+            pick,
+            false,
+        ),
         k @ (6 | 7) => {
             let [first, second] = spans;
             let inner = shape(values, dtype, depth - 1, pick);
