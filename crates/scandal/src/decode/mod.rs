@@ -8,7 +8,7 @@ use crate::kernel::RowSet;
 use crate::plan::{ColumnPlan, Shape, Span};
 use crate::seam::Bytes;
 use scandal_core::work::{Charge, Slot};
-use scope::{Address, Scope, Source};
+use scope::{Address, Scope};
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::ops::Range;
@@ -47,13 +47,11 @@ fn reuse(
     Some(slot)
 }
 
-/// A keyed conversion owns the cost of its reads. An indexed plan may
-/// use a bound reader, so only its physical inputs travel between scans.
+/// A keyed conversion owns the cost of its reads.
 #[derive(Default)]
 enum Reuse {
     #[default]
     Local,
-    Indexed,
     Parsed {
         bytes: usize,
         trips: f64,
@@ -178,50 +176,26 @@ impl<'a, W> Arrived<'a, W> {
             .transpose()
     }
 
-    // An indexed reader binds its own session and schema. Share only the
-    // physical spans that it asks for, using the same keys as Cell::bytes.
-    fn indexed_bytes(&self, scope: &Scope<W>, addr: &Address) -> VortexResult<Option<Input>> {
-        if let (Source::Named(object, _), Some(store), Some(link)) =
-            (&addr.source, &scope.store, &scope.link)
-            && !object.revision.is_empty()
-        {
-            let key = (Arc::clone(object), crate::values::Recipe::bytes(addr.span));
-            if let Some(hit) = store.get(&key) {
-                crate::scan::profile::Event::store_hits.add(1);
-                let data = hit
-                    .downcast_ref::<vortex_buffer::ByteBuffer>()
-                    .expect("indexed bytes");
-                return Ok(Some(Input::Bytes(data.clone())));
-            }
-            let Some(bytes) = self.bytes(scope, addr)? else {
-                return Ok(None);
-            };
-            let cost = link.estimate().cost_ns(bytes.len() as f64, bytes.1, 0, 0.);
-            let input = bytes.input(true);
-            if let Input::Bytes(data) = &input {
-                store.insert(key, Arc::new(data.clone()), data.len(), cost, None);
-            }
-            return Ok(Some(input));
-        }
-        Ok(self.bytes(scope, addr)?.map(|b| b.input(false)))
-    }
-
     fn inputs(
         &self,
         scope: &Scope<W>,
         needs: &[Need],
         args: &mut SmallVec<[Input; 2]>,
         reuse: &mut Reuse,
+        object: Option<u32>,
     ) -> VortexResult<bool> {
         let mut all = true;
         for need in needs {
             let input = match need {
                 Need::Bytes(span) => {
+                    vortex_ensure!(
+                        object.is_none_or(|id| id == span.object),
+                        "indexed read outside its file"
+                    );
                     let mut addr = scope.bind(*span);
                     addr.shared = !matches!(reuse, Reuse::Local);
                     match reuse {
                         Reuse::Local => self.bytes(scope, &addr)?.map(|b| b.input(false)),
-                        Reuse::Indexed => self.indexed_bytes(scope, &addr)?,
                         Reuse::Parsed { bytes, trips, .. } => self.bytes(scope, &addr)?.map(|b| {
                             if b.1 > 0. {
                                 *bytes += b.len();
@@ -235,9 +209,7 @@ impl<'a, W> Arrived<'a, W> {
                         None
                     })
                 }
-                Need::Value(cell) => self
-                    .resolve(scope, cell, matches!(reuse, Reuse::Indexed))?
-                    .map(Input::Value),
+                Need::Value(cell) => self.resolve(scope, cell, object)?.map(Input::Value),
             };
             all &= input.is_some();
             args.extend(input);
@@ -252,7 +224,7 @@ impl<'a, W> Arrived<'a, W> {
         parse: impl Fn(&Inputs) -> VortexResult<Step<plan::Value>>,
     ) -> VortexResult<Option<plan::Value>> {
         let (mut args, mut more) = (SmallVec::new(), Cow::Borrowed(needs));
-        while self.inputs(scope, &more, &mut args, &mut Reuse::Local)? {
+        while self.inputs(scope, &more, &mut args, &mut Reuse::Local, None)? {
             match parse(&Inputs(&args))? {
                 Step::Ready(value, weight) => {
                     if let Some(bill) = self.storage
@@ -281,15 +253,24 @@ impl<'a, W> Arrived<'a, W> {
     }
 
     pub fn value(&self, cell: &Arc<dyn AnyCell>) -> VortexResult<Option<plan::Value>> {
-        self.resolve(self.scope, cell, false)
+        self.resolve(self.scope, cell, None)
     }
 
     fn resolve(
         &self,
         scope: &Scope<W>,
         cell: &Arc<dyn AnyCell>,
-        indexed: bool,
+        object: Option<u32>,
     ) -> VortexResult<Option<plan::Value>> {
+        // Validate even a resident dependency before accepting a hit.
+        if let Some(id) = object
+            && let Some(other) = cell
+                .recipe()
+                .map(|(id, _)| id)
+                .or_else(|| cell.requests().1)
+        {
+            vortex_ensure!(id == other, "indexed read outside its file");
+        }
         if let Some(value) = cell.ready() {
             return Ok(Some(value));
         }
@@ -314,7 +295,8 @@ impl<'a, W> Arrived<'a, W> {
             let mut args = SmallVec::new();
             let cache_key = owner.key(cell);
             let cache = owner.store.as_ref().zip(cache_key.as_ref());
-            let (inputs, is_index) = cell.requests();
+            let (inputs, indexed) = cell.requests();
+            let object = indexed.or(object);
             let mut needs = Cow::Borrowed(inputs);
             let mut reuse_inputs = if cell.recipe().is_some() {
                 Reuse::Parsed {
@@ -322,8 +304,6 @@ impl<'a, W> Arrived<'a, W> {
                     trips: 0.,
                     cpu: 0,
                 }
-            } else if indexed || is_index {
-                Reuse::Indexed
             } else {
                 Reuse::Local
             };
@@ -338,7 +318,7 @@ impl<'a, W> Arrived<'a, W> {
                 if let Some(value) = hit() {
                     return Ok(Some(value));
                 }
-                if !self.inputs(owner, &needs, &mut args, &mut reuse_inputs)? {
+                if !self.inputs(owner, &needs, &mut args, &mut reuse_inputs, object)? {
                     break;
                 }
                 if let Some(value) = hit() {
@@ -379,13 +359,13 @@ impl<'a, W> Arrived<'a, W> {
                     {
                         let estimate = link.estimate();
                         let remake = estimate.cost_ns(bytes as f64, trips, 0, cpu as f64);
-                        let shared_wait =
-                            (bytes == 0).then(|| link.gap(link.flying().saturating_add(1)));
+                        let shared_wait = (bytes == 0 && indexed.is_none())
+                            .then(|| link.gap(link.flying().saturating_add(1)));
                         store.insert(key.clone(), value.clone(), weight, remake, shared_wait);
                     }
                     return Ok(Some(value.clone()));
                 }
-                if is_index {
+                if indexed.is_some() && !args.is_empty() {
                     let Input::Value(file) = &args[1] else {
                         unreachable!()
                     };
@@ -748,6 +728,7 @@ impl<'a, W> Arrived<'a, W> {
                             leaf.inputs(),
                             &mut SmallVec::new(),
                             &mut Reuse::Local,
+                            None,
                         )?;
                         continue;
                     }

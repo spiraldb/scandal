@@ -218,7 +218,7 @@ Use `intern.parse(bytes, parse)` inside `Cell::keyed` to share a value such as a
 
 If parsing needs a session or a bound schema, share the bytes with `Cell::bytes(span)` and interpret them in `Cell::read`. A reader can also share a physical parse and bind its result in `Cell::read`.
 
-For multi-file object numbering (`Plan::with_objects`), `Lookup::read_immutable`, and `Cell::indexed`, see [Table format reference](table-format-api.md).
+For multi-file object numbering (`Plan::with_objects`), `Lookup::read_immutable`, and `Indexed`, see [Table format reference](table-format-api.md).
 
 ## Verify a reader
 

@@ -81,6 +81,8 @@ mod objects;
 pub use objects::Object;
 mod dict;
 mod inputs;
+mod protocol;
+pub use protocol::Indexed;
 mod interner;
 pub use interner::Interner;
 mod validity;
@@ -145,6 +147,14 @@ impl Cell<ZoneTable> {
     }
 }
 
+// An indexed projection is confined to an object even when its result
+// is local. Keep this state out of the ordinary read cell.
+struct Pin {
+    object: u32,
+    indexed: bool,
+    recipe: Option<crate::values::Recipe>,
+}
+
 enum CellInner<T> {
     Derived(
         OnceLock<Arc<T>>,
@@ -154,8 +164,7 @@ enum CellInner<T> {
     Read {
         inputs: Vec<Need>,
         parse: Parse<T>,
-        share: bool,
-        key: Option<Box<(u32, crate::values::Recipe)>>,
+        key: Option<Box<Pin>>,
     },
 }
 
@@ -226,7 +235,6 @@ impl<T: Send + Sync + 'static> Cell<T> {
         Self(Arc::new(CellInner::Read {
             inputs,
             parse: Box::new(parse),
-            share: false,
             key: None,
         }))
     }
@@ -331,11 +339,19 @@ impl<T: Send + Sync + 'static> Cell<T> {
         make(options).with_recipe(span.object, recipe)
     }
 
-    fn with_recipe(mut self, object: u32, recipe: crate::values::Recipe) -> Self {
+    fn with_recipe(self, object: u32, recipe: crate::values::Recipe) -> Self {
+        self.pin(Pin {
+            object,
+            indexed: false,
+            recipe: Some(recipe),
+        })
+    }
+
+    fn pin(mut self, pin: Pin) -> Self {
         let Some(CellInner::Read { key, .. }) = Arc::get_mut(&mut self.0) else {
             unreachable!("new read")
         };
-        *key = Some(Box::new((object, recipe)));
+        *key = Some(Box::new(pin));
         self
     }
 
@@ -359,26 +375,6 @@ impl<T: Send + Sync + 'static> Cell<T> {
         )))
     }
 
-    /// Request cells discovered in an index, with access to the file's
-    /// retained bytes. Results have the same lifetime as any other cell.
-    pub fn indexed<I: Send + Sync + 'static, P: Send + Sync + 'static>(
-        index: Cell<I>,
-        file: Cell<Arc<Plan>>,
-        parse: impl Fn(Arc<I>, Handles<'_, Cell<P>>) -> VortexResult<Step<T, Vec<Cell<P>>>>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        let mut cell = Self::read(
-            (index, (file, Vec::<Cell<P>>::new())),
-            move |(index, (_, pages))| parse(index, pages),
-        );
-        if let Some(CellInner::Read { share, .. }) = Arc::get_mut(&mut cell.0) {
-            *share = true;
-        }
-        cell
-    }
-
     /// Already known, for example from a footer.
     pub fn ready(value: T) -> Self {
         Self(Arc::new(CellInner::Ready(Arc::new(value))))
@@ -394,8 +390,14 @@ impl<T: Send + Sync + 'static> Cell<T> {
 
     // Resolve a recipe from resident inputs only. Never issue a read for an estimate.
     fn local(&self, session: &VortexSession) -> Option<Arc<T>> {
-        if let CellInner::Ready(value) = &*self.0 {
-            return Some(value.clone());
+        match &*self.0 {
+            CellInner::Ready(value) => return Some(value.clone()),
+            CellInner::Derived(slot, _) => {
+                if let Some(value) = slot.get() {
+                    return Some(value.clone());
+                }
+            }
+            _ => {}
         }
         if self.0.inputs().iter().any(|n| matches!(n, Need::Bytes(_))) {
             return None;
@@ -418,7 +420,7 @@ mod sealed {
 /// The engine's view of a cell. There are no others than [`Cell`].
 pub trait AnyCell: sealed::Sealed + Any + Send + Sync {
     fn recipe(&self) -> Option<(u32, &crate::values::Recipe)>;
-    fn requests(&self) -> (&[Need], bool);
+    fn requests(&self) -> (&[Need], Option<u32>);
     fn inputs(&self) -> &[Need] {
         self.requests().0
     }
@@ -436,14 +438,20 @@ pub trait AnyCell: sealed::Sealed + Any + Send + Sync {
 impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
     fn recipe(&self) -> Option<(u32, &crate::values::Recipe)> {
         match self {
-            Self::Read { key, .. } => key.as_deref().map(|(object, recipe)| (*object, recipe)),
+            Self::Read { key, .. } => key
+                .as_ref()
+                .and_then(|pin| pin.recipe.as_ref().map(|recipe| (pin.object, recipe))),
             _ => None,
         }
     }
-    fn requests(&self) -> (&[Need], bool) {
+    fn requests(&self) -> (&[Need], Option<u32>) {
         match self {
-            Self::Ready(_) | Self::Derived(..) => (&[], false),
-            Self::Read { inputs, share, .. } => (inputs, *share),
+            Self::Ready(_) | Self::Derived(..) => (&[], None),
+            Self::Read { inputs, key, .. } => (
+                inputs,
+                key.as_ref()
+                    .and_then(|pin| pin.indexed.then_some(pin.object)),
+            ),
         }
     }
     fn ready(&self) -> Option<Value> {

@@ -2,12 +2,12 @@
 //! Unknown extensions can fall back to parquet-rs. Lengths never allocate
 //! until their elements have been consumed.
 
-pub(super) struct Compact<'a>(pub &'a [u8]);
+pub(crate) struct Compact<'a>(pub &'a [u8]);
 
 pub(super) const TRUE: u8 = 1;
 pub(super) const FALSE: u8 = 2;
 pub(super) const I16: u8 = 4;
-pub(super) const I32: u8 = 5;
+pub(crate) const I32: u8 = 5;
 pub(super) const I64: u8 = 6;
 pub(super) const BINARY: u8 = 8;
 pub(super) const LIST: u8 = 9;

@@ -24,6 +24,7 @@ vortex-temporal.workspace = true
 z85 = "3"
 
 [dev-dependencies]
+parquet.workspace = true
 crc32fast = "1"
 roaring.workspace = true
 scandal-parquet = { path = "../scandal-parquet" }
