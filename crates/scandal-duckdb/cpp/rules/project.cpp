@@ -5,6 +5,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
 
 extern "C" bool duckdb_vx_project(void *bind, const void *const *expressions, size_t count, size_t first);
 
@@ -80,7 +81,71 @@ static bool PushOutputs(LogicalGet &get, const OutputSlots &slots) {
     return true;
 }
 
+// DuckDB inserts a projection to compress grouping keys. A list forwarded
+// solely to one reduction can carry the result through the same slot. Keep
+// key compression, filters and the outer aggregate where DuckDB put them.
+static void ProjectAggregateInputs(LogicalAggregate &aggregate, LogicalOperator &input) {
+    OutputSlots slots;
+    bool reduced = false;
+    for (auto &expr : aggregate.groups) CollectInputs(expr, slots, reduced);
+    for (auto &expr : aggregate.expressions) CollectInputs(expr, slots, reduced);
+    if (!reduced) return;
+    if (input.type == LogicalOperatorType::LOGICAL_GET) {
+        auto &get = input.Cast<LogicalGet>();
+        if (is_table_scan(get.function) && get.bind_data && !has_ordinality(get)) PushOutputs(get, slots);
+        return;
+    }
+    if (input.type != LogicalOperatorType::LOGICAL_PROJECTION || input.children.size() != 1 ||
+        input.children[0]->type != LogicalOperatorType::LOGICAL_GET) return;
+    auto &project = input.Cast<LogicalProjection>();
+    auto &get = input.children[0]->Cast<LogicalGet>();
+    if (!is_table_scan(get.function) || !get.bind_data || has_ordinality(get)) return;
+
+    // Count every reference, including ordered and filtered aggregate inputs.
+    vector<idx_t> uses(project.expressions.size(), 0);
+    vector<unique_ptr<Expression> *> reductions(uses.size(), nullptr);
+    for (auto slot : slots) {
+        vector<ColumnBinding> refs;
+        ExpressionIterator::VisitExpressionClass(**slot, ExpressionClass::BOUND_COLUMN_REF,
+            [&](const Expression &e) { refs.push_back(e.Cast<BoundColumnRefExpression>().Binding()); });
+        for (auto ref : refs) {
+            if (ref.table_index != project.table_index || ref.column_index >= uses.size()) return;
+            ++uses[ref.column_index];
+            if (refs.size() == 1 && (*slot)->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+                reductions[ref.column_index] = slot;
+            }
+        }
+    }
+    vector<unique_ptr<Expression>> copies(uses.size());
+    slots.clear();
+    reduced = false;
+    for (idx_t i = 0; i < uses.size(); ++i) {
+        auto &source = project.expressions[i];
+        if (uses[i] == 1 && reductions[i] && source->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
+            copies[i] = (*reductions[i])->Copy();
+            ExpressionIterator::VisitExpressionClassMutable(copies[i], ExpressionClass::BOUND_COLUMN_REF,
+                [&](unique_ptr<Expression> &ref) { ref = source->Copy(); });
+            slots.push_back(&copies[i]);
+            reduced = true;
+        } else {
+            CollectInputs(source, slots, reduced);
+        }
+    }
+    if (!reduced || !PushOutputs(get, slots)) return;
+    for (idx_t i = 0; i < copies.size(); ++i) {
+        if (!copies[i]) continue;
+        auto &target = *reductions[i];
+        target = make_uniq<BoundColumnRefExpression>(target->GetAlias(), copies[i]->GetReturnType(),
+                                                     ColumnBinding(project.table_index, ProjectionIndex(i)));
+        project.expressions[i] = std::move(copies[i]);
+    }
+    project.ResolveOperatorTypes();
+}
+
 void plan_projections(LogicalOperator &plan) {
+    if (plan.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY && plan.children.size() == 1) {
+        ProjectAggregateInputs(plan.Cast<LogicalAggregate>(), *plan.children[0]);
+    }
     for (auto &child : plan.children) plan_projections(*child);
     if (plan.type != LogicalOperatorType::LOGICAL_PROJECTION || plan.children.size() != 1 ||
         plan.children[0]->type != LogicalOperatorType::LOGICAL_GET) return;

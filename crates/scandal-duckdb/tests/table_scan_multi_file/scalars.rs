@@ -273,6 +273,8 @@ fn list_reductions_below_arithmetic_keep_null_and_wide_results() -> VortexResult
          list_sum(list_transform(v, lambda g:g=2)) FROM {t} ORDER BY i",
         "SELECT i, list_sum(v)::DOUBLE / (2 * list_sum(list_transform(v,lambda g:g IS NOT NULL)))
          FROM {t} ORDER BY i",
+        "SELECT i, sum(list_sum(v)) FROM {t} GROUP BY i ORDER BY i",
+        "SELECT sum(list_sum(v)) FROM {t}",
     ] {
         let plan = rows(
             &conn,
