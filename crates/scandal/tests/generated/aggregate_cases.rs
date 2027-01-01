@@ -276,6 +276,50 @@ fn widened_sum_must_check_each_addition() {
 }
 
 #[test]
+fn stored_negative_zero_matches_the_initial_float_prefix() -> vortex_error::VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(SESSION.clone());
+    let data = PrimitiveArray::from_iter([-0.0f64]).into_array();
+    let table = ZoneTable::from_zones(
+        data.dtype().clone(),
+        [1].into(),
+        &[Zone {
+            sum: Some((-0.0f64).into()),
+            nan_count: Some(0),
+            null_count: Some(0),
+            ..Default::default()
+        }],
+        &mut ctx,
+    )?;
+    let plan = Arc::into_inner(group(&["x"], vec![ColumnPlan::resident(data)]))
+        .unwrap()
+        .with_field_zones(move |path| {
+            (path == [FieldOrdinal(0)]).then(|| Cell::ready(table.clone()))
+        });
+    let opts = NumericalAggregateOpts::default();
+    let x = col("x").bind(plan.dtype())?;
+    let requests = [
+        Sum.bind(opts),
+        Mean::combined().bind(PairOptions(opts, opts)),
+        SumV2.bind(opts),
+        NullableSum.bind(opts),
+    ]
+    .map(|func| AggRequest::expr(x.clone(), func).with_float_reassociation());
+    let result = plan
+        .scalar_partial(&requests, &mut ctx)
+        .unwrap()
+        .execute::<StructArray>(&mut ctx)?;
+    for state in result.iter_unmasked_fields() {
+        let value = state.execute_scalar(0, &mut ctx)?;
+        let sum = value
+            .as_struct_opt()
+            .and_then(|s| s.field("sum"))
+            .unwrap_or(value);
+        assert_eq!(sum.as_primitive().as_::<f64>().unwrap().to_bits(), 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn ordered_sum_and_mean_share_a_prefix_across_files() -> vortex_error::VortexResult<()> {
     let mut ctx = ExecutionCtx::new(SESSION.clone());
     let mut files = Vec::new();

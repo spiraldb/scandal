@@ -217,7 +217,8 @@ impl Zone {
             return None;
         }
         let sum = if skip == self.sum_skips_nans || self.nan_count == Some(0) {
-            stored.clone().into_nullable()
+            // The row accumulator starts at positive zero, even for a lone -0.
+            Scalar::primitive(0.0 + stored.as_primitive().as_::<f64>()?, Nullable)
         } else if !skip && self.nan_count? > 0 {
             Scalar::primitive(f64::NAN, Nullable)
         } else {
