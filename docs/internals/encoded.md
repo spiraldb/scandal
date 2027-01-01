@@ -66,7 +66,7 @@ A sum over integers has three chances to avoid the values. If the file statistic
 
 Grouping by a single dictionary column works on codes, as in the example. If every entry is used and the codes are known to be non-null and in range, the dictionary itself can supply the partial results for `SELECT DISTINCT status`. [Aggregates and UNNEST](aggregates.md) describes when grouping within the scan is worthwhile at all.
 
-Other cases do decode. Floating-point sums depend on the order of the additions, so neither a stored total nor a multiplication by the length of a run can replace them. Grouping by several plain columns needs the values too.
+When the host requires a particular addition order, we decode the values for a floating-point sum. Grouping by several plain columns also needs the values.
 
 ## Handing over to the host
 

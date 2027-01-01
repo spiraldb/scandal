@@ -10,7 +10,7 @@ Consider `SELECT COUNT(*), MAX(amount) FROM orders WHERE day >= DATE '2026-03-01
 
 This mixing works because ScanDAL never finalizes an aggregate. The *host* (the query engine or program ScanDAL runs inside) supplies the aggregate function and its mergeable partial state, and merges the partials emitted. In an unordered scalar scan (an ungrouped aggregate independent of row order), each *worker* (a host thread running the scan) that receives decoded rows accumulates them privately and emits one state row when it finishes, while metadata-answered files emit straight to the output stream. If no row survives, the scan emits the zero-row identity state.
 
-We record on each aggregate request whether the host accepts rounding differences from regrouping floating-point additions. DuckDB and DataFusion grant this permission for ordinary unordered floating-point `SUM` and `AVG`. We can then combine partials across runs, groups and workers. The accumulator type and the rules for nulls and NaNs still apply. We cannot infer a file writer's accumulation rules from that permission, so we leave stored floating-point sums unused.
+We record on each aggregate request whether the host accepts rounding differences from regrouping floating-point additions. DuckDB and DataFusion grant this permission for ordinary unordered floating-point `SUM` and `AVG`. We can then combine partials across runs, groups and workers. The accumulator type and the rules for nulls and NaNs still apply. We trust the format to identify a stored sum as exact for its accumulator. We can use it as one partial when the host accepts regrouping and the statistic accounts for NaNs as the request requires.
 
 Checked arithmetic can overflow in one order even when another succeeds. When the host requests an ordered scalar scan, workers pass one shared accumulator in physical order. A metadata-answered file still skips its pages, merging its partial state when its turn arrives.
 
@@ -24,12 +24,12 @@ A *fact* about stored values (such as statistics or a dictionary) that safely ru
 | --- | --- | --- |
 | Truncated min and max | excludes ranges outside bounds | exact bound attained by a row, or equal bounds with no nulls |
 | Floating-point min and max | compares under host float order | attained non-zero bound with a known zero NaN count |
-| Stored sum | unused | proof no prefix overflows for checked integers; never floats |
+| Stored sum | unused | checked integers require safe prefixes, floating-point sums require permission to regroup and compatible NaN handling |
 | Dictionary entries | proves `out` when neither entries nor null codes match | for single-column integer `DISTINCT`, an exact distinct count equal to the dictionary size and no nulls |
 
 *Table 1. Facts that suffice for pruning versus producing an aggregate partial.*
 
-Checked integer overflow is the sharpest trap. Suppose a file records `sum = 10` for an `i64` column with bounds `[i64::MIN, i64::MAX]`. The final total fits in 64 bits, yet summing in physical order could overflow before a later negative value cancels it back to 10. We fold a stored sum for a checked integer aggregate only when total row count and bounds prove no prefix can overflow across the scan. Floating-point sums never use stored sums, because rounding depends on accumulation order.
+Checked integer overflow is the sharpest trap. Suppose a file records `sum = 10` for an `i64` column with bounds `[i64::MIN, i64::MAX]`. The final total fits in 64 bits, yet summing in physical order could overflow before a later negative value cancels it back to 10. We fold a stored sum for a checked integer aggregate only when total row count and bounds prove no prefix can overflow across the scan.
 
 Bounds and dictionaries show the same asymmetry. Parquet strings often store truncated bounds, which are sound for pruning because a wider bound never hides a match, yet an aggregate cannot report a truncated string unless a row attains it or both bounds coincide with no nulls. Floating-point extrema also reject zero bounds, since statistics may not distinguish `-0.0` from `+0.0`. Likewise, an unused dictionary entry never causes a false rejection during pruning, whereas a single integer `DISTINCT` key can return the dictionary directly when the exact distinct count equals its size and no row is null.
 

@@ -334,7 +334,8 @@ Every reader must uphold four invariants that ScanDAL trusts at query time:
 - Callbacks stay pure and synchronous: no reads, blocking locks across waits, thread spawns, or clock reads.
 - Co-needed byte ranges inside one recipe are disjoint on one object; share common bytes through a `Cell` (`with_refine` alternatives may overlap).
 - Byte ranges, row counts, data types, and boolean polarities are exact; bounds-check every `Span` and use checked row-count arithmetic.
-- Facts are sound: `min` may round down and `InclusiveUpper` may round up, `min_exact`/`max_exact` require attainment, `sum` is exact without overflow or rounding, and `Membership::excludes` returns `true` only when no match can exist.
+- Publish stored sums unless the format marks them approximate or reports overflow. Ordinary floating-point rounding is allowed. Set `sum_skips_nans` when the writer omitted NaNs. A missing sum or a null entry means the total is unavailable.
+- Facts are sound: `min` may round down and `InclusiveUpper` may round up, `min_exact`/`max_exact` require attainment, `sum` holds a complete total in its accumulator type, and `Membership::excludes` returns `true` only when no match can exist.
 
 ## Going further
 

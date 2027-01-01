@@ -67,7 +67,7 @@ ScanDAL shares these optimizations across formats and query engines (hosts); whi
 
 | Technique | What it does | When it doesn't help | Where |
 | --- | --- | --- | --- |
-| Metadata-answered aggregates | Answers `COUNT`, `MIN`, `MAX`, and overflow-safe integer `SUM` from file stats when every row passes the filter. | Partial deletes for value aggregates, or float sums. | [Aggregates](../internals/aggregates.md) |
+| Metadata-answered aggregates | Answers `COUNT`, `MIN`, `MAX`, overflow-safe integer `SUM` and compatible floating-point `SUM` and `AVG` from file stats when every row passes the filter. | Partial deletes for value aggregates, ordered floating-point reductions or missing counts for averages. | [Aggregates](../internals/aggregates.md) |
 | Cross-worker extremum pruning | Shares current scalar integer `MIN`/`MAX` across workers atomically so peers can skip reading that column in groups with worse bounds. | Filters, grouping, or `LIMIT`. | [Aggregates](../internals/aggregates.md) |
 | Conditional filter hoisting | Hoists the `OR` of infallible `FILTER`/`CASE` guards into `WHERE` when they cover every scalar measure. | Grouped aggregates, `ELSE 0`, or `LIMIT`. | [Aggregates](../internals/aggregates.md) |
 | Adaptive pre-aggregation | Drops batch grouping for single-row partials once workers have seen 16,384 rows and emitted over 75% as many partials. | High cardinality under 16,384 rows. | [Aggregates](../internals/aggregates.md) |
