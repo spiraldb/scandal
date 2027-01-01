@@ -31,15 +31,14 @@ use vortex::array::arrays::StructArray;
 use vortex::dtype::DType;
 use vortex::dtype::FieldPath;
 use vortex::dtype::PType;
+#[cfg(feature = "_extension")]
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
+use vortex::expr::BoundExpression;
 use vortex::expr::and_collect;
-use vortex::expr::get_item;
 use vortex::expr::lit;
-use vortex::expr::pack;
 use vortex::expr::root;
-use vortex::expr::{BoundExpression, Expression};
 use vortex::scalar::Scalar;
 #[cfg(feature = "_extension")]
 use vortex_utils::aliases::hash_map::HashMap;
@@ -61,6 +60,7 @@ use super::BindState;
 use super::ColumnAggregate;
 #[cfg(feature = "_extension")]
 use super::GlobalState;
+use super::extract::Extract;
 use super::optimize_and_bind;
 
 #[cfg(feature = "_extension")]
@@ -163,45 +163,6 @@ pub(super) fn bind_aggregates(bind_data: &BindState) -> VortexResult<Emit> {
     Ok(Emit::scalar_aggregate(agg_reqs))
 }
 
-// DuckDB still extracts by ordinal from a full-width vector. Materialize
-// only the requested branches. GetItem propagates nulls down each path.
-fn project_children(
-    expr: Expression,
-    dtype: &DType,
-    count: u64,
-    tree: &mut &[[u64; 2]],
-) -> VortexResult<Expression> {
-    if count == 0 {
-        return Ok(expr);
-    }
-    let Some(fields) = dtype.as_struct_fields_opt() else {
-        vortex_bail!("expected struct in DuckDB projection")
-    };
-    let mut children = fields
-        .names()
-        .iter()
-        .cloned()
-        .zip(
-            fields
-                .fields()
-                .map(|ty| lit(Scalar::null(ty.as_nullable()))),
-        )
-        .collect::<Vec<_>>();
-    for _ in 0..count {
-        let Some((&[index, n], rest)) = tree.split_first() else {
-            vortex_bail!("incomplete DuckDB projection")
-        };
-        *tree = rest;
-        let index = usize::try_from(index)?;
-        let Some((name, output)) = children.get_mut(index) else {
-            vortex_bail!("invalid DuckDB child index")
-        };
-        let child = fields.field_by_index(index).vortex_expect("checked index");
-        *output = project_children(get_item(name.clone(), expr.clone()), &child, n, tree)?;
-    }
-    Ok(pack(children, dtype.nullability()))
-}
-
 /// Bind filters and output slots for ScanDAL or DuckDB’s native Vortex reader.
 pub(crate) fn bind_output(
     init_input: &TableInitInput,
@@ -218,26 +179,31 @@ pub(crate) fn bind_output(
         let Some(field) = columns.to_mut().get_mut(usize::try_from(index)?) else {
             vortex_bail!("invalid DuckDB projection column")
         };
-        field.projection_expr = Some(project_children(
-            field.expression(),
-            &field.dtype,
-            count,
-            &mut tree,
-        )?);
+        field.projection_expr =
+            Some(Extract::from_tree(count, &mut tree)?.project(field.expression(), &field.dtype)?);
     }
     let expansion = if let Some(unnest) = &bind_data.unnest {
         let path = FieldPath::from_name(unnest.list_col.as_str());
         let element = UnnestSpec::elem_dtype(&bind_data.dtype, &path)?;
-        // An expansion used only for cardinality needs no element values.
-        for field in unnest
-            .output_fields
-            .iter()
-            .filter(|field| field.path.is_empty())
-        {
-            let Some(column) = columns.to_mut().get_mut(usize::try_from(field.column)?) else {
+        for &index in std::iter::once(&unnest.storage_idx).chain(&unnest.zip_columns) {
+            let paths = unnest
+                .output_fields
+                .iter()
+                .filter(|field| field.column == index as u64)
+                .map(|field| field.path.as_slice())
+                .collect::<Vec<_>>();
+            if paths.is_empty() {
+                continue;
+            }
+            let Some(column) = columns.to_mut().get_mut(index) else {
                 vortex_bail!("missing unnest column")
             };
-            column.projection_expr = Some(lit(Scalar::default_value(&column.dtype)));
+            column.projection_expr = Some(if matches!(paths.as_slice(), [[]]) {
+                // Only the cardinality of this expansion is observed.
+                lit(Scalar::default_value(&column.dtype))
+            } else {
+                Extract::from_paths(&paths)?.project(column.expression(), &column.dtype)?
+            });
         }
         Some((unnest, path, element))
     } else {

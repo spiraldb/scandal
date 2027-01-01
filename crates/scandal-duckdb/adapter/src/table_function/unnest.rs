@@ -4,7 +4,6 @@
 use scandal::plan::UnnestNullHandling;
 use scandal::plan::UnnestSpec;
 use tracing::debug;
-use vortex::dtype::DType;
 use vortex::dtype::Field;
 use vortex::dtype::FieldPath;
 use vortex::error::VortexResult;
@@ -20,15 +19,6 @@ use crate::duckdb::LogicalType;
 use super::BindState;
 use super::UnnestPushdown;
 use super::serde::OutputField;
-
-impl UnnestPushdown {
-    pub(crate) fn zip_paths(&self, bind: &BindState) -> Vec<FieldPath> {
-        self.zip_columns
-            .iter()
-            .map(|&idx| FieldPath::from_name(bind.columns[idx].name.as_str()))
-            .collect()
-    }
-}
 
 /// Bind every list before changing any column. A rejected sibling leaves
 /// DuckDB's complete UNNEST and its input schema intact.
@@ -192,57 +182,4 @@ pub fn set_unnest_projected_subfields(bind_data: &mut BindState, indices: &[usiz
         rest = next;
     }
     unnest.output_fields.extend(fields);
-}
-
-impl OutputField {
-    fn resolve(&self, mut path: FieldPath, mut dtype: DType) -> Option<FieldPath> {
-        for &step in &self.path {
-            let index = usize::try_from(step).ok()?;
-            match dtype {
-                DType::Struct(fields, _) => {
-                    path = path.push(Field::Name(fields.field_name(index)?.clone()));
-                    dtype = fields.field_by_index(index)?;
-                }
-                DType::List(item, _) | DType::FixedSizeList(item, _, _) if index == 0 => {
-                    path = path.push(Field::ElementType);
-                    dtype = item.as_ref().clone();
-                }
-                _ => return None,
-            }
-        }
-        Some(path)
-    }
-}
-
-impl UnnestPushdown {
-    /// Include all other output fields. Filters have separate inputs and
-    /// the projection itself retains the original struct order and validity.
-    pub(super) fn output_paths(&self, bind: &BindState, projection: &DType) -> Vec<FieldPath> {
-        if self.output_fields.is_empty() {
-            return Vec::new();
-        }
-        let mut paths = Vec::new();
-        let fields = projection.as_struct_fields();
-        for (name, dtype) in fields.names().iter().zip(fields.fields()) {
-            let base = FieldPath::from_name(name.clone());
-            let start = paths.len();
-            for field in &self.output_fields {
-                if usize::try_from(field.column)
-                    .ok()
-                    .and_then(|index| bind.columns.get(index))
-                    .is_some_and(|c| c.name == name.as_ref())
-                {
-                    let Some(path) = field.resolve(base.clone(), dtype.clone()) else {
-                        // A rewritten projection or changed schema needs the full value.
-                        return Vec::new();
-                    };
-                    paths.push(path);
-                }
-            }
-            if paths.len() == start {
-                paths.push(base);
-            }
-        }
-        paths
-    }
 }

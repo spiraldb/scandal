@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 mod aggregate;
+mod extract;
 mod filter;
 mod grouped;
 mod init;
