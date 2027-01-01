@@ -76,7 +76,7 @@ fn projected_stats_match_the_file_reader() -> VortexResult<()> {
         else {
             vortex_error::vortex_bail!("incomplete footer for complete fixture")
         };
-        let Step::Ready(parsed, _) = read(bytes, len)? else {
+        let Step::Ready(parsed, _) = read(bytes, len, Interner::default())? else {
             vortex_error::vortex_bail!("incomplete footer for complete fixture")
         };
         let (projected, Some(columns)) = parsed.bind(&session)? else {
@@ -150,13 +150,13 @@ fn repeated_scans_bind_once_until_a_registry_changes() -> VortexResult<()> {
     let bytes = out.freeze();
     let store = Store::new(1 << 20);
     let mut reads = 0;
-    let mut scan = || {
+    let mut scan = |id| {
         let plan = crate::open(0, bytes.len() as u64, &session);
         let opened = Load::new(
             &plan,
             &session,
             &[Object {
-                name: vec![1],
+                name: vec![id],
                 revision: vec![1],
             }],
         )
@@ -177,11 +177,14 @@ fn repeated_scans_bind_once_until_a_registry_changes() -> VortexResult<()> {
         opened.resident_zones(FieldOrdinal(0), &session).unwrap()
     };
     BINDS.set(0);
-    let zones = scan();
-    assert!(Arc::ptr_eq(&zones, &scan()));
-    assert_eq!(BINDS.get(), 1);
+    SCHEMAS.set(0);
+    let zones = scan(1);
+    assert!(Arc::ptr_eq(&zones, &scan(1)));
+    assert_eq!((BINDS.get(), SCHEMAS.get()), (1, 1));
+    assert!(!Arc::ptr_eq(&zones, &scan(2)));
+    assert_eq!((BINDS.get(), SCHEMAS.get()), (2, 1));
     scandal::session::register_scan_plugins(&session);
-    assert!(!Arc::ptr_eq(&zones, &scan()));
-    assert_eq!((BINDS.get(), reads), (2, 1));
+    assert!(!Arc::ptr_eq(&zones, &scan(1)));
+    assert_eq!((BINDS.get(), SCHEMAS.get(), reads), (3, 2, 2));
     Ok(())
 }

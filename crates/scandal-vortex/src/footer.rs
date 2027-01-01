@@ -4,7 +4,7 @@ pub(crate) mod binding;
 mod partials;
 use std::sync::{Arc, OnceLock};
 
-use scandal::plan::{FieldOrdinal, Span, Step};
+use scandal::plan::{FieldOrdinal, Interner, Span, Step};
 use vortex_array::ArrayId;
 use vortex_array::dtype::DType;
 use vortex_array::flatbuffers::FlatBuffer;
@@ -107,8 +107,7 @@ impl Columns {
 /// decoders are selected by the session opening this file.
 pub(super) struct Parsed {
     pub tail: ByteBuffer,
-    schema: FlatBuffer,
-    plain: Option<DType>,
+    schema: Arc<binding::Schema>,
     layout: FlatBuffer,
     arrays: ReadContext,
     layouts: ReadContext,
@@ -117,7 +116,11 @@ pub(super) struct Parsed {
     binding: arc_swap::ArcSwapOption<binding::Binding>,
 }
 
-pub(super) fn read(tail: ByteBuffer, len: u64) -> VortexResult<Step<Parsed, Vec<Span>>> {
+pub(super) fn read(
+    tail: ByteBuffer,
+    len: u64,
+    intern: Interner<'_>,
+) -> VortexResult<Step<Parsed, Vec<Span>>> {
     let end = tail
         .len()
         .checked_sub(EOF_SIZE)
@@ -182,8 +185,9 @@ pub(super) fn read(tail: ByteBuffer, len: u64) -> VortexResult<Step<Parsed, Vec<
             .ok_or_else(|| vortex_err!("segment outside file"))?;
         Ok(tail.slice_unaligned(start..end))
     };
-    let schema = FlatBuffer::align_from(bytes(dtype)?);
-    let plain = DType::from_flatbuffer(schema.clone(), &VortexSession::empty()).ok();
+    let schema = intern
+        .parse(&bytes(dtype)?, binding::Schema::parse)
+        .ok_or_else(|| vortex_err!("invalid Vortex schema"))?;
     let raw = bytes(footer)?;
     let fb = flatbuffers::root::<fb::Footer>(&raw)?;
     let arrays = ReadContext::new(
@@ -217,7 +221,6 @@ pub(super) fn read(tail: ByteBuffer, len: u64) -> VortexResult<Step<Parsed, Vec<
         Parsed {
             tail,
             schema,
-            plain,
             layout: FlatBuffer::align_from(layout),
             arrays,
             layouts,
@@ -231,6 +234,7 @@ pub(super) fn read(tail: ByteBuffer, len: u64) -> VortexResult<Step<Parsed, Vec<
 
 #[cfg(test)]
 thread_local! {
+    static SCHEMAS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BINDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -238,10 +242,7 @@ impl Parsed {
     pub fn bind(&self, session: &VortexSession) -> VortexResult<(Footer, Option<Columns>)> {
         #[cfg(test)]
         BINDS.set(BINDS.get() + 1);
-        let dtype = match &self.plain {
-            Some(dtype) => dtype.clone(),
-            None => DType::from_flatbuffer(self.schema.clone(), session)?,
-        };
+        let dtype = self.schema.dtype(session)?;
         let root = layout_from_flatbuffer_with_options(
             self.layout.clone(),
             &dtype,
@@ -257,7 +258,7 @@ impl Parsed {
                 // SAFETY: DType::from_flatbuffer verified this same immutable schema.
                 let view = unsafe {
                     flatbuffers::root_unchecked::<vortex_array::flatbuffers::dtype::DType>(
-                        &self.schema,
+                        &self.schema.bytes,
                     )
                 };
                 Some(partials::Partials::index(table, view, session)?)

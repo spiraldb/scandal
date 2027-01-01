@@ -1,5 +1,5 @@
 //! Identical pieces of independently pinned files can share their parse.
-//! Keep a weak reference to the last live result for each parser.
+//! Keep a weak reference to the most recent result in the session.
 use std::any::{Any, TypeId};
 use std::sync::{Arc, Weak};
 
@@ -44,7 +44,7 @@ impl Interner<'_> {
         let parser = TypeId::of::<(T, F)>();
         if let Some(entry) = recent.0.load().as_ref()
             && parser == entry.parser
-            && bytes == &*entry.bytes
+            && bytes == entry.bytes.as_ref()
             && let Some(value) = entry.value.upgrade()
         {
             return value.downcast().ok();

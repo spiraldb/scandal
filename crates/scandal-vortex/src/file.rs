@@ -55,7 +55,11 @@ impl File {
         let plan = plan.with_order(Order::ByField(Arc::new(move |field| {
             let columns = order.columns.as_ref()?;
             columns
-                .sorted(field.0, order.footer.dtype(), &order.session)
+                .sorted(
+                    field.0,
+                    order.footer.dtype(),
+                    &order.binding.metadata.session,
+                )
                 .then_some(SortKey {
                     field,
                     direction: SortDirection::Ascending,
@@ -69,14 +73,23 @@ impl File {
         let count = root.dtype().as_struct_fields().nfields();
         Ok(plan.with_field_zones(move |path| {
             let &[field] = path else {
-                let (values, dtype) =
-                    file.columns
-                        .as_ref()?
-                        .nested(path, file.footer.dtype(), &file.session)?;
+                let (values, dtype) = file.columns.as_ref()?.nested(
+                    path,
+                    file.footer.dtype(),
+                    &file.binding.metadata.session,
+                )?;
                 return stats::file(&file, &values, &dtype, None)
                     .ok()
                     .map(Cell::ready);
             };
+            let slots = file
+                .binding
+                .zones
+                .get_or_init(|| vec![OnceLock::new(); count]);
+            let slot = slots.get(field.0)?;
+            if let Some(cell) = slot.get() {
+                return Some(cell.clone());
+            }
             let dtype = file
                 .footer
                 .dtype()
@@ -85,36 +98,31 @@ impl File {
             if file
                 .columns
                 .as_ref()
-                .and_then(|c| c.get(field.0, &dtype, &file.session))
+                .and_then(|c| c.get(field.0, &dtype, &file.binding.metadata.session))
                 .is_none()
             {
                 Column::dictionary_entries(file.footer.layout(), field.0, false)?;
             }
-            let slots = file
-                .binding
-                .zones
-                .get_or_init(|| vec![OnceLock::new(); count]);
             Some(
-                slots[field.0]
-                    .get_or_init(|| {
-                        Cell::derived(
-                            Arc::clone(&file.binding.metadata),
-                            (field, dtype),
-                            |file, (field, dtype)| {
-                                let stats = file
-                                    .columns
-                                    .as_ref()
-                                    .and_then(|c| c.get(field.0, dtype, &file.session));
-                                stats::file(
-                                    file,
-                                    stats.unwrap_or(&AggregateStats::default()),
-                                    dtype,
-                                    Some(field.0),
-                                )
-                            },
-                        )
-                    })
-                    .clone(),
+                slot.get_or_init(|| {
+                    Cell::derived(
+                        Arc::clone(&file.binding.metadata),
+                        (field, dtype),
+                        |file, (field, dtype)| {
+                            let stats = file
+                                .columns
+                                .as_ref()
+                                .and_then(|c| c.get(field.0, dtype, &file.session));
+                            stats::file(
+                                file,
+                                stats.unwrap_or(&AggregateStats::default()),
+                                dtype,
+                                Some(field.0),
+                            )
+                        },
+                    )
+                })
+                .clone(),
             )
         }))
     }
@@ -130,13 +138,13 @@ pub fn open_tail(tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
     let object = tail.object;
     let len = tail.offset + u64::from(tail.len);
     let session = session.clone();
-    let parsed = Cell::keyed(tail, len, |(tail, mut inputs), &len, _| {
+    let parsed = Cell::keyed(tail, len, |(tail, mut inputs), &len, intern| {
         let prefix = inputs.next();
         let tail: vortex_buffer::ByteBuffer = match prefix {
             Some(head) => [head.as_slice(), tail.as_slice()].concat().into(),
             None => tail.clone(),
         };
-        crate::footer::read(tail, len)
+        crate::footer::read(tail, len, intern)
     });
     Cell::read(parsed, move |parsed| {
         let tail = &parsed.tail;
