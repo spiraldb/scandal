@@ -1,4 +1,4 @@
-"""Run Iceblood ClickBench or generate Markdown with 'clickbench.py report OUTPUT'."""
+"""Run Iceblood ClickBench, archive OUTPUT, or report OUTPUT or ARCHIVE."""
 import argparse
 import csv
 import hashlib
@@ -143,6 +143,23 @@ def measure(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    if sys.argv[1:2] == ["archive"]:
+        parser.add_argument("output", type=Path)
+        parser.add_argument("destination", type=Path, nargs="?")
+        parser.add_argument("--date", required=True, help="measurement date (YYYY-MM-DD)")
+        args = parser.parse_args(sys.argv[2:])
+        data = results(args.output)
+        data["config"]["date"] = args.date
+        for row in data["samples"]:
+            if "error" in row:
+                # Diagnostics can contain local paths. Keep the failure and sample identity.
+                row["error"] = "timeout" if row["error"].startswith("timeout after") else "failed"
+        encoded = json.dumps(data, separators=(",", ":")) + "\n"
+        if args.destination:
+            args.destination.write_text(encoded)
+        else:
+            sys.stdout.write(encoded)
+        return
     if sys.argv[1:2] == ["report"]:
         parser.add_argument("output", type=Path)
         report(parser.parse_args(sys.argv[2:]).output)
@@ -164,33 +181,62 @@ def main():
     measure(args)
 
 
-def report(output):
+def results(output):
+    if output.is_file():
+        return json.loads(output.read_text())
     config = json.loads((output / "config.json").read_text())
+    config.pop("data")
+    config.pop("mirror")
+    config["iceblood"] = "0.4.2"
+    samples = []
+    for store in STORES:
+        for path in sorted((output / store).glob("C*.json")):
+            row = json.loads(path.read_text())
+            if "transferred_bytes" in row:
+                row["requested_bytes"] = row.pop("transferred_bytes")
+            samples.append(row)
+    return dict(config=config, samples=samples)
+
+
+def report(output):
+    data = results(output)
+    config = data["config"]
+    when = f" on {config['date']}" if "date" in config else ""
     print("# Iceblood on ClickBench\n")
-    print(f"Iceblood used {config['workers']} workers on the full ClickBench dataset "
+    print(f"We measured Iceblood {config['iceblood']}{when} with {config['workers']} workers "
+          f"on {len(config['cores'])} cores using the full ClickBench dataset "
           "(100 million rows in 100 partitions). Each query names all files explicitly. "
           "The queries use the shared DuckDB and DataFusion benchmark ordering, with "
           "STRLEN for byte length. Query numbers start at zero.\n")
-    print("Time columns show median wall / CPU milliseconds across three fresh processes. "
+    print("Both speedups use native Iceblood reading Parquet as the baseline. "
+          "The Parquet comparison changes the reader. The Vortex comparison changes both "
+          "the reader and the file format. Iceblood has no native Vortex reader. "
+          "The adapter opens the first file for its schema and reopens it during execution.\n")
+    print("The driver rotates reader order across queries and repetitions. "
+          "Time columns show median wall / CPU milliseconds across three fresh processes. "
           "Wall time comes from Iceblood’s query timer. CPU includes process startup and "
           "output, and excludes the storage simulator. Speedups (wall / CPU) divide native Parquet time "
           "by ScanDAL time. Each mean uses only complete queries with matching ordered "
           "CSV data across all readers and repetitions for that storage system.\n")
     for store, label in zip(STORES, ("Local disk", "Simulated S3")):
         rows, failures = {}, []
-        for path in (output / store).glob("C*.json"):
-            row = json.loads(path.read_text())
+        for row in data["samples"]:
+            if row["storage"] != store:
+                continue
             if "error" in row:
                 failures.append(f"- {row['query']} {row['reader']} run {row['rep'] + 1} — {row['error']}")
                 continue
             if row["reader"] != "native" and not row["scandal_files"]:
-                raise ValueError(f"missing ScanDAL work in {path}")
+                raise ValueError(f"missing ScanDAL work for {store} {row['query']} {row['reader']}")
             rows[row["query"], row["reader"], row["rep"]] = row
         if not rows and not failures:
             continue
         print(f"## {label}\n")
         if store == "s3":
-            print("The simulator adds 30 ms per request and limits each transfer to 100 MiB/s.\n")
+            print("The simulator adds 30 ms per request and limits each transfer to 100 MiB/s. "
+                  "The adapter issues a HEAD request on each file open. The simulator counts "
+                  "the full requested range before sending data, including requests cancelled "
+                  "by native Iceblood before completion.\n")
         print("| Query | Native Parquet | ScanDAL Parquet | ScanDAL Vortex | Parquet speedup | Vortex speedup | Answers |")
         print("| --- | ---: | ---: | ---: | ---: | ---: | --- |")
         ratios, notes, traffic = [], [], []
@@ -208,7 +254,7 @@ def report(output):
                 cells.append(f"{wall:.2f} / {cpu:.2f}")
                 if store == "s3":
                     io_cells.append(" / ".join(f"{median(s[k] for s in group):,}"
-                                               for k in ("gets", "heads", "transferred_bytes")))
+                                               for k in ("gets", "heads", "requested_bytes")))
             status = "match" if len(times) == 3 else "incomplete"
             if len({s["answer"] for s in samples}) > 1:
                 mismatch = len({s["records"] for s in samples}) > 1
@@ -245,7 +291,7 @@ def report(output):
             print("### Answer differences on " + label.lower().replace("s3", "S3") + "\n")
             print(*notes, sep="\n", end="\n\n")
         if traffic:
-            print("### Median GET requests / HEAD requests / bytes served\n")
+            print("### Median GET requests / HEAD requests / requested bytes\n")
             print("| Query | Native Parquet | ScanDAL Parquet | ScanDAL Vortex |")
             print("| --- | ---: | ---: | ---: |")
             print(*traffic, sep="\n", end="\n\n")
