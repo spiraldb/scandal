@@ -16,9 +16,10 @@ pub(super) const SAMPLE: usize = 256;
 pub(super) fn shape<T: Copy + Ord>(
     n: usize,
     keys: usize,
-    states: usize,
+    aggs: &[AggRequest],
     value: impl Fn(usize) -> T,
 ) -> Shape {
+    let states = aggs.len();
     let mut sample = [value(0); SAMPLE];
     let len = n.min(SAMPLE);
     let mut equal = 0;
@@ -55,9 +56,9 @@ pub(super) fn shape<T: Copy + Ord>(
         if observed == sampled {
             return Shape::Runs;
         }
-        // We price hashing against bitmap filtering only for key-only grouping.
+        // We price hashing against bitmap filtering for keys and row counts.
         // Ordered measures may require a single state per recurring key.
-        if states != 0 {
+        if !aggs.iter().all(AggRequest::is_row_count) {
             return Shape::RepeatedRuns;
         }
         // Row zero starts a run unconditionally. A recurrence guarantees
@@ -103,7 +104,7 @@ pub(super) fn integer(
     let prim = values.clone().execute::<PrimitiveArray>(ctx)?;
     let first = match_each_integer_ptype!(prim.ptype(), |T| {
         let values = prim.as_slice::<T>();
-        match shape(values.len(), 1, aggs.len(), |i| values[i]) {
+        match shape(values.len(), 1, aggs, |i| values[i]) {
             Shape::Indexed => return Ok(None),
             Shape::Singles => {
                 return singleton_groups(batch, vec![key.clone()], aggs, ctx).map(Some);
@@ -136,8 +137,8 @@ pub(super) fn integer(
                 let out = groups.aggregate(batch, std::slice::from_ref(key), aggs, ctx)?;
                 return out.map(|out| adaptive::compact(out, 1, ctx)).transpose();
             }
-            Shape::Runs if aggs.is_empty() && key.is::<Primitive>() => {
-                return adaptive::distinct_runs(batch, std::slice::from_ref(key), ctx);
+            Shape::Runs if key.is::<Primitive>() && aggs.iter().all(AggRequest::is_row_count) => {
+                return adaptive::bitmap_runs(batch, std::slice::from_ref(key), aggs, ctx);
             }
             Shape::RepeatedRuns | Shape::Runs => {
                 // A sample cannot prove that a key occupies only one run.

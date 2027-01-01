@@ -189,7 +189,7 @@ pub(super) fn runs(
                 let second = second.into_owned();
                 let b = second.as_slice::<i64>();
                 if matches!(
-                    stream::shape(n, 2, aggs.len(), |i| (a[i], b[i])),
+                    stream::shape(n, 2, aggs, |i| (a[i], b[i])),
                     stream::Shape::Indexed
                 ) {
                     return Ok(None);
@@ -198,9 +198,7 @@ pub(super) fn runs(
             return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
         }
     }
-    if aggs.is_empty()
-        && let Some(out) = distinct_runs(batch, keys, ctx)?
-    {
+    if counts_only && let Some(out) = bitmap_runs(batch, keys, aggs, ctx)? {
         return Ok(Some(out));
     }
     let starts = &mut scratch.starts;
@@ -264,11 +262,12 @@ pub(super) fn runs(
     emit_runs(batch, keys, aggs, scratch, first, ctx).map(Some)
 }
 
-/// With no states to reduce, the last row represents the entire run.
+/// For keys and row counts, each run end gives both a representative and its length.
 /// Pack each column directly and combine boundaries in batch coordinates.
-pub(super) fn distinct_runs(
+pub(super) fn bitmap_runs(
     batch: &ArrayRef,
     keys: &[ArrayRef],
+    aggs: &[AggRequest],
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     for key in keys {
@@ -278,7 +277,7 @@ pub(super) fn distinct_runs(
     }
     let n = batch.len();
     if n == 0 {
-        return singleton_groups(batch, keys.to_vec(), &[], ctx).map(Some);
+        return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
     }
     let ends = keys
         .iter()
@@ -302,10 +301,10 @@ pub(super) fn distinct_runs(
         .reduce(|a, b| a | b)
         .expect("at least one grouping key");
     let Mask::Values(mask) = Mask::from_buffer(ends) else {
-        return singleton_groups(batch, keys.to_vec(), &[], ctx).map(Some);
+        return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
     };
-    if !pays(n, mask.true_count(), keys.len(), 0) {
-        return singleton_groups(batch, keys.to_vec(), &[], ctx).map(Some);
+    if !pays(n, mask.true_count(), keys.len(), aggs.len()) {
+        return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
     }
     // A contiguous suffix must release the input page too. All selected
     // values are valid, so only the declared nullability needs to survive.
@@ -324,9 +323,28 @@ pub(super) fn distinct_runs(
         )
         .into_array()
     });
+    let counts = (!aggs.is_empty()).then(|| {
+        let mut ends = mask.bit_buffer().set_indices();
+        let mut start = 0;
+        // Give the allocator the exact output length without collecting indices.
+        output::primitive(
+            ctx.allocator(),
+            (0..mask.true_count()).map(|_| {
+                let next = ends.next().expect("one bit per run") + 1;
+                let count = next - start;
+                start = next;
+                count as u64
+            }),
+        )
+        .into_array()
+    });
     let out = StructArray::try_new(
-        group_by_field_names(keys.len(), 0),
-        fields,
+        group_by_field_names(keys.len(), aggs.len()),
+        fields.chain(
+            counts
+                .into_iter()
+                .flat_map(|c| std::iter::repeat_n(c, aggs.len())),
+        ),
         mask.true_count(),
         Validity::NonNullable,
     )?;
