@@ -422,6 +422,7 @@ int32_t ibsc_text_bound(local *h, size_t i, int32_t descending, int32_t present,
                         const uint8_t *bytes, size_t len) {
     i = column(h, i);
     if (!h->builder || h->cancelled || h->failed) return -1;
+    if (h->scan && !h->text_order) return -1;
     if (!h->scan) h->text_order = true;
     if (h->team) pthread_rwlock_wrlock(&h->team->builder);
     int32_t rc = ibq_text_bound(h->builder, i, descending, present, bytes, len);
@@ -560,6 +561,12 @@ int64_t ibsc_next(local *h, uint64_t cap) {
         scandal_batch *batch = NULL;
         h->observed = atomic_load(&h->wake->generation);
         scandal_progress progress = scandal_worker_step(h->worker, &batch, &h->error);
+        // A peer can satisfy a LIMIT while this seat is inside step.
+        if (h->team && atomic_load(&h->team->stopped)) {
+            scandal_batch_free(batch);
+            h->cancelled = true;
+            return 0;
+        }
         switch (progress) {
         case SCANDAL_CONTINUE:
         case SCANDAL_IDLE:

@@ -88,6 +88,52 @@ static void check_event_date(ib_session *session, const char *path) {
     ibsc_close(h);
 }
 
+typedef struct {
+    local *handle;
+    uint64_t count;
+} count_worker;
+
+static void *drain_count(void *arg) {
+    count_worker *w = arg;
+    int64_t n;
+    while ((n = ibsc_next(w->handle, 127))) {
+        if (n == -2) continue;
+        assert(n == -4 && !w->count);
+        w->count = ibsc_whole(w->handle);
+    }
+    ibsc_close(w->handle);
+    return NULL;
+}
+
+static void check_shared_count(const char *path, uint64_t rows) {
+    // Use the thread-safe session allocator, separate from the test counters.
+    ib_session *s = ibsc_session(1 << 24);
+    assert(s);
+    for (int cancel = 0; cancel <= 1; ++cancel) {
+        local *h = ibsc_listing(s, 1);
+        assert(h && !ibsc_add(h, path, strlen(path)) && !ibsc_add(h, path, strlen(path)));
+        assert(!ibsc_finish(h) && !ibsc_request(h, 1) && !ibsc_workers(h, 2));
+        int64_t n;
+        while ((n = ibsc_next(h, 127)) == -2) {}
+        assert(n == -3 && !ibsc_answer(h, 1) && ibsc_next(h, 127) == -5);
+        count_worker leader = {.handle = h}, peer = {.handle = ibsc_join(h)};
+        assert(peer.handle && !ibsc_join(h));
+        if (cancel) {
+            ibsc_cancel(h);
+            ibsc_close(h);
+            assert(!ibsc_next(peer.handle, 127));
+            ibsc_close(peer.handle);
+            continue;
+        }
+        pthread_t thread;
+        assert(!pthread_create(&thread, NULL, drain_count, &peer));
+        drain_count(&leader);
+        assert(!pthread_join(thread, NULL));
+        assert((!leader.count != !peer.count) && leader.count + peer.count == 2 * rows);
+    }
+    ibsc_free(s);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     const uint64_t bits[] = {UINT64_C(1) << 63, 5, 1};
@@ -187,6 +233,7 @@ int main(int argc, char **argv) {
     assert(!n && stats[0] && stats[1] && stats[2] && rows && rows == stats[3]);
     ibsc_close(h);
     assert(found == 3);
+    check_shared_count(argv[1], rows);
 
     // Filter and project the same source without requesting its raw bytes.
     h = ibsc_open(session, argv[1], strlen(argv[1]));
