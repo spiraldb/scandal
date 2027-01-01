@@ -191,6 +191,7 @@ pub(super) fn marked(flags: &[bool]) -> RowSet {
 /// A column of any shape over the same values, each part with ends of its own.
 /// Leaves of one codec, which decodes consecutive ones in one call. A part is its first row.
 struct Joined {
+    require_encoded: bool,
     values: Vec<i64>,
     codes: bool,
     whole: bool,
@@ -214,6 +215,7 @@ impl Codec for Joined {
     }
     fn decode(&self, run: Run<'_, u32>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         assert!(self.codes || !run.prefer_encoded());
+        assert!(!self.require_encoded || run.prefer_encoded());
         let rows = run.iter().flat_map(|p| {
             let from = u64::from(*p.opened);
             (from + p.rows.start..from + p.rows.end)
@@ -233,6 +235,7 @@ impl Codec for Joined {
 #[test]
 fn histogram_request_keeps_plain_whole_leaves_eager() {
     let codec = Arc::new(Joined {
+        require_encoded: false,
         values: vec![7, 9],
         codes: false,
         whole: true,
@@ -267,8 +270,51 @@ fn histogram_request_keeps_plain_whole_leaves_eager() {
         .unwrap();
 }
 
+#[test]
+fn unary_filter_requests_encoded_codes_through_concat() -> VortexResult<()> {
+    let session = crate::session::new_scan_session();
+    let mut ctx = ExecutionCtx::new(session.clone());
+    // Choose dictionary leaves with whole cuts and split at row three.
+    let mut offsets = 0..;
+    let mut pick = |n| match n {
+        2 => 0,
+        6 => 3,
+        _ => offsets.next().unwrap(),
+    };
+    let column = joined(&[7, 9, 8, 9, 7, 8], &mut pick, true)?;
+    let root = DType::Struct(
+        StructFields::new(["x"].into(), vec![column.dtype().clone()]),
+        NonNullable,
+    );
+    let plan = Plan::group(6, root.clone(), Children::resident(vec![Arc::new(column)]))?;
+    let sum = AggRequest::top_field(&root, FieldOrdinal(0), IntegerSum.bind(SumWidth::Wide))?;
+    let query = Query {
+        rows: None,
+        filter: Some(lt(col("x"), lit(9i64)).bind(&root)?),
+        emit: Emit::scalar_aggregate(vec![sum]),
+        ordered: false,
+        wanted: Wanted::All,
+    };
+    let mut program = Fixture::new(Arc::new(plan), query, session);
+    program.config.objects = vec![crate::execution::Object {
+        name: vec![0],
+        revision: vec![0],
+    }]
+    .into();
+    let (mut poll, finish) = program.cursors(1, |_| {}, |span| vec![0; span.len as usize].into());
+    while let Poll::Ready(Ok(true)) = poll[0](&|| 0) {}
+    drop(poll);
+    let state = partial(&finish()[0], 0, &mut ctx)?;
+    assert_eq!(IntegerSum::wide_value(&state)?, Some(30));
+    Ok(())
+}
+
 /// One page of several leaves, or of several dictionaries over the same entries.
-fn joined(values: &[i64], pick: &mut dyn FnMut(u64) -> u64) -> VortexResult<ColumnPlan> {
+fn joined(
+    values: &[i64],
+    pick: &mut dyn FnMut(u64) -> u64,
+    require_encoded: bool,
+) -> VortexResult<ColumnPlan> {
     let codes = pick(2) == 0;
     let mut table = values.to_vec();
     table.sort_unstable();
@@ -297,6 +343,7 @@ fn joined(values: &[i64], pick: &mut dyn FnMut(u64) -> u64) -> VortexResult<Colu
     let n = values.len();
     let spans: [_; 3] = std::array::from_fn(|_| span());
     let codec = Arc::new(Joined {
+        require_encoded,
         values,
         codes,
         whole: pick(2) == 0,
@@ -382,7 +429,11 @@ fn shape(
             )
         }
         8 if n > 0 && number && !dtype.is_nullable() => {
-            joined(&values.iter().map(|v| v.unwrap()).collect::<Vec<_>>(), pick)
+            joined(
+                &values.iter().map(|v| v.unwrap()).collect::<Vec<_>>(),
+                pick,
+                false,
+            )
         }
         k @ (6 | 7) => {
             let [first, second] = spans;

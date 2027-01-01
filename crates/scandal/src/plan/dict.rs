@@ -9,7 +9,7 @@ use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
 use vortex_array::arrays::{ConstantArray, DictArray, PrimitiveArray, ScalarFn};
 use vortex_array::arrays::{RunEnd, runend::RunEndArraySlotsExt};
 use vortex_array::builtins::ArrayBuiltins;
-use vortex_array::dtype::FieldMask;
+use vortex_array::dtype::{FieldMask, PType};
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_integer_ptype};
@@ -295,10 +295,11 @@ impl Dictionary {
 
     /// A successful histogram validates every non-null index. Only the
     /// exact array we bind here can use those counts during reduction.
-    pub(crate) fn bind_with_histogram(
+    pub(crate) fn bind_for_page(
         &self,
         codes: ArrayRef,
         slot: Option<&HistogramSlot>,
+        unary_filter: bool,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         if let Some(slot) = slot
@@ -307,6 +308,21 @@ impl Dictionary {
             let array = self.bind_checked(codes)?;
             slot.set(Some((array.clone(), counts)));
             return Ok(array);
+        }
+        // Let an encoded page produce narrow indices directly. The cast
+        // checks representability, then bind checks the dictionary bound.
+        if unary_filter
+            && let DType::Primitive(PType::U32, nullability) = *codes.dtype()
+            && !codes.is_canonical()
+            && !codes.is::<RunEnd>()
+            && !codes.is_empty()
+        {
+            let width = match self.array.len() {
+                1..=256 => PType::U8,
+                257..=65536 => PType::U16,
+                _ => return self.bind(codes, ctx),
+            };
+            return self.bind(codes.cast(DType::Primitive(width, nullability))?, ctx);
         }
         self.bind(codes, ctx)
     }
@@ -357,7 +373,7 @@ mod tests {
         });
         let mut ctx = ExecutionCtx::new(session);
         let error = dictionary
-            .bind_with_histogram(codes, Some(&slot), &mut ctx)
+            .bind_for_page(codes, Some(&slot), false, &mut ctx)
             .unwrap_err();
         assert!(error.to_string().contains("dictionary code outside"));
         assert!(slot.take().is_none());

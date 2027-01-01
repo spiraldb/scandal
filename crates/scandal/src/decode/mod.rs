@@ -620,7 +620,7 @@ impl<'a, W> Arrived<'a, W> {
             Shape::Dict { codes, values } => {
                 let entries = self.value(&values.entries().erase())?;
                 let encoded;
-                let demand = if wanted.histogram.is_some() {
+                let demand = if wanted.histogram.is_some() || wanted.unary_filter {
                     encoded = lists::Wanted {
                         prefer_encoded_codes: true,
                         ..wanted.clone()
@@ -667,7 +667,8 @@ impl<'a, W> Arrived<'a, W> {
                         codes = codes.take(PrimitiveArray::from_iter(indices).into_array())?;
                     }
                 }
-                let selected = dict.bind_with_histogram(codes, wanted.histogram, ctx)?;
+                let selected =
+                    dict.bind_for_page(codes, wanted.histogram, wanted.unary_filter, ctx)?;
                 self.dictionary.set(Some(dict));
                 Some(selected)
             }

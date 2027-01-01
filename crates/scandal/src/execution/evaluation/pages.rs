@@ -797,6 +797,13 @@ impl Program {
             && self.query.columns[index].dtype == *plan.dtype()
         {
             wanted.histogram = Some(&histogram);
+        } else if selected.len() == plan.rows() && self.query.columns[index].dtype == *plan.dtype()
+        {
+            wanted.unary_filter = self
+                .query
+                .conditions
+                .iter()
+                .any(|test| test.page_test() == Some(index));
         }
         let flags = (self.query.deletes && !all && index + 1 == self.query.columns.len())
             .then(|| plan.for_selection(&selected.shifted_back(base)))
