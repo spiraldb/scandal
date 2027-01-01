@@ -217,6 +217,13 @@ impl GroupOrder {
     }
 
     pub fn prune(&self, partials: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        // Earlier predicates can already have selected just the winning codes.
+        // Price dictionary retention even when this cutoff removes no more rows.
+        let kept = self.select(partials, ctx)?;
+        crate::kernel::group_by::compact(kept, self.group_keys, ctx)
+    }
+
+    fn select(&self, partials: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let k = self.order.k();
         if k == 0 || partials.is_empty() {
             return Ok(partials);
@@ -324,9 +331,7 @@ impl GroupOrder {
         if keep.true_count() == partials.len() {
             return Ok(partials);
         }
-        // Filtering selects codes but can leave the entire dictionary behind.
-        // Reconsider the encoding against the surviving group count.
-        crate::kernel::group_by::compact(partials.filter(keep)?, self.group_keys, ctx)
+        partials.filter(keep)
     }
 }
 
@@ -844,10 +849,24 @@ mod grouped_tests {
             )
             .unwrap();
             let groups = groups.unwrap();
+            // The lattice may have already applied the cutoff to a later batch.
+            let winners = batch
+                .filter(Mask::from_iter([
+                    false,
+                    nulls_first,
+                    !nulls_first,
+                    !nulls_first,
+                    nulls_first,
+                ]))
+                .unwrap();
             // Prove the bound locally under contention, then retry with shared state.
-            for _guard in [Some(groups.best.lock()), None] {
+            for (_guard, input) in [
+                (Some(groups.best.lock()), batch.clone()),
+                (None, batch.clone()),
+                (None, winners),
+            ] {
                 let kept = groups
-                    .prune(batch.clone(), &mut ctx)
+                    .prune(input, &mut ctx)
                     .unwrap()
                     .execute::<StructArray>(&mut ctx)
                     .unwrap();
