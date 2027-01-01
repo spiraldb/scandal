@@ -144,6 +144,7 @@ impl Order {
 pub(crate) struct GroupOrder {
     pub order: Arc<Order>,
     indices: Vec<usize>,
+    group_keys: usize,
     best: Mutex<BTreeMap<Vec<u8>, Vec<Scalar>>>,
 }
 
@@ -176,6 +177,7 @@ impl GroupOrder {
             Some(Arc::new(Self {
                 order,
                 indices,
+                group_keys: keys.len(),
                 best: Default::default(),
             })),
             cut,
@@ -319,7 +321,12 @@ impl GroupOrder {
         };
         let keep =
             Mask::from_iter((0..partials.len()).map(|i| i >= n || key_at(i) <= cut.key.as_slice()));
-        partials.filter(keep)
+        if keep.true_count() == partials.len() {
+            return Ok(partials);
+        }
+        // Filtering selects codes but can leave the entire dictionary behind.
+        // Reconsider the encoding against the surviving group count.
+        crate::kernel::group_by::compact(partials.filter(keep)?, self.group_keys, ctx)
     }
 }
 

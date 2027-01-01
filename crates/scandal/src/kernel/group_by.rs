@@ -7,6 +7,7 @@
 //! A host must merge those states before finalizing.
 
 mod adaptive;
+pub(crate) use adaptive::compact;
 mod chunks;
 mod stream;
 #[cfg(test)]
