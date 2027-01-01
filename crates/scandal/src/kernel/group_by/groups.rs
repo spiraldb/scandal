@@ -310,41 +310,17 @@ impl Slots<'_> {
             }
             let widened_inner = unwrap_group_by_widened(req);
             let widen_to_f64 = widened_inner.is_some();
-            let mut input = if let Some(inner_expr) = widened_inner {
+            let input = if let Some(inner_expr) = widened_inner {
                 Some(eval_group_by_input(batch, inner_expr, &mut cse, ctx)?)
             } else {
                 req.input()
                     .map(|expr| eval_group_by_input(batch, expr, &mut cse, ctx))
                     .transpose()?
             };
-            if let (Some(FastAggKind::Sum(SumKind::Mean { .. })), Some(arr)) = (&kind, &input)
-                && (arr.dtype().is_float() || widen_to_f64)
-                && arr.is::<Dict>()
-                && !arr.all_valid(ctx)?
-            {
-                input = Some(arr.clone().execute::<PrimitiveArray>(ctx)?.into_array());
-            }
-            // Vortex groups SumV2 by contiguous valid runs, but Mean uses
-            // masked lanes. Keep those distinct reduction orders for nulls
-            // to preserve the requested rounding.
-            let masked_float = match (&kind, &input) {
-                (
-                    Some(FastAggKind::Sum(SumKind::SumV2 { .. } | SumKind::Nullable { .. })),
-                    Some(arr),
-                ) if (arr.dtype().is_float() || widen_to_f64) && arr.dtype().is_nullable() => {
-                    !arr.validity()?.execute_mask(arr.len(), ctx)?.all_true()
-                }
-                _ => false,
-            };
-            let column = if let Some(kind) = kind
-                && !masked_float
-            {
+            let column = if let Some(kind) = kind {
                 self.accumulate(&kind, input, &output_dtype(req)?, widen_to_f64, sums, ctx)?
             } else {
-                let mut input = input.ok_or_else(|| vortex_err!("missing aggregate input"))?;
-                if widen_to_f64 {
-                    input = input.cast(req.input_dtype())?;
-                }
+                let input = input.ok_or_else(|| vortex_err!("missing aggregate input"))?;
                 let groups = lists
                     .get_or_insert_with(|| GroupLists::new(self))
                     .gather(input, ctx)?;
@@ -477,11 +453,6 @@ pub(super) fn singleton_groups(
                 | FastAggKind::FloatExtremum { .. },
             ) => input.cast(output_dtype(req)?)?,
             _ => {
-                let input = if widen_to_f64 {
-                    input.cast(req.input_dtype())?
-                } else {
-                    input
-                };
                 let groups = FixedSizeListArray::try_new(input, 1, Validity::NonNullable, n)?;
                 aggregate_lists(req, groups.into_array(), ctx)?
             }
@@ -623,7 +594,7 @@ mod tests {
     }
 
     #[test]
-    fn float_partials_match_vortex_group_order_across_lane_boundaries() -> VortexResult<()> {
+    fn strict_float_partials_match_vortex_with_cancellation_and_nulls() -> VortexResult<()> {
         let mut ctx = ExecutionCtx::new(VortexSession::empty());
         let skip = NumericalAggregateOpts { skip_nans: true };
         let include = NumericalAggregateOpts::include_nans();
@@ -638,7 +609,7 @@ mod tests {
             };
             for masked in [false, true] {
                 // The first three values cancel differently under a left
-                // fold and a tree reduction. A skipped NaN keeps its lane.
+                // fold and a tree reduction.
                 let input = PrimitiveArray::from_option_iter((0..n).flat_map(|i| {
                     let value = match i {
                         0 => 1e30,

@@ -335,7 +335,7 @@ fn dictionary_group_cost() -> VortexResult<()> {
 }
 
 #[test]
-fn widened_means_match_float_lanes_on_plain_and_encoded_input() -> VortexResult<()> {
+fn widened_means_are_exact_on_plain_and_encoded_input() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(VortexSession::empty());
     let mut scratch = GroupScratch::default();
     let opts = NumericalAggregateOpts::default();
@@ -353,7 +353,7 @@ fn widened_means_match_float_lanes_on_plain_and_encoded_input() -> VortexResult<
         let key = get_item("k", root()).bind(batch.dtype())?;
         let dtype = DType::Primitive(PType::F64, Nullability::NonNullable);
         let value = vortex_expr::cast(col("v"), dtype).bind(batch.dtype())?;
-        let req = AggRequest::expr(value, Mean::combined().bind(PairOptions(opts, opts)));
+        let req = AggRequest::expr(value, Mean::combined().bind(PairOptions(opts, opts))).with_float_reassociation();
         let out = eval_grouped_partials(&batch, &[key], &[req], &mut scratch, &mut ctx)?
             .execute::<StructArray>(&mut ctx)?;
         let avg = out

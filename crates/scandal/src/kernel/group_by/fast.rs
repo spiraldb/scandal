@@ -50,7 +50,7 @@ impl FastAggKind {
             }
             Reduction::Nulls => return Some(Self::NullCount),
             Reduction::Wrapping => return Some(Self::Integer(IntegerOp::WrappingSum)),
-            Reduction::Sum(kind) => return kind.for_slots(input_dtype).map(Self::Sum),
+            Reduction::Sum(_) => return SumKind::classify(req, input_dtype).map(Self::Sum),
             Reduction::Extremum { max, order } => (max, order),
             _ => return None,
         };

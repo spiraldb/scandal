@@ -4,7 +4,6 @@ use super::*;
 
 mod singleton;
 use crate::kernel::agg::unwrap_int_to_f64_cast;
-use crate::kernel::float_sum::{FLOAT_SUM_LANES, reduce_lanes_16};
 use crate::plan::{Reduction, SumKind, SumWidth};
 pub(super) use singleton::singleton_sum;
 use vortex_array::arrays::{BoolArray, DecimalArray};
@@ -84,20 +83,17 @@ impl SumKind {
         let Reduction::Sum(kind) = req.reduction() else {
             return None;
         };
-        kind.for_slots(dtype)
-    }
-
-    pub(super) fn for_slots(self, dtype: &DType) -> Option<Self> {
-        let supported = match self {
+        let supported = match kind {
             Self::Legacy => dtype.is_int(),
             Self::Wide => dtype.is_signed_int(),
             _ => {
                 dtype.is_int()
-                    || matches!(dtype, DType::Primitive(PType::F32 | PType::F64, _))
+                    || (matches!(dtype, DType::Primitive(PType::F32 | PType::F64, _))
+                        && req.allows_float_reassociation())
                     || dtype.is_decimal()
             }
         };
-        supported.then_some(self)
+        supported.then_some(kind)
     }
 }
 
@@ -194,8 +190,7 @@ impl Slots<'_> {
         Ok(())
     }
 
-    // Bound every possible subtotal, including those formed in separate
-    // floating lanes. Only then can we widen once per populated slot.
+    // Widen once per group when every possible subtotal is exact in f64.
     fn exact_double(ptype: PType, rows: usize) -> bool {
         ptype.is_signed_int()
             && ptype.byte_width() <= 4
@@ -215,7 +210,6 @@ impl Slots<'_> {
         self.finish_sum(kind, &states)
     }
 
-    /// Strict masked SumV2 uses the grouped kernel to preserve validity-run order.
     pub(super) fn sum(
         &self,
         kind: SumKind,
@@ -234,27 +228,18 @@ impl Slots<'_> {
                 return self.finish_double(kind, sums);
             }
             return match_each_integer_ptype!(input.ptype(), |T| {
-                self.floats_with_valid(
-                    kind,
-                    input.as_slice::<T>().iter().map(|&v| v as f64),
-                    &valid,
-                )
+                let data = input.as_slice::<T>();
+                self.sum_floats(kind, &valid, |i| Ok(Some(data[i] as f64)))
             });
         }
         match input.ptype() {
             PType::F32 => {
-                return self.floats_with_valid(
-                    kind,
-                    input.as_slice::<f32>().iter().map(|&v| f64::from(v)),
-                    &valid,
-                );
+                let data = input.as_slice::<f32>();
+                return self.sum_floats(kind, &valid, |i| Ok(Some(f64::from(data[i]))));
             }
             PType::F64 => {
-                return self.floats_with_valid(
-                    kind,
-                    input.as_slice::<f64>().iter().copied(),
-                    &valid,
-                );
+                let data = input.as_slice::<f64>();
+                return self.sum_floats(kind, &valid, |i| Ok(Some(data[i])));
             }
             _ => {}
         }
@@ -322,48 +307,10 @@ impl Slots<'_> {
                 let vals = $vals;
                 match_each_integer_ptype!(codes.ptype(), |C| {
                     let code_slice = codes.as_slice::<C>();
-                    let mut all_refs_valid = code_valid.all_true();
-                    if all_refs_valid {
-                        if val_valid.all_true() {
-                            for &c in code_slice {
-                                dict_code_index(c, vals.len())?;
-                            }
-                        } else {
-                            for &c in code_slice {
-                                let idx = dict_code_index(c, vals.len())?;
-                                if !val_valid.value(idx) {
-                                    all_refs_valid = false;
-                                }
-                            }
-                        }
-                    }
-                    if all_refs_valid {
-                        // All referenced rows are valid (including when `dict.values()` contains
-                        // only unreferenced nulls): preserve the exact 16-lane reduction order.
-                        self.floats_with_valid(
-                            kind,
-                            code_slice.iter().map(|&c| $conv(vals[c as usize])),
-                            &code_valid,
-                        )
-                    } else {
-                        let (skip_sum, skip_count) = Self::float_nan_flags(kind);
-                        let mut states = vec![SumState::<f64>::default(); self.counts.len()];
-                        for (row, (&c, &slot)) in code_slice.iter().zip(self.rows).enumerate() {
-                            if !code_valid.value(row) {
-                                continue;
-                            }
-                            let idx = dict_code_index(c, vals.len())?;
-                            if !val_valid.value(idx) {
-                                continue;
-                            }
-                            let x: f64 = $conv(vals[idx]);
-                            let state = &mut states[slot as usize];
-                            let nan = x.is_nan();
-                            state.count += u64::from(!skip_count || !nan);
-                            state.sum += if nan && skip_sum { 0.0 } else { x };
-                        }
-                        self.finish_sum(kind, &states)
-                    }
+                    self.sum_floats(kind, &code_valid, |row| {
+                        let idx = dict_code_index(code_slice[row], vals.len())?;
+                        Ok(val_valid.value(idx).then(|| $conv(vals[idx])))
+                    })
                 })
             }};
         }
@@ -488,53 +435,20 @@ impl Slots<'_> {
         }
     }
 
-    fn floats_with_valid(
+    fn sum_floats(
         &self,
         kind: SumKind,
-        values: impl Iterator<Item = f64>,
         valid: &Mask,
+        mut value: impl FnMut(usize) -> VortexResult<Option<f64>>,
     ) -> VortexResult<ArrayRef> {
-        // Vortex Mean uses masked lanes even for short groups with
-        // nulls. Nulls consume their position without increasing COUNT.
-        let mut masked = vec![false; self.counts.len()];
-        if !valid.all_true() {
-            for (i, &slot) in self.rows.iter().enumerate() {
-                masked[slot as usize] |= !valid.value(i);
-            }
-        }
         let (skip_sum, skip_count) = Self::float_nan_flags(kind);
         let mut states = vec![SumState::<f64>::default(); self.counts.len()];
-        let mut index = vec![usize::MAX; self.counts.len()];
-        let mut lanes = Vec::new();
-        for &slot in self.active {
-            if self.counts[slot] >= FLOAT_SUM_LANES as u64
-                || (masked[slot] && self.counts[slot] > 2)
-            {
-                index[slot] = lanes.len();
-                lanes.push(([0.0; FLOAT_SUM_LANES], 0usize));
-            }
-        }
-        for (i, (&slot, x)) in self.rows.iter().zip(values).enumerate() {
-            let slot = slot as usize;
-            let state = &mut states[slot];
-            let nan = x.is_nan();
-            let present = valid.value(i);
-            state.count += u64::from(present && (!skip_count || !nan));
-            let x = if !present || (nan && skip_sum) {
-                0.0
-            } else {
-                x
-            };
-            if let Some((sums, next)) = lanes.get_mut(index[slot]) {
-                sums[*next] += x;
-                *next = (*next + 1) % FLOAT_SUM_LANES;
-            } else {
-                state.sum += x;
-            }
-        }
-        for &slot in self.active {
-            if let Some((sums, _)) = lanes.get_mut(index[slot]) {
-                states[slot].sum = reduce_lanes_16(sums);
+        for (row, &slot) in self.rows.iter().enumerate() {
+            if valid.value(row) && let Some(x) = value(row)? {
+                let state = &mut states[slot as usize];
+                let nan = x.is_nan();
+                state.count += u64::from(!skip_count || !nan);
+                state.sum += if nan && skip_sum { 0.0 } else { x };
             }
         }
         self.finish_sum(kind, &states)

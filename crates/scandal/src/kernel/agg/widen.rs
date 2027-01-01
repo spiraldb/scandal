@@ -12,8 +12,7 @@ use vortex_buffer::Buffer;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
-use crate::kernel::float_sum::sum_slice_as_f64;
-use crate::plan::{AccumulatorRef, Reduction, SumKind};
+use crate::plan::{AccumulatorRef, AggRequest, Reduction, SumKind};
 
 /// Returns the inner integer expression when `expr` is an infallible widening
 /// `Cast(int_expr, Float64)` whose validity is identical to `int_expr`.
@@ -33,12 +32,15 @@ pub(crate) fn unwrap_int_to_f64_cast(expr: &BoundExpression) -> Option<&BoundExp
     inner.dtype().is_int().then_some(inner)
 }
 
-impl Reduction {
-    pub(super) fn supports_widened_cast(self) -> bool {
-        matches!(
-            self,
-            Self::Sum(SumKind::Legacy | SumKind::SumV2 { .. }) | Self::Count { .. } | Self::Nulls
-        )
+impl AggRequest {
+    pub(super) fn widened_input(&self) -> Option<&BoundExpression> {
+        match self.reduction() {
+            Reduction::Count { .. } | Reduction::Nulls => {}
+            Reduction::Sum(SumKind::Legacy | SumKind::SumV2 { .. })
+                if self.allows_float_reassociation() => {}
+            _ => return None,
+        }
+        unwrap_int_to_f64_cast(self.input()?)
     }
 }
 
@@ -88,41 +90,15 @@ pub(super) fn accumulate_widened(
     } else {
         inner.clone().execute::<PrimitiveArray>(ctx)?
     };
-    let validity = prim.validity()?;
-    let maybe_total = match validity {
-        Validity::AllInvalid => None,
-        Validity::NonNullable | Validity::AllValid => {
-            let total = match_each_integer_ptype!(prim.ptype(), |T| {
-                sum_slice_as_f64(prim.as_slice::<T>(), |v| v as f64)
-            });
-            Some(total)
-        }
-        Validity::Array(_) => match validity.execute_mask(n, ctx)? {
+    let valid = prim.validity()?.execute_mask(n, ctx)?;
+    let maybe_total = match_each_integer_ptype!(prim.ptype(), |T| {
+        let data = prim.as_slice::<T>();
+        match &valid {
             Mask::AllFalse(_) => None,
-            Mask::AllTrue(_) => {
-                let total = match_each_integer_ptype!(prim.ptype(), |T| {
-                    sum_slice_as_f64(prim.as_slice::<T>(), |v| v as f64)
-                });
-                Some(total)
-            }
-            Mask::Values(vals) => {
-                let slices = vals.slices();
-                if slices.is_empty() {
-                    None
-                } else {
-                    let total = match_each_integer_ptype!(prim.ptype(), |T| {
-                        let data = prim.as_slice::<T>();
-                        let mut acc_sum = 0.0_f64;
-                        for &(start, end) in slices {
-                            acc_sum += sum_slice_as_f64(&data[start..end], |v| v as f64);
-                        }
-                        acc_sum
-                    });
-                    Some(total)
-                }
-            }
-        },
-    };
+            Mask::AllTrue(_) => Some(data.iter().map(|&v| v as f64).sum()),
+            Mask::Values(bits) => Some(bits.indices().iter().map(|&i| data[i] as f64).sum()),
+        }
+    });
     if let Some(total) = maybe_total {
         feed_f64_sum(acc, total, target_dtype, ctx)?;
     }
@@ -189,7 +165,7 @@ mod tests {
         let reqs = [
             AggRequest::expr(cast_expr.clone(), Count.bind(opts)),
             AggRequest::expr(cast_expr.clone(), NullCount.bind(EmptyOptions)),
-            AggRequest::expr(cast_expr, SumV2.bind(opts)),
+            AggRequest::expr(cast_expr, SumV2.bind(opts)).with_float_reassociation(),
         ];
         let mut actual = AccumulatorSet::try_new(&reqs)?;
         actual.accumulate_batch(&reqs, &batch, &mut ctx)?;
@@ -212,7 +188,6 @@ mod tests {
     #[test]
     fn widened_int_to_f64_sum_and_count_match_cast_oracle_across_types_and_nulls()
     -> VortexResult<()> {
-        // Cover <16, 16, >16 lane boundaries, signed/unsigned, nullable, all-null, empty, constant.
         check_widened_oracle(PrimitiveArray::from_iter(Vec::<i64>::new()).into_array())?;
         check_widened_oracle(PrimitiveArray::from_option_iter([None::<i64>; 32]).into_array())?;
         check_widened_oracle(ConstantArray::new(Scalar::from(42_i64), 73).into_array())?;
