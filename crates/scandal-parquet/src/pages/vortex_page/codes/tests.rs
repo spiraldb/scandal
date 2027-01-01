@@ -1,0 +1,170 @@
+use super::*;
+use crate::pages::hybrid_codes::UNPACKED;
+use crate::pages::vortex_page::initialize_session;
+use bytes::Bytes;
+use scandal::session::new_scan_session;
+use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::Nullability;
+use vortex_buffer::BitBuffer;
+
+#[test]
+fn histogram_matches_decoded_sliced_nullable_runs() -> VortexResult<()> {
+    let session = new_scan_session();
+    initialize_session(&session);
+    let mut ctx = ExecutionCtx::new(session);
+    let dtype = DType::Primitive(PType::U32, Nullability::Nullable);
+    // Five twos, eight packed values, then a long run of zeros.
+    let bytes = Bytes::from_static(&[2, 10, 2, 3, 0xe4, 0x1b, 200, 1, 0]);
+    let required = PageValues::required(bytes.clone(), 113).select(3..110)?;
+    let valid = BitBuffer::collect_bool(169, |i| i % 3 != 1);
+    let optional = PageValues {
+        bytes: bytes.into(),
+        validity: PageValidity::from_bits(valid.clone(), valid.true_count()),
+        rows: 1..168,
+    };
+    let nulls = PageValues {
+        bytes: Default::default(),
+        validity: PageValidity::from_bits(BitBuffer::new_unset(19), 0),
+        rows: 2..17,
+    };
+    let array = CodePages::array(vec![required, nulls, optional], &dtype, ctx.allocator())?;
+    let decoded = array.clone().execute::<PrimitiveArray>(&mut ctx)?;
+    let valid = decoded.validity()?.execute_mask(decoded.len(), &mut ctx)?;
+    for rows in [
+        0..array.len(),
+        1..10,
+        108..119,
+        105..138,
+        127..array.len() - 3,
+    ] {
+        let slice = Codes::slice(array.as_opt::<Codes>().unwrap(), rows.clone())?.unwrap();
+        let mut expected = [0u64; 5];
+        for i in rows {
+            let bin = if valid.value(i) {
+                decoded.as_slice::<u32>()[i] as usize
+            } else {
+                4
+            };
+            expected[bin] += 1;
+        }
+        let mut counts = [0; 5];
+        UNPACKED.set(0);
+        assert!(histogram(&slice, &mut counts, &mut ctx)?);
+        assert_eq!(UNPACKED.get(), 0);
+        assert_eq!(counts, expected);
+    }
+    for bytes in [&[2u8, 2, 3][..], &[2, 3, 3], &[2, 3], &[33], &[]] {
+        let page = PageValues::required(Bytes::copy_from_slice(bytes), 1);
+        let bad = CodePages::array(vec![page], &dtype, ctx.allocator())?;
+        assert!(histogram(&bad, &mut [0; 4], &mut ctx).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn narrow_cast_matches_decoded_codes_without_unpacking() -> VortexResult<()> {
+    let session = new_scan_session();
+    initialize_session(&session);
+    let mut ctx = ExecutionCtx::new(session);
+    for (target, bytes, nullability) in [
+        (
+            PType::U8,
+            &[8u8, 4, 255, 6, 7][..],
+            Nullability::NonNullable,
+        ),
+        (
+            PType::U16,
+            &[16, 4, 255, 255, 6, 0, 1][..],
+            Nullability::Nullable,
+        ),
+    ] {
+        let pages = vec![
+            PageValues::required(Bytes::from_static(&[0]), 3),
+            PageValues::required(Bytes::copy_from_slice(bytes), 5),
+        ];
+        let dtype = DType::Primitive(PType::U32, nullability);
+        let array = CodePages::array(pages, &dtype, ctx.allocator())?;
+        let decoded = array.clone().execute::<PrimitiveArray>(&mut ctx)?;
+        let target = DType::Primitive(target, nullability);
+        UNPACKED.set(0);
+        let result = array
+            .cast(target.clone())?
+            .execute::<PrimitiveArray>(&mut ctx)?;
+        assert_eq!(UNPACKED.get(), 0);
+        assert_eq!(result.dtype(), &target);
+        let widened = result
+            .into_array()
+            .cast(dtype)?
+            .execute::<PrimitiveArray>(&mut ctx)?;
+        assert_eq!(widened.as_slice::<u32>(), decoded.as_slice::<u32>());
+    }
+    Ok(())
+}
+
+#[test]
+fn narrow_cast_declines_partial_and_packed_pages() -> VortexResult<()> {
+    let session = new_scan_session();
+    initialize_session(&session);
+    let mut ctx = ExecutionCtx::new(session);
+    let dtype = DType::Primitive(PType::U32, Nullability::NonNullable);
+    let target = DType::Primitive(PType::U8, Nullability::NonNullable);
+    for page in [
+        PageValues::required(Bytes::from_static(&[1, 3, 0xaa]), 8),
+        PageValues::required(Bytes::from_static(&[1, 4, 1, 3, 0xaa]), 10),
+        PageValues::required(Bytes::from_static(&[1, 16, 1]), 8).select(0..5)?,
+    ] {
+        let array = CodePages::array(vec![page], &dtype, ctx.allocator())?;
+        let decoded = array.clone().execute::<PrimitiveArray>(&mut ctx)?;
+        UNPACKED.set(0);
+        let result = array
+            .cast(target.clone())?
+            .execute::<PrimitiveArray>(&mut ctx)?;
+        assert!(UNPACKED.get() > 0);
+        assert!(
+            result
+                .as_slice::<u8>()
+                .iter()
+                .copied()
+                .map(u32::from)
+                .eq(decoded.as_slice::<u32>().iter().copied())
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn narrow_cast_preserves_decode_and_overflow_errors() -> VortexResult<()> {
+    let session = new_scan_session();
+    initialize_session(&session);
+    let mut ctx = ExecutionCtx::new(session);
+    let dtype = DType::Primitive(PType::U32, Nullability::NonNullable);
+    for (ptype, bytes) in [
+        (PType::U8, &[9u8, 2, 0, 1][..]),
+        (PType::U16, &[17, 2, 0, 0, 1][..]),
+        (PType::U8, &[1, 2, 2][..]),
+        (PType::U8, &[8, 2][..]),
+        (PType::U8, &[33][..]),
+    ] {
+        let page = PageValues::required(Bytes::copy_from_slice(bytes), 1);
+        let array = CodePages::array(vec![page], &dtype, ctx.allocator())?;
+        let target = DType::Primitive(ptype, Nullability::NonNullable);
+        let expected = array
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)
+            .and_then(|a| {
+                a.into_array()
+                    .cast(target.clone())?
+                    .execute::<PrimitiveArray>(&mut ctx)
+            })
+            .unwrap_err();
+        let actual = array
+            .cast(target)?
+            .execute::<PrimitiveArray>(&mut ctx)
+            .unwrap_err();
+        assert_eq!(
+            actual.to_string().lines().next(),
+            expected.to_string().lines().next()
+        );
+    }
+    Ok(())
+}
