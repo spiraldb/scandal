@@ -1,10 +1,12 @@
 --- a/pkg/objstore/machine.blood
 +++ b/pkg/objstore/machine.blood
-@@ -5,2 +5,42 @@
+@@ -5,2 +5,44 @@
  // All may be called from several threads at once.
 +pub shareable extern service ScanDAL {
 +    fn sc_session(budget: u64) -> u64 = "ibsc_session"
 +    fn sc_free(session: u64) = "ibsc_free"
++    fn sc_workers(h: u64, n: u64) -> i32 = "ibsc_workers"
++    fn sc_join(h: u64) -> u64 = "ibsc_join"
 +    fn sc_cancel(h: u64) = "ibsc_cancel"
 +    fn sc_stats(h: u64, mut counts: [u64]) = "ibsc_stats"
 +    fn sc_open(session: u64, path: [u8]) -> u64 = "ibsc_open"
@@ -63,18 +65,42 @@
  priv struct Local {
 +    priv scandal_session: u64 = 0,
      priv parked: Vec<Option<Parked>>,
-@@ -606,2 +607,5 @@
+@@ -275,2 +276,3 @@
+ priv struct State {
++    priv scandal: Option<ScandalScan> = .None,
+     priv next_file: u64,
+@@ -606,2 +608,5 @@
  {
 +    let session: u64 = objstore.ScanDAL.sc_session(if plans.len() > 0 { plans[0].opt.memory } else { 0 })
 +    if session == 0 { fail bad_table("", "ScanDAL session allocation failed") }
 +    defer objstore.ScanDAL.sc_free(session)
      let states: Vec<State> = Vec.new_linear<State>()
-@@ -641,3 +645,3 @@
+@@ -641,3 +646,3 @@
          pool.with<()>(k, |mut io: objstore.Loop| {
 -            let net = Local { parked: [], free: [], coming: 0, asked: 0, slots: pool.cfg.max_conns / pool.callers(), helper: !pool.crew.calls_out(k), file: Vec.new_linear<std.sync.Shared<std.os.Fd>>(), map: Vec.new_linear<std.ReadMap>(), walked: Vec.new_linear<std.sync.Shared<parquet.WalkedMap>>(), meta: Vec.new_linear<std.sync.Shared<parquet.FileMetaData>>(), meta_prep: Vec.new_linear<std.sync.Shared<FilePrep>>(), scan_metas: scan_metas.share(), held: Vec.new_linear<std.ReadMap>(), held_count: held_count.share(), multi_plan: plans.len() > 1 }
 +            let net = Local { scandal_session: session, parked: [], free: [], coming: 0, asked: 0, slots: pool.cfg.max_conns / pool.callers(), helper: !pool.crew.calls_out(k), file: Vec.new_linear<std.sync.Shared<std.os.Fd>>(), map: Vec.new_linear<std.ReadMap>(), walked: Vec.new_linear<std.sync.Shared<parquet.WalkedMap>>(), meta: Vec.new_linear<std.sync.Shared<parquet.FileMetaData>>(), meta_prep: Vec.new_linear<std.sync.Shared<FilePrep>>(), scan_metas: scan_metas.share(), held: Vec.new_linear<std.ReadMap>(), held_count: held_count.share(), multi_plan: plans.len() > 1 }
              io.begin()
-@@ -1018,3 +1022,7 @@
+@@ -922,2 +927,19 @@
+ ) -> Step needs { std.sys.Fs, objstore.Host } {
++    if plan.files.len() > 0 && plan.files[0].format == .Scandal && !pool.stopped() {
++        let joined: Option<ScandalScan> = lock.with(|mut s: State| -> Option<ScandalScan> {
++            if s.enough || s.error is .Some(_) { return .None }
++            let .Some(scan) = s.scandal else { return .None }
++            let h: u64 = objstore.ScanDAL.sc_join(scan.handle)
++            if h == 0 { return .None }
++            scan.handle = h
++            s.open += 1
++            .Some(scan)
++        })
++        if joined is .Some(scan) {
++            defer objstore.ScanDAL.sc_close(scan.handle)
++            try { scandal_drain(mut w, shared, lock, plan, pool, 0, scan, false)? } catch { e => abort_scan(lock, pool.crew, e) }
++            if lock.with(|mut s: State| -> bool { s.open -= 1; s.open == 0 }) { pool.crew.wake_all() }
++            return .Over
++        }
++    }
+     if plan.spec.brief && w.sink.full(shared) {
+@@ -1018,3 +1040,7 @@
          .File(i) => {
 -            try { start_file(mut w, shared, mut io, mut net, lock, plan, pool, i)? } catch { e => abort_scan(lock, pool.crew, e) }
 +            if plan.files[i].format != .Scandal {
@@ -83,7 +109,7 @@
 +                try { scandal_file(mut w, shared, lock, plan, pool, i, net.scandal_session)? } catch { e => abort_scan(lock, pool.crew, e) }
 +            }
          }
-@@ -1180,2 +1188,8 @@
+@@ -1180,2 +1206,8 @@
      if opens {
 +        // Claim the entire listing before another caller can take a file.
 +        if s.next_file == 0 && scandal_listing(plan) {

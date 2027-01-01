@@ -67,7 +67,8 @@ priv fn scandal_can_total(spec: ScanSpec) -> bool {
     for c in summed {
         let col: view Column = spec.columns[c]
         if !col.output || col.scandal_expr == "skip" ||
-           (!col.counted && (col.kind != .Int || col.unit != .None || col.uuid)) { return false }
+           (!col.counted && (col.kind != .Int || col.uuid ||
+            (col.unit != .None && !(col.unit == .Micros && (col.scandal_measures & 1) == 0)))) { return false }
     }
     true
 }
@@ -222,8 +223,6 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
             }
         }
     }
-    let sent: Option<Vec<u8>> = .None
-    let registered: bool = false
     let distinct: Option<ScanOrder> = .None
     if spec.order is .Some(o) && spec.columns[o.col].scandal_expr.len() == 0 && spec.place != .Some(o.col) && scandal_order_key(spec.columns[o.col]) {
         // The scheduler exchanges worker bars before dispatch. The sink can
@@ -247,12 +246,6 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
         fail bad_table(f.url, "ScanDAL totals request failed")
     }
     if objstore.ScanDAL.sc_dictionaries(h) != 0 { fail bad_table(f.url, "ScanDAL dictionary binding failed") }
-    let remap: Vec<Vec<u32>> = [[] for _ in 0..spec.columns.len()]
-    w.batch.file = i
-    let offsets: Vec<u64> = []
-    let lengths: Vec<i64> = []
-    let bytes: Vec<u8> = []
-    let first_slice: bool = true
     let ceded: Option<u64> = w.sink.borrows(shared)
     // A text column marked once needs only its set of values. The ordinary
     // sink merges keys across partial histograms and may borrow their text.
@@ -280,6 +273,63 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     if aggregate && !totals && !once && !weighted && w.sink.drops_repeats(shared) && scandal_can_distinct(spec) {
         if objstore.ScanDAL.sc_group(h, 1) != 0 { fail bad_table(f.url, "ScanDAL distinct request failed") }
     }
+    let workers: u64 = if spec.in_order || i != 0 || files != plan.files.len() { 1 } else { pool.workers() }
+    if objstore.ScanDAL.sc_workers(h, workers) != 0 { fail bad_table(f.url, "ScanDAL worker setup failed") }
+    let scan = ScandalScan { handle: h, totals: totals, count_rows: count_rows, once: once, weighted: weighted,
+        remap_places: remap_places, text_order: text_order, distinct: distinct }
+    // Withdraw the handle under the same lock used to acquire a worker reference.
+    defer { lock.with(|mut s: State| { if s.scandal is .Some(active) && active.handle == h { s.scandal = .None } }) }
+    scandal_drain(mut w, shared, lock, plan, pool, i, scan, true)?
+    w.stats.scandal_files += files
+    for _ in 0..files { pool.progress.plan(0, true) }
+    let done: bool = lock.with(|mut s: State| -> bool {
+        s.footers -= files
+        s.open -= files
+        s.settled.add(i << 32, 1)
+        s.settled.done(i << 32)
+        for k in i..i + files { s.settled.plan(k) }
+        s.open == 0
+    })
+    if done { pool.crew.wake_all() }
+}
+
+/// Immutable delivery contract negotiated once by the worker opening the listing.
+@derive(Copy)
+priv struct ScandalScan {
+    priv handle: u64,
+    priv totals: bool,
+    priv count_rows: bool,
+    priv once: bool,
+    priv weighted: bool,
+    priv remap_places: bool,
+    priv text_order: Option<ScanOrder>,
+    priv distinct: Option<ScanOrder>,
+}
+
+priv fn scandal_drain<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.Mutex<State>, plan: Plan,
+    pool: objstore.Pool, i: u64, scan: ScandalScan, leader: bool)
+    needs { std.sys.Fs, objstore.ScanDAL } fails { ScanError }
+{
+    let h: u64 = scan.handle
+    let f: view DataFile = plan.files[i]
+    let spec: view ScanSpec = plan.spec
+    let totals: bool = scan.totals
+    let count_rows: bool = scan.count_rows
+    let once: bool = scan.once
+    let weighted: bool = scan.weighted
+    let remap_places: bool = scan.remap_places
+    let text_order: Option<ScanOrder> = scan.text_order
+    let distinct: Option<ScanOrder> = scan.distinct
+    let ceded: Option<u64> = w.sink.borrows(shared)
+    if once || weighted { for c in 0..w.batch.tested.len() { w.batch.tested[c] = false } }
+    let sent: Option<Vec<u8>> = .None
+    let registered: bool = false
+    let remap: Vec<Vec<u32>> = [[] for _ in 0..spec.columns.len()]
+    w.batch.file = i
+    let offsets: Vec<u64> = []
+    let lengths: Vec<i64> = []
+    let bytes: Vec<u8> = []
+    let first_slice: bool = true
     if ceded is .Some(c) { w.tables[c].ceded = w.tables[c].loose }
     loop {
         if pool.stopped() {
@@ -291,7 +341,7 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
             objstore.ScanDAL.sc_cancel(h)
             break
         }
-        if first_slice && text_order is .Some(o) {
+        if leader && first_slice && text_order is .Some(o) {
             let tighter: bool = if sent is .Some(old) { o.compare(w.bar_text, old) == .Less } else { w.bar is .Some(_) }
             if !registered || tighter {
                 let present: i32 = if w.bar is .Some(_) { 1 } else { 0 }
@@ -303,6 +353,11 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
             }
         }
         let got: i64 = objstore.ScanDAL.sc_next(h, parquet.BATCH)
+        if got == -5 {
+            lock.with(|mut s: State| { s.scandal = .Some(scan) })
+            pool.crew.wake_all()
+            continue
+        }
         if got == -2 { continue }
         if got == -3 {
             let rows: u64 = objstore.ScanDAL.sc_whole(h)
@@ -464,22 +519,11 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     }
     let counts: Vec<u64> = Vec.filled<u64>(4, 0)
     objstore.ScanDAL.sc_stats(h, mut counts.slice_mut(0, 4))
-    w.stats.scandal_files += files
     w.stats.scandal_reads += counts[0]
     w.stats.scandal_bytes += counts[1]
     w.stats.scandal_batches += counts[2]
     w.stats.scandal_rows += counts[3]
     pool.note_local(counts[1])
-    for _ in 0..files { pool.progress.plan(0, true) }
-    let done: bool = lock.with(|mut s: State| -> bool {
-        s.footers -= files
-        s.open -= files
-        s.settled.add(i << 32, 1)
-        s.settled.done(i << 32)
-        for k in i..i + files { s.settled.plan(k) }
-        s.open == 0
-    })
-    if done { pool.crew.wake_all() }
 }
 
 /// The planner sees a single uncounted relation even for a multi-file scan.
