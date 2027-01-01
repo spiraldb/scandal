@@ -2,6 +2,7 @@
 //! chooses a representation only. Every emitted boundary is checked again.
 use super::*;
 use rustc_hash::FxHashMap;
+use vortex_array::arrays::Primitive;
 
 pub(super) enum Shape {
     Runs,
@@ -103,6 +104,9 @@ pub(super) fn integer(
                 }
                 let out = groups.aggregate(batch, std::slice::from_ref(key), aggs, ctx)?;
                 return out.map(|out| adaptive::compact(out, 1, ctx)).transpose();
+            }
+            Shape::Runs if aggs.is_empty() && key.is::<Primitive>() => {
+                return adaptive::mark_runs(batch, &mut [key.clone()], aggs, scratch, ctx);
             }
             Shape::RepeatedRuns | Shape::Runs => {
                 // A sample cannot prove that a key occupies only one run.
