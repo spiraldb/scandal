@@ -75,6 +75,7 @@ pub struct HybridRleDecoder;
 #[cfg(test)]
 thread_local! {
     pub(super) static UNPACKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static NARROWED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 enum Run<'a> {

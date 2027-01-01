@@ -1,5 +1,4 @@
 use super::*;
-use crate::pages::hybrid_codes::UNPACKED;
 use crate::pages::vortex_page::initialize_session;
 use bytes::Bytes;
 use scandal::session::new_scan_session;
@@ -62,7 +61,7 @@ fn histogram_matches_decoded_sliced_nullable_runs() -> VortexResult<()> {
 }
 
 #[test]
-fn narrow_cast_matches_decoded_codes_without_unpacking() -> VortexResult<()> {
+fn narrow_cast_matches_decoded_codes_without_u32_unpacking() -> VortexResult<()> {
     let session = new_scan_session();
     initialize_session(&session);
     let mut ctx = ExecutionCtx::new(session);
@@ -99,10 +98,12 @@ fn narrow_cast_matches_decoded_codes_without_unpacking() -> VortexResult<()> {
         let decoded = array.clone().execute::<PrimitiveArray>(&mut ctx)?;
         let target = DType::Primitive(target, nullability);
         UNPACKED.set(0);
+        NARROWED.set(0);
         let result = array
             .cast(target.clone())?
             .execute::<PrimitiveArray>(&mut ctx)?;
-        assert_eq!(UNPACKED.get(), 0);
+        assert_eq!(UNPACKED.get(), decoded.len());
+        assert_eq!(NARROWED.get(), decoded.len());
         assert_eq!(result.dtype(), &target);
         let widened = result
             .into_array()
@@ -127,10 +128,12 @@ fn narrow_cast_declines_partial_and_wide_pages() -> VortexResult<()> {
         let array = CodePages::array(vec![page], &dtype, ctx.allocator())?;
         let decoded = array.clone().execute::<PrimitiveArray>(&mut ctx)?;
         UNPACKED.set(0);
+        NARROWED.set(0);
         let result = array
             .cast(target.clone())?
             .execute::<PrimitiveArray>(&mut ctx)?;
-        assert!(UNPACKED.get() > 0);
+        assert_eq!(UNPACKED.get(), decoded.len());
+        assert_eq!(NARROWED.get(), 0);
         assert!(
             result
                 .as_slice::<u8>()

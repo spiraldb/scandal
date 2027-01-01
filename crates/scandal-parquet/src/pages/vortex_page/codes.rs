@@ -27,6 +27,8 @@ use super::PageValues;
 use super::decode::finalize_validity;
 use crate::dictionary::CodeRun;
 use crate::pages::hybrid_codes::SelectedCodes;
+#[cfg(test)]
+use crate::pages::hybrid_codes::{NARROWED, UNPACKED};
 use crate::pages::{HybridRleDecoder, PageValidity};
 
 #[derive(Clone, Debug)]
@@ -120,6 +122,11 @@ impl CodePages {
         for page in pages {
             let (dst, tail) = remaining.split_at_mut(page.rows.len());
             HybridRleDecoder::decode_narrow(&page.bytes, dst)?;
+            #[cfg(test)]
+            {
+                UNPACKED.set(UNPACKED.get() + dst.len());
+                NARROWED.set(NARROWED.get() + dst.len());
+            }
             remaining = tail;
         }
         debug_assert!(remaining.is_empty());
