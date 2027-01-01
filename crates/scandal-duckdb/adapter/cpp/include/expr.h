@@ -248,6 +248,7 @@ duckdb_vx_expr_class duckdb_vx_expr_get_class(duckdb_vx_expr expr);
 /// expression and must not be freed.
 duckdb_logical_type duckdb_vx_expr_get_return_type(duckdb_vx_expr expr);
 
+duckdb_vx_expr duckdb_vx_unary_lambda(duckdb_vx_expr expr);
 size_t duckdb_vx_struct_index(duckdb_vx_expr expr);
 uint64_t duckdb_vx_expr_scan_column(duckdb_vx_expr expr);
 

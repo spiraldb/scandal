@@ -192,7 +192,11 @@ pub(super) fn runs(
     if !counts_only && n > u32::MAX as usize {
         return Ok(None);
     }
-    if single_integer && !keys[0].is::<Chunked>() {
+    let codes = |key: &ArrayRef| {
+        key.as_opt::<Dict>()
+            .map_or(key.clone(), |d| d.codes().clone())
+    };
+    if single_integer && !keys[0].is::<Chunked>() && codes(&keys[0]).all_valid(ctx)? {
         return stream::integer(batch, &keys[0], aggs, scratch, ctx);
     }
     // Reuse any views needed for sampling in the selected kernel.
@@ -205,8 +209,14 @@ pub(super) fn runs(
             *key = key.clone().execute::<VarBinViewArray>(ctx)?.into_array();
         }
     }
-    if let Some(tuple) = hashed::Tuple::sample(keys, ctx)? {
-        let strategy = tuple.shape(n, aggs);
+    let (tuple, strategy) = if keys.iter().any(|k| k.is::<Chunked>()) {
+        (None, hashed::Tuple::chunked_shape(keys, aggs, ctx)?)
+    } else {
+        let tuple = hashed::Tuple::new(keys, ctx)?;
+        let strategy = tuple.as_ref().map(|t| t.shape(n, aggs)).transpose()?;
+        (tuple, strategy)
+    };
+    if let Some(strategy) = strategy {
         if let [key] = keys
             && let Some(views) = key.as_opt::<VarBinView>()
             && !views.data_buffers().is_empty()
@@ -236,6 +246,7 @@ pub(super) fn runs(
         match strategy {
             Shape::Singles => return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some),
             Shape::Indexed { by_run: true } => {
+                let tuple = tuple.expect("only complete keys index runs");
                 tuple.index_runs(n, !counts_only, scratch, ctx);
                 let out = scratch.groups.aggregate(batch, keys, aggs, ctx)?;
                 return out.map(|out| compact(out, keys.len(), ctx)).transpose();
@@ -257,8 +268,9 @@ pub(super) fn runs(
         }
     }
     let starts = BitBuffer::from(starts.as_slice());
+    // The sample already priced an index above these runs.
     if !pays(n, starts.true_count(), keys.len(), aggs.len()) {
-        return Ok(None);
+        return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
     }
     let first: Vec<_> = starts.set_indices().map(|i| i as u64).collect();
     emit_runs(batch, keys, aggs, scratch, first, ctx).map(Some)

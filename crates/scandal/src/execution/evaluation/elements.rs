@@ -283,6 +283,7 @@ impl<W> crate::decode::Arrived<'_, W> {
                 crate::decode::page_inputs(
                     child,
                     &unknown,
+                    &[],
                     at.scope,
                     &mut data,
                     &mut shared,

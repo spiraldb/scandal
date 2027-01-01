@@ -24,7 +24,7 @@ use arrow_schema::{DataType, Field};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::KeyValue;
-use parquet::file::properties::WriterProperties;
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::plan::Plan;
 use scandal::plan::{Emit, UnnestNullHandling, UnnestSpec};
 use scandal::scan::{Query, Wanted};
@@ -198,6 +198,88 @@ fn filtered(metadata: Option<Vec<KeyValue>>) {
             assert_eq!(work[0], baseline[0] + 1);
             assert!((4096..5000).contains(&(work[1] - baseline[1])));
             assert_eq!(work[2], baseline[2] + 3);
+        }
+    }
+}
+
+#[test]
+fn requested_leaf_also_supplies_repeated_levels() {
+    let session = scandal::session::new_scan_session();
+    let n = 32768;
+    let fields = ["x", "y"].map(|name| Arc::new(Field::new(name, DataType::Int32, false)));
+    let points = StructArray::new(
+        fields.to_vec().into(),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..n)),
+            Arc::new(Int32Array::from_iter_values(n..2 * n)),
+        ],
+        Some(NullBuffer::from_iter((0..n).map(|i| i % 7 != 0))),
+    );
+    for nested in [false, true] {
+        let points = if nested {
+            StructArray::from(vec![(
+                Arc::new(Field::new("coordinates", points.data_type().clone(), true)),
+                Arc::new(points.clone()) as ArrayRef,
+            )])
+        } else {
+            points.clone()
+        };
+        let lists = ListArray::new(
+            Arc::new(Field::new("item", points.data_type().clone(), true)),
+            arrow_buffer::OffsetBuffer::from_lengths(std::iter::repeat_n(4, n as usize / 4)),
+            Arc::new(points),
+            None,
+        );
+        let batch = RecordBatch::try_from_iter([("points", Arc::new(lists) as ArrayRef)]).unwrap();
+        // Without a page index both columns are independent packed level streams.
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .set_offset_index_disabled(true)
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let bytes = Bytes::from(writer.into_inner().unwrap());
+        let p = common::resolve(
+            &open(0, bytes.len() as u64, &session),
+            &bytes,
+            &mut common::Rng(5),
+            &session,
+        )
+        .unwrap();
+        for (name, base) in [("x", 0), ("y", n)] {
+            let point = if nested {
+                get_item("coordinates", var("p"))
+            } else {
+                var("p")
+            };
+            let value = list_transform(
+                col("points"),
+                Lambda::new(["p"], get_item(name, point)).unwrap(),
+            );
+            let query = Query {
+                rows: None,
+                filter: None,
+                emit: Emit::Project(pack([("v", value)], NonNullable).bind(p.dtype()).unwrap()),
+                ordered: true,
+                wanted: Wanted::All,
+            };
+            let (values, work) = list_queries::scan(&p, &bytes, &session, query, 0);
+            assert_eq!(values.len(), n as usize / 4);
+            for (i, list) in values.iter().enumerate() {
+                for (j, item) in list.as_list().elements().unwrap().iter().enumerate() {
+                    let k = (i * 4 + j) as i32;
+                    assert_eq!(
+                        item.as_primitive().as_::<i32>(),
+                        (k % 7 != 0).then_some(base + k)
+                    );
+                }
+            }
+            assert!(
+                work[1] * 2 < bytes.len() as u64 + 1,
+                "{name} {work:?} of {}",
+                bytes.len()
+            );
         }
     }
 }

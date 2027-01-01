@@ -30,6 +30,7 @@ pub fn register_scan_plugins(session: &VortexSession) {
     vortex_temporal::initialize(session);
     vortex_uuid::initialize(session);
     session.register_scalar_fn(crate::kernel::decimal::DecimalMath);
+    session.register_scalar_fn(crate::kernel::list_reduce::ListReduce);
     session.register_scalar_fn(crate::kernel::minute::Minute);
     let aggregates = session.get::<AggregateFnSession>();
     aggregates.register(crate::plan::IntegerSum);

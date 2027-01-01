@@ -59,6 +59,7 @@ nav = [
   { "Benchmarks" = [
     { "Summary and method" = "reference/benchmarks.md" },
     { "TPC-H SF10" = "reference/benchmarks/tpch-sf10.md" },
+    { "Nested scans" = "reference/benchmarks/nested.md" },
     { "ClickBench (100M rows)" = "reference/benchmarks/clickbench.md" },
     { "TPC-DS SF10" = "reference/benchmarks/tpcds-sf10.md" },
     { "TPC-H SF10 (simulated)" = "reference/benchmarks/tpch-object-store.md" },

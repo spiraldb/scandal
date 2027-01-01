@@ -31,15 +31,14 @@ use vortex::array::arrays::StructArray;
 use vortex::dtype::DType;
 use vortex::dtype::FieldPath;
 use vortex::dtype::PType;
+#[cfg(feature = "_extension")]
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
+use vortex::expr::BoundExpression;
 use vortex::expr::and_collect;
-use vortex::expr::get_item;
 use vortex::expr::lit;
-use vortex::expr::pack;
 use vortex::expr::root;
-use vortex::expr::{BoundExpression, Expression};
 use vortex::scalar::Scalar;
 #[cfg(feature = "_extension")]
 use vortex_utils::aliases::hash_map::HashMap;
@@ -61,7 +60,7 @@ use super::BindState;
 use super::ColumnAggregate;
 #[cfg(feature = "_extension")]
 use super::GlobalState;
-use super::UnnestPushdown;
+use super::extract::Extract;
 use super::optimize_and_bind;
 
 #[cfg(feature = "_extension")]
@@ -164,73 +163,6 @@ pub(super) fn bind_aggregates(bind_data: &BindState) -> VortexResult<Emit> {
     Ok(Emit::scalar_aggregate(agg_reqs))
 }
 
-fn build_unnest_elem_projection_expr(
-    unnest: &UnnestPushdown,
-    elem_dtype: &DType,
-) -> Option<Expression> {
-    let projected = unnest.projected_subfields.as_ref()?;
-    let struct_fields = elem_dtype.as_struct_fields_opt()?;
-    if projected.len() >= struct_fields.nfields()
-        && struct_fields
-            .names()
-            .iter()
-            .all(|fname| projected.iter().any(|u| u == fname.as_ref()))
-    {
-        return None;
-    }
-    let list_col_expr = get_item(unnest.list_col.as_str(), root());
-    let mut packed_fields = Vec::with_capacity(struct_fields.nfields());
-    for (fname, fdtype) in struct_fields.names().iter().zip(struct_fields.fields()) {
-        let is_used = projected.iter().any(|u| u == fname.as_ref());
-        let expr = if is_used {
-            get_item(fname.clone(), list_col_expr.clone())
-        } else {
-            lit(Scalar::null(fdtype.as_nullable()))
-        };
-        packed_fields.push((fname.clone(), expr));
-    }
-    Some(pack(packed_fields, elem_dtype.nullability()))
-}
-
-// DuckDB still extracts by ordinal from a full-width vector. Materialize
-// only the requested branches. GetItem propagates nulls down each path.
-fn project_children(
-    expr: Expression,
-    dtype: &DType,
-    count: u64,
-    tree: &mut &[[u64; 2]],
-) -> VortexResult<Expression> {
-    if count == 0 {
-        return Ok(expr);
-    }
-    let Some(fields) = dtype.as_struct_fields_opt() else {
-        vortex_bail!("expected struct in DuckDB projection")
-    };
-    let mut children = fields
-        .names()
-        .iter()
-        .cloned()
-        .zip(
-            fields
-                .fields()
-                .map(|ty| lit(Scalar::null(ty.as_nullable()))),
-        )
-        .collect::<Vec<_>>();
-    for _ in 0..count {
-        let Some((&[index, n], rest)) = tree.split_first() else {
-            vortex_bail!("incomplete DuckDB projection")
-        };
-        *tree = rest;
-        let index = usize::try_from(index)?;
-        let Some((name, output)) = children.get_mut(index) else {
-            vortex_bail!("invalid DuckDB child index")
-        };
-        let child = fields.field_by_index(index).vortex_expect("checked index");
-        *output = project_children(get_item(name.clone(), expr.clone()), &child, n, tree)?;
-    }
-    Ok(pack(children, dtype.nullability()))
-}
-
 /// Bind filters and output slots for ScanDAL or DuckDB’s native Vortex reader.
 pub(crate) fn bind_output(
     init_input: &TableInitInput,
@@ -247,21 +179,31 @@ pub(crate) fn bind_output(
         let Some(field) = columns.to_mut().get_mut(usize::try_from(index)?) else {
             vortex_bail!("invalid DuckDB projection column")
         };
-        field.projection_expr = Some(project_children(
-            field.expression(),
-            &field.dtype,
-            count,
-            &mut tree,
-        )?);
+        field.projection_expr =
+            Some(Extract::from_tree(count, &mut tree)?.project(field.expression(), &field.dtype)?);
     }
     let expansion = if let Some(unnest) = &bind_data.unnest {
         let path = FieldPath::from_name(unnest.list_col.as_str());
         let element = UnnestSpec::elem_dtype(&bind_data.dtype, &path)?;
-        if let Some(expr) = build_unnest_elem_projection_expr(unnest, &element) {
-            let Some(column) = columns.to_mut().get_mut(unnest.storage_idx) else {
+        for &index in std::iter::once(&unnest.storage_idx).chain(&unnest.zip_columns) {
+            let paths = unnest
+                .output_fields
+                .iter()
+                .filter(|field| field.column == index as u64)
+                .map(|field| field.path.as_slice())
+                .collect::<Vec<_>>();
+            if paths.is_empty() {
+                continue;
+            }
+            let Some(column) = columns.to_mut().get_mut(index) else {
                 vortex_bail!("missing unnest column")
             };
-            column.projection_expr = Some(expr);
+            column.projection_expr = Some(if matches!(paths.as_slice(), [[]]) {
+                // Only the cardinality of this expansion is observed.
+                lit(Scalar::default_value(&column.dtype))
+            } else {
+                Extract::from_paths(&paths)?.project(column.expression(), &column.dtype)?
+            });
         }
         Some((unnest, path, element))
     } else {
@@ -296,7 +238,7 @@ pub(crate) fn bind_output(
         &predicates,
         use_scandal,
         &bind_data.dtype,
-        expansion.as_ref().map(|(u, _, elem)| (u.storage_idx, elem)),
+        expansion.as_ref().map(|(u, _, elem)| (*u, elem)),
     )?;
     let Projection {
         projection,
@@ -329,21 +271,31 @@ pub(crate) fn bind_output(
     );
 
     let emit = if let Some((unnest, list_path, elem_dtype)) = expansion {
-        let virtual_dtype =
-            UnnestSpec::virtual_row_dtype(&bind_data.dtype, &list_path, UnnestNullHandling::Drop)?;
+        let zip_paths = unnest.zip_paths(bind_data);
+        let virtual_dtype = UnnestSpec::virtual_row_dtype_zipped(
+            &bind_data.dtype,
+            &list_path,
+            &zip_paths,
+            UnnestNullHandling::Drop,
+        )?;
         let projection = optimize_and_bind(projection, &virtual_dtype)?;
-        let elements = unnest
-            .element_filters
-            .iter()
-            .cloned()
-            .chain(dynamic_elem_filters);
+        let mut elements = unnest.element_filters.clone();
+        let mut post = unnest.post_filters.clone();
+        if zip_paths.is_empty() {
+            elements.extend(dynamic_elem_filters);
+        } else {
+            post.extend(dynamic_elem_filters);
+        }
         let elem_filter = and_collect(elements)
             .map(|expr| optimize_and_bind(expr, &elem_dtype))
             .transpose()?;
-        let post_filter = and_collect(unnest.post_filters.clone())
+        let post_filter = and_collect(post)
             .map(|expr| optimize_and_bind(expr, &virtual_dtype))
             .transpose()?;
+        let observed = unnest.output_paths(bind_data, projection.dtype());
         let spec = UnnestSpec::new(list_path, projection)
+            .with_output_fields(observed)
+            .with_zip_paths(zip_paths)
             .with_element_filter(elem_filter)
             .with_post_filter(post_filter);
         Emit::unnest(spec)

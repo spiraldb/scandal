@@ -64,7 +64,7 @@ impl Ranking {
                     let slot = &file.inputs[col][j];
                     if d.program.winner_only(col) && slot.lock().input.is_none() {
                         // A provisional winner never makes a layout error mandatory.
-                        let Ok(input) = file.page_input(col, j, Some(&rows)) else {
+                        let Ok(input) = file.page_input(d, col, j, Some(&rows)) else {
                             continue;
                         };
                         let mut guard = slot.lock();

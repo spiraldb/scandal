@@ -31,10 +31,8 @@ fn next_rechecks_the_local_revision_after_output_starts() -> VortexResult<()> {
         path.display()
     ))?;
     let file = File::options().write(true).open(&path)?;
-    let sql = format!(
-        "SELECT sum(i % 101) FROM (SELECT i FROM scandal_parquet('{}') OFFSET 1)",
-        path.display()
-    );
+    // Ask for rows. An aggregate could run inside the scan and come out as one row at the end.
+    let sql = format!("SELECT i FROM scandal_parquet('{}')", path.display());
     // A change that comes after the last row may come after the last check too. Then try again.
     for attempt in 1.. {
         let start = IO.scan_rows.load(Ordering::Relaxed);

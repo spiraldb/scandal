@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 mod aggregate;
+mod extract;
 mod filter;
 mod grouped;
 mod init;
@@ -86,10 +87,12 @@ pub(crate) const COUNT_STAR_KIND: &str = "count_star";
 #[derive(Clone, Debug)]
 pub struct UnnestPushdown {
     pub list_col: String,
+    pub zip_columns: Vec<usize>,
     pub storage_idx: usize,
     pub element_filters: Vec<Expression>,
     pub post_filters: Vec<Expression>,
-    pub projected_subfields: Option<Vec<String>>,
+    /// Paths observed by DuckDB after expansion. A missing column is observed whole.
+    output_fields: Vec<serde::OutputField>,
 }
 
 #[derive(Clone)]
@@ -287,7 +290,16 @@ pub fn to_string(bind_data: &BindState, map: &mut DuckdbStringMapRef) {
         map.push("Filters", &filters.join("\n"));
     }
     if let Some(unnest) = &bind_data.unnest {
-        map.push("Unnest", &unnest.list_col);
+        let names = std::iter::once(unnest.list_col.as_str())
+            .chain(
+                unnest
+                    .zip_columns
+                    .iter()
+                    .map(|&idx| bind_data.columns[idx].name.as_str()),
+            )
+            .collect::<Vec<_>>()
+            .join(", ");
+        map.push("Unnest", &names);
         if !unnest.element_filters.is_empty() {
             let ef = unnest
                 .element_filters

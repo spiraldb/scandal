@@ -104,20 +104,20 @@ Table 3 compares whole queries in the same host, with the existing integration a
 
 | Existing integration | TPC-H SF10 | TPC-DS SF10 | ClickBench 100M |
 | --- | ---: | ---: | ---: |
-| Iceberg Rust, DataFusion, unpartitioned | 11.0 | – | 6.8 |
-| Iceberg Rust, DataFusion, partitioned by month | 8.9 | – | – |
+| Iceberg Rust, DataFusion, unpartitioned | 11.1 | – | 7.2 |
+| Iceberg Rust, DataFusion, partitioned by month | 8.6 | – | – |
 | Lance, DataFusion | 3.6 | – | – |
-| `delta-rs`, DataFusion | 2.9 | – | – |
+| `delta-rs`, DataFusion | 3.0 | – | – |
 | Lance, DuckDB | 2.0 | – | – |
-| Vortex, DuckDB | 1.5 | 1.6 | 1.5 |
-| Vortex, DataFusion | 1.4 | 1.4 | 1.8 |
-| Parquet, DataFusion | 1.3 | 1.8 | 1.7 |
-| Parquet, DuckDB | 1.1 | 1.2 | 1.6 |
+| Vortex, DuckDB | 1.6 | 1.6 | 1.5 |
+| Vortex, DataFusion | 1.4 | 1.4 | 1.7 |
+| Parquet, DataFusion | 1.3 | 1.7 | 1.7 |
+| Parquet, DuckDB | 1.1 | 1.2 | 1.7 |
 | Parquet, Polars | 0.9 | – | – |
 
-*Table 3. Speedup in elapsed time, as the geometric mean over queries, with 8 workers and files in the local page cache. Against ScanDAL on DataFusion 56.0, Iceberg Rust 0.11 runs on DataFusion 54.2, and Lance 15.0 and `delta-rs` run on DataFusion 55.3.*
+*Table 3. Speedup in elapsed time, as the geometric mean over queries, with 8 workers and files in the local page cache. Against ScanDAL on DataFusion 56.1, Iceberg Rust 0.11 runs on DataFusion 54.2, and Lance 15.0 and `delta-rs` run on DataFusion 55.3.*
 
-Those times include work that ScanDAL takes over from the engine, such as aggregates. Across the 824 local query comparisons behind Table 3, 756 favour ScanDAL by more than 3% and 45 favour the existing reader. Polars' own Parquet reader won 18 of its 22 queries by more than 3%. TPC-DS Q72 on DuckDB takes about 2.4 times as long with ScanDAL as without. [Benchmarks](reference/benchmarks.md) has every query, the simulated remote runs and the method.
+Those times include work that ScanDAL takes over from the engine, such as aggregates. Across the 824 local query comparisons behind Table 3, 743 favour ScanDAL by more than 3% and 44 favour the existing reader. Polars' own Parquet reader won 14 of its 22 queries by more than 3%. TPC-DS Q72 on DuckDB takes about 2.6 times as long with ScanDAL as without. [Benchmarks](reference/benchmarks.md) has every query, the simulated remote runs and the method.
 
 ## What is shared
 

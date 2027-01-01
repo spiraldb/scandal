@@ -96,8 +96,13 @@ impl Pack {
                 let dict = dictionaries[i].clone();
                 let column = Cell::read(span, move |bytes| {
                     let slices = [(range.clone(), bytes.clone().into_bytes())];
-                    let (column, weight) =
-                        window.column(i, &slices, dict.clone(), Some((entries, &expected)))?;
+                    let (column, weight) = window.column(
+                        i,
+                        &slices,
+                        dict.clone(),
+                        Some((entries, &expected)),
+                        window.pack.path(i).first,
+                    )?;
                     Ok(Step::Ready(column, weight))
                 });
                 parts.push(Page { counts, column });

@@ -133,8 +133,9 @@ bool duckdb_copy_function_get_written_column_statistics(const void *global_data,
 
 extern
 bool duckdb_vx_unnest_pushdown(void *bind_data,
-                               size_t storage_idx,
-                               duckdb_logical_type elem_type);
+                               const size_t *indices,
+                               const duckdb_logical_type *elem_types,
+                               size_t len);
 
 extern
 bool duckdb_vx_unnest_pushdown_filter(void *bind_data,

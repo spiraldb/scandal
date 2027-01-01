@@ -43,7 +43,6 @@ use vortex_array::arrays::ChunkedArray;
 pub use vortex_array::dtype::Field;
 use vortex_array::dtype::{DType, Nullability};
 pub use vortex_array::expr::BoundExpression;
-use vortex_array::memory::MemorySessionExt;
 pub use vortex_array::scalar::NumericOperator;
 pub use vortex_array::scalar_fn::builtin::operators::{
     BooleanOperator, CompareMode as ScalarCompareMode, CompareOperator, FloatOrder,
@@ -53,7 +52,7 @@ pub use vortex_array::scalar_fn::{
     ScalarFnId, ScalarFnVTable, ScalarFnVTableExt,
 };
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex_buffer::{BufferAllocatorRef, ByteBuffer};
+use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 pub use vortex_expr::{
     ArrayExprExt, Expression, ScalarFnExprExt, and, col, compare_with_mode, eq, get_item, gt, lit,
@@ -262,8 +261,9 @@ impl<T: Send + Sync + 'static> Cell<T> {
         })
     }
 
-    /// Parse a range using the host allocator. Supply the range itself if
-    /// it is already in hand, for example as part of a larger read.
+    /// Parse a range in a session with the host allocator and only the standard
+    /// plugins. The engine keeps one for all parsers. Supply the range itself
+    /// if it is already in hand, for example as part of a larger read.
     pub fn keyed_range_in<O, F>(
         span: Span,
         resident: Option<ByteBuffer>,
@@ -272,22 +272,18 @@ impl<T: Send + Sync + 'static> Cell<T> {
     ) -> Self
     where
         O: Ord + Hash + Send + Sync + 'static,
-        F: Fn(
-                &ByteBuffer,
-                &O,
-                &BufferAllocatorRef,
-            ) -> VortexResult<Step<T, std::convert::Infallible>>
+        F: Fn(&ByteBuffer, &O, &VortexSession) -> VortexResult<Step<T, std::convert::Infallible>>
             + Send
             + Sync
             + 'static,
     {
         Self::pinned::<F, _>(span, span.offset, options, |opts| {
             let parse = move |b: &ByteBuffer, session: Option<&VortexSession>| {
-                let allocator = session.map_or_else(
-                    || crate::session::new_scan_session().allocator(),
-                    MemorySessionExt::allocator,
+                let session = session.map_or_else(
+                    crate::session::new_scan_session,
+                    protocol::Standard::session,
                 );
-                parse(b, &opts, &allocator)
+                parse(b, &opts, &session)
             };
             match resident {
                 Some(bytes) => Self::bind(Cell::ready(bytes), move |b, session| {
@@ -901,6 +897,7 @@ enum Fact {
     Zones(FieldZones),
     Membership(FieldZones),
     Index(Arc<Index>),
+    ListLevels(vortex_array::dtype::FieldPath, Cell<Arc<ColumnPlan>>),
 }
 
 impl<const R: bool> Plan<R> {

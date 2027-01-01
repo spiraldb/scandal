@@ -71,6 +71,17 @@ impl Ranking {
     }
 }
 
+/// DuckDB addresses the element's children by ordinal, including after
+/// plan replay. A list has a single child (ordinal zero).
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub(super) struct OutputField {
+    #[prost(uint64, tag = "1")]
+    pub column: u64,
+    /// An empty path records a column used only for its expansion count.
+    #[prost(uint64, repeated, tag = "2")]
+    pub path: Vec<u64>,
+}
+
 #[derive(Clone, PartialEq, prost::Message)]
 pub(super) struct SerializedBindState {
     // Part of DuckDB's common-subplan key only. Replay binds fresh files.
@@ -89,14 +100,15 @@ pub(super) struct SerializedBindState {
     pub(super) unnest_list_col: Option<String>,
     #[prost(uint64, tag = "8")]
     pub(super) unnest_storage_idx: u64,
+    #[prost(uint64, repeated, tag = "25")]
+    pub(super) zip_columns: Vec<u64>,
     #[prost(message, repeated, tag = "9")]
     pub(super) unnest_element_filters: Vec<expr_pb::Expr>,
     #[prost(message, repeated, tag = "10")]
     pub(super) unnest_post_filters: Vec<expr_pb::Expr>,
-    #[prost(bool, tag = "11")]
-    pub(super) has_unnest_projected_subfields: bool,
-    #[prost(string, repeated, tag = "12")]
-    pub(super) unnest_projected_subfields: Vec<String>,
+    // A reader of an older plan defaults to observing every field.
+    #[prost(message, repeated, tag = "26")]
+    output_fields: Vec<OutputField>,
     #[prost(uint32, optional, tag = "13")]
     pub(super) extension_mode: Option<u32>,
     // A reduction must carry its own schema. Reject a separate schema at tag 14.
@@ -137,16 +149,14 @@ pub fn serialize(bind_data: &BindState) -> VortexResult<Vec<u8>> {
     if let Some(unnest) = &bind_data.unnest {
         state.unnest_list_col = Some(unnest.list_col.clone());
         state.unnest_storage_idx = unnest.storage_idx.as_();
+        state.zip_columns = unnest.zip_columns.iter().map(|&idx| idx.as_()).collect();
         for expr in &unnest.element_filters {
             state.unnest_element_filters.push(expr.serialize_proto()?);
         }
         for expr in &unnest.post_filters {
             state.unnest_post_filters.push(expr.serialize_proto()?);
         }
-        if let Some(subfields) = &unnest.projected_subfields {
-            state.has_unnest_projected_subfields = true;
-            state.unnest_projected_subfields = subfields.clone();
-        }
+        state.output_fields.clone_from(&unnest.output_fields);
     }
     Ok(state.encode_to_vec())
 }
@@ -182,7 +192,11 @@ pub fn deserialize(
         if column == bind_data.columns.len() && state.reduction.is_none() {
             bind_data.columns.push(crate::projection::DuckdbField {
                 name: format!("expr_{column}"),
-                logical_type: LogicalType::try_from(&dtype)?,
+                logical_type: if crate::convert::wide_list_sum(&expr) {
+                    LogicalType::int128()
+                } else {
+                    LogicalType::try_from(&dtype)?
+                },
                 dtype,
                 projection_expr: Some(expr),
             });
@@ -207,16 +221,27 @@ pub fn deserialize(
 
     if let Some(list_col) = state.unnest_list_col {
         let storage_idx: usize = state.unnest_storage_idx.as_();
-        let list_path = FieldPath::from_name(list_col.as_str());
-        let elem_dtype = UnnestSpec::elem_dtype(&bind_data.dtype, &list_path)?;
-        let Some(field) = bind_data.columns.get_mut(storage_idx) else {
-            vortex_bail!("unnest storage_idx {storage_idx} is out of range");
-        };
-        field.logical_type = match types.get(storage_idx).copied() {
-            Some(lt) => lt.to_owned(),
-            None => LogicalType::try_from(&elem_dtype)?,
-        };
-        field.dtype = elem_dtype;
+        let zip_columns = state
+            .zip_columns
+            .iter()
+            .map(|&idx| idx.as_())
+            .collect::<Vec<usize>>();
+        for idx in std::iter::once(storage_idx).chain(zip_columns.iter().copied()) {
+            let Some(field) = bind_data.columns.get_mut(idx) else {
+                vortex_bail!("unnest index {idx} is out of range");
+            };
+            let path = FieldPath::from_name(field.name.as_str());
+            let dtype = UnnestSpec::elem_dtype(&bind_data.dtype, &path)?;
+            field.logical_type = match types.get(idx).copied() {
+                Some(lt) => lt.to_owned(),
+                None => LogicalType::try_from(&dtype)?,
+            };
+            field.dtype = if zip_columns.is_empty() {
+                dtype
+            } else {
+                dtype.as_nullable()
+            };
+        }
         let element_filters = state
             .unnest_element_filters
             .iter()
@@ -227,15 +252,13 @@ pub fn deserialize(
             .iter()
             .map(|expr| Expression::from_proto(expr, &bind_data.session))
             .collect::<VortexResult<Vec<_>>>()?;
-        let projected_subfields = state
-            .has_unnest_projected_subfields
-            .then_some(state.unnest_projected_subfields);
         bind_data.unnest = Some(UnnestPushdown {
             list_col,
             storage_idx,
+            zip_columns,
             element_filters,
             post_filters,
-            projected_subfields,
+            output_fields: state.output_fields,
         });
     }
     if let Some(reduction) = state.reduction {

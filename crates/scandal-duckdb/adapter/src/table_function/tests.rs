@@ -13,7 +13,9 @@ use vortex::error::vortex_err;
 use vortex::expr::col;
 use vortex::expr::gt;
 use vortex::expr::lit;
+use vortex::expr::pack;
 use vortex::expr::proto::ExprSerializeProtoExt;
+use vortex::expr::root;
 use vortex::scalar::Scalar;
 use vortex::scalar_fn::builtin::operators::{CompareMode, FloatOrder};
 
@@ -21,6 +23,7 @@ use super::reduction::{Measure, Reduction};
 use crate::projection::extract_schema_from_dtype;
 
 use super::BindState;
+use super::extract::Extract;
 use super::serde::SerializedBindState;
 use super::serde::deserialize;
 use super::serde::serialize;
@@ -205,5 +208,39 @@ fn float_reassociation_follows_scalar_and_grouped_avg_binding() -> VortexResult<
         assert!(requests[0].allows_float_reassociation());
         assert_eq!(requests[1].allows_float_reassociation(), !grouped);
     }
+    Ok(())
+}
+
+#[test]
+fn struct_export_preserves_list_buffers_and_skips_unused_siblings() -> VortexResult<()> {
+    let nullable = Nullability::Nullable;
+    let text = DType::Utf8(nullable);
+    let item = DType::Struct(
+        StructFields::from_iter([("name", text.clone()), ("comment", text.clone())]),
+        nullable,
+    );
+    let dtype = DType::Struct(
+        StructFields::from_iter([
+            ("unused", text.clone()),
+            ("lines", DType::List(item.clone().into(), nullable)),
+            ("location", item),
+        ]),
+        nullable,
+    );
+    // A whole location dominates a second use of just its name. Reading
+    // through the list must not construct a per-element transform.
+    let demand = Extract::from_paths(&[&[1, 0, 0], &[2, 0], &[2]])?;
+    let expected = pack(
+        [
+            ("unused", lit(Scalar::null(text))),
+            ("lines", col("lines")),
+            ("location", col("location")),
+        ],
+        nullable,
+    );
+    assert_eq!(demand.project(root(), &dtype)?, expected);
+    let nested = Extract::from_paths(&[&[2, 0]])?.project(root(), &dtype)?;
+    let tree = Extract::from_tree(1, &mut &[[2, 1], [0, 0]][..])?;
+    assert_eq!(nested, tree.project(root(), &dtype)?);
     Ok(())
 }

@@ -78,7 +78,7 @@ pub(super) fn extract_struct_field_chain(
     Some((root_idx, names, cur_field))
 }
 
-pub(super) fn match_field_chain_ast(expr: &PhysicalExprRef) -> Option<(usize, Vec<String>)> {
+pub(crate) fn match_field_chain_ast(expr: &PhysicalExprRef) -> Option<(usize, Vec<String>)> {
     let any = expr.as_ref() as &dyn Any;
     if let Some(col) = any.downcast_ref::<Column>() {
         return Some((col.index(), Vec::new()));

@@ -260,27 +260,19 @@ fn same_bytes(views: &[BinaryView], array: &VarBinViewArray, a: usize, b: usize)
 pub(super) struct Tuple(Vec<HashedKey>);
 
 impl Tuple {
-    pub(super) fn sample(keys: &[ArrayRef], ctx: &mut ExecutionCtx) -> VortexResult<Option<Self>> {
-        let mut columns = Vec::with_capacity(keys.len());
-        for key in keys {
-            if key.is::<Chunked>() {
-                return Ok(None);
-            }
+    pub(super) fn new(keys: &[ArrayRef], ctx: &mut ExecutionCtx) -> VortexResult<Option<Self>> {
+        let columns = keys.iter().map(|key| {
             let dict = key.as_opt::<Dict>();
-            let values = dict.as_ref().map_or(key, |d| d.codes());
-            let Some(column) = HashedKey::try_from_array(values, ctx)? else {
-                return Ok(None);
-            };
-            columns.push(column);
-        }
-        Ok(Some(Self(columns)))
+            HashedKey::try_from_array(dict.as_ref().map_or(key, |d| d.codes()), ctx)
+        });
+        Ok(columns.collect::<VortexResult<Option<_>>>()?.map(Self))
     }
 
     fn hash(&self, row: usize) -> u64 {
         self.0.iter().fold(0, |h, c| mix_hash(h, c.hash_row(row)))
     }
 
-    pub(super) fn shape(&self, n: usize, aggs: &[AggRequest]) -> stream::Shape {
+    pub(super) fn shape(&self, n: usize, aggs: &[AggRequest]) -> VortexResult<stream::Shape> {
         let can_index_runs = n <= u32::MAX as usize
             // Different codes for one value can interleave across runs.
             && aggs.iter().all(AggRequest::permits_reordered_partials)
@@ -295,6 +287,37 @@ impl Tuple {
             });
         stream::shape(n, self.0.len(), aggs.len(), can_index_runs, |row| {
             self.hash(row)
+        })
+    }
+
+    /// Codes of different chunks are not comparable. Gather the values of
+    /// the sampled rows only.
+    pub(super) fn chunked_shape(
+        keys: &[ArrayRef],
+        aggs: &[AggRequest],
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<stream::Shape>> {
+        let n = keys[0].len();
+        stream::try_shape(n, keys.len(), aggs.len(), false, |len| {
+            let mut rows = stream::points(n, len)
+                .flat_map(|row| [row.saturating_sub(1) as u64, row as u64])
+                .collect::<Vec<_>>();
+            rows.sort_unstable();
+            rows.dedup();
+            let take = output::primitive(ctx.allocator(), rows.iter().copied()).into_array();
+            let values = keys
+                .iter()
+                .map(|key| {
+                    let values = key.take(take.clone())?.execute::<Canonical>(ctx)?;
+                    Ok(values.into_array())
+                })
+                .collect::<VortexResult<Vec<_>>>()?;
+            let tuple = Self::new(&values, ctx)?;
+            Ok(tuple.map(|tuple| {
+                stream::Estimate::new(n, len, |row| {
+                    tuple.hash(rows.partition_point(|&r| r < row as u64))
+                })
+            }))
         })
     }
 

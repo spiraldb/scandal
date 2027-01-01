@@ -4,12 +4,14 @@ use arrow_schema::Field;
 use scandal::plan::Object;
 use scandal::seam::Load;
 use scandal::values::Store;
+use vortex_array::optimizer::kernels::KernelSession;
 use vortex_arrow::ArrowSessionExt;
 use vortex_buffer::ByteBufferMut;
 use vortex_file::DeserializeStep;
 use vortex_file::{WriteOptionsSessionExt, register_default_encodings};
 use vortex_io::runtime::single::block_on;
 use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
+use vortex_session::SessionExt;
 
 #[test]
 fn projected_stats_match_the_file_reader() -> VortexResult<()> {
@@ -82,6 +84,9 @@ fn projected_stats_match_the_file_reader() -> VortexResult<()> {
         let (projected, Some(columns)) = parsed.bind(&session)? else {
             vortex_error::vortex_bail!("incomplete footer for complete fixture")
         };
+        // Without the opener's kernels, every file would build the default set.
+        let bound = parsed.binding(&session)?;
+        assert!(bound.metadata.session.get_opt::<KernelSession>().is_some());
         assert!(columns.fields.iter().all(|f| f.get().is_none()));
         assert_eq!(full.dtype(), projected.dtype());
         let leaf = columns.nested(&[FieldOrdinal(1), FieldOrdinal(0)], full.dtype(), &session);

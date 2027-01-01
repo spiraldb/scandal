@@ -28,6 +28,7 @@ impl Window {
         slices: &[(Range<u64>, Bytes)],
         mut dictionary: Option<Dictionary>,
         expected: Option<(u64, &[u64])>,
+        first: usize,
     ) -> VortexResult<(Column, usize)> {
         let pack = &self.pack;
         let leaf = pack.leaves[i];
@@ -77,6 +78,7 @@ impl Window {
                         &[(offset..offset + raw.len() as u64, raw.clone())],
                         dict.clone(),
                         None,
+                        first,
                     )?;
                     Ok(Step::Ready(c, w))
                 });
@@ -142,7 +144,7 @@ impl Window {
         }
         let rows = self.rows.end - self.rows.start;
         let mut carry = Carry::default();
-        let mut layers = binding.path.layers(binding.first);
+        let mut layers = binding.path.layers(first);
         let mut remaining = u64::try_from(meta.num_values())?;
         let mut parts = Vec::new();
         let mut weight = 0;
@@ -222,7 +224,7 @@ impl Window {
             parents.push(Arc::new(Plan::concat(DType::Bool(NonNullable), flags)?));
         }
         let column = Column {
-            first: binding.first,
+            first,
             parents,
             offsets,
             values,

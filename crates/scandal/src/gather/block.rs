@@ -27,8 +27,16 @@ fn layout(
     width: &AtomicU64,
 ) -> bool {
     let mut spans = vec![];
-    if crate::decode::page_inputs(plan, rows, at.scope, &mut spans, &mut vec![], &mut vec![])
-        .is_err()
+    if crate::decode::page_inputs(
+        plan,
+        rows,
+        &[],
+        at.scope,
+        &mut spans,
+        &mut vec![],
+        &mut vec![],
+    )
+    .is_err()
     {
         return true;
     }

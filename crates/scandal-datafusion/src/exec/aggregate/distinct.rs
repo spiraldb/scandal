@@ -17,15 +17,18 @@ use vortex_array::arrays::{Dict, PrimitiveArray, StructArray};
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
+use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, Columnar, ExecutionCtx, IntoArray};
-use vortex_buffer::{Alignment, Buffer, BufferMut};
+use vortex_buffer::{Alignment, Buffer, BufferAllocatorRef};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::registry::CachedId;
 
 use crate::to_df;
 
+// Vortex flushes a partial without an execution context. Capture the scan
+// allocator at binding so Arrow can borrow the resulting keys directly.
 #[derive(Clone, Debug)]
-pub(super) struct DistinctCount;
+pub(super) struct DistinctCount(pub(super) BufferAllocatorRef);
 
 impl DistinctCount {
     // An internal partial contains exactly one little-endian word per distinct
@@ -60,7 +63,11 @@ impl DistinctCount {
 
     /// Convert one partial to the list type of the final accumulator.
     /// Zero-copies aligned little-endian buffers directly into Arrow `ScalarBuffer<i64>`.
-    pub(super) fn arrow_state(scalar: &Scalar, target: &DataType) -> DFResult<ArrowArrayRef> {
+    pub(super) fn arrow_state(
+        scalar: &Scalar,
+        target: &DataType,
+        allocator: &BufferAllocatorRef,
+    ) -> DFResult<ArrowArrayRef> {
         let DataType::List(field) = target else {
             return Err(DataFusionError::Internal(format!(
                 "Expected List<Int64> DISTINCT state, got {target}"
@@ -93,11 +100,18 @@ impl DistinctCount {
             Int64Array::new(scalar_buf, None)
         } else {
             let words = Self::words(scalar).map_err(to_df)?;
-            Int64Array::from_iter_values(words.iter().copied().map(i64::from_le_bytes))
+            let mut values = allocator.with_capacity::<i64>(num_keys);
+            values.extend(words.iter().copied().map(i64::from_le_bytes));
+            Int64Array::new(values.freeze().into_arrow_scalar_buffer(), None)
         };
         Ok(Arc::new(ListArray::try_new(
             Arc::clone(field),
-            OffsetBuffer::new(vec![0, end].into()),
+            OffsetBuffer::new(
+                allocator
+                    .copy_from([0, end])
+                    .freeze()
+                    .into_arrow_scalar_buffer(),
+            ),
             super::partial_array(Arc::new(values), field.data_type())?,
             None,
         )?))
@@ -159,23 +173,12 @@ impl AggregateFnVTable for DistinctCount {
         _: AggregateArgs<'_, Self::Options>,
         partial: &Self::Partial,
     ) -> VortexResult<Scalar> {
-        if cfg!(target_endian = "little") {
-            let mut buf = BufferMut::<i64>::with_capacity(partial.len());
-            buf.extend(partial.iter().copied());
-            Ok(Scalar::binary(
-                buf.freeze().into_byte_buffer(),
-                Nullability::NonNullable,
-            ))
-        } else {
-            let mut bytes = Vec::new();
-            bytes
-                .try_reserve_exact(partial.len().saturating_mul(size_of::<i64>()))
-                .map_err(|err| vortex_err!("Cannot allocate DISTINCT partial: {err}"))?;
-            for key in partial {
-                bytes.extend_from_slice(&key.to_le_bytes());
-            }
-            Ok(Scalar::binary(bytes, Nullability::NonNullable))
-        }
+        let mut buf = self.0.with_capacity::<i64>(partial.len());
+        buf.extend(partial.iter().copied().map(i64::to_le));
+        Ok(Scalar::binary(
+            buf.freeze().into_byte_buffer(),
+            Nullability::NonNullable,
+        ))
     }
 
     fn is_saturated(&self, _: AggregateArgs<'_, Self::Options>, _: &Self::Partial) -> bool {
@@ -262,12 +265,12 @@ impl AggregateFnVTable for DistinctCount {
         states: ArrayRef,
     ) -> VortexResult<ArrayRef> {
         let mut ctx = ExecutionCtx::new(crate::default_scandal_session());
-        let mut counts = Vec::with_capacity(states.len());
+        let mut counts = self.0.with_capacity::<i64>(states.len());
         for i in 0..states.len() {
             let partial = states.execute_scalar(i, &mut ctx)?;
             counts.push(Self::count(Self::words(&partial)?.len())?);
         }
-        Ok(PrimitiveArray::from_iter(counts).into_array())
+        Ok(PrimitiveArray::new(counts.freeze(), Validity::NonNullable).into_array())
     }
 
     fn finalize_scalar(
@@ -300,7 +303,7 @@ mod tests {
                 .into_array();
         let dict = DictArray::try_new(codes, values)?.into_array();
         let mut ctx = ExecutionCtx::new(crate::default_scandal_session());
-        let mut acc = DistinctCount
+        let mut acc = DistinctCount(ctx.allocator().clone())
             .bind(AggregateEmptyOptions)
             .accumulator(dict.dtype())?;
         acc.accumulate(&dict, &mut ctx)?;

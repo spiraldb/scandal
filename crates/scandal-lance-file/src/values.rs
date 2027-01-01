@@ -157,9 +157,8 @@ impl Pages {
             span,
             None,
             options,
-            |bytes, (layout, ty, nullable), allocator| {
-                let session = VortexSession::empty().with_allocator(allocator.clone());
-                layout.decode(bytes, &Field::new("", ty.clone(), *nullable), &session)
+            |bytes, (layout, ty, nullable), session| {
+                layout.decode(bytes, &Field::new("", ty.clone(), *nullable), session)
             },
         )
     }

@@ -4,6 +4,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 pub(crate) mod mask;
+use crate::kernel::list_reduce::{Element, ListReduce, Reduction};
 use crate::plan::{Emit, FieldOrdinal};
 pub use mask::apply_bound_rebound;
 pub(crate) use mask::{ScanMasks, rebind_bound_expr};
@@ -138,6 +139,16 @@ impl Field {
 
     /// Every use of this list only asks which elements are null.
     pub(crate) fn element_nulls_only(&self, expr: &BoundExpression) -> bool {
+        if let Some(op) = expr.as_opt::<ListReduce>()
+            && self.matches(expr.child(0))
+        {
+            return matches!(
+                op,
+                Reduction::Count
+                    | Reduction::WideSum(Element::IsValid)
+                    | Reduction::DoubleSum(Element::IsValid)
+            );
+        }
         if let Some(ListTransformOptions::Bound(lambda)) = expr.as_opt::<ListTransform>()
             && self.matches(expr.child(0))
         {

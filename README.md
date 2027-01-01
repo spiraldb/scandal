@@ -46,25 +46,25 @@ ctx.sql("SELECT status, count(*) FROM scandal_parquet('orders.parquet') GROUP BY
 
 ## Results
 
-Each cell is the geometric mean of whole-query wall-time speedups over the engine's existing reader, with 8 workers on cached local files. Iceberg rows are unpartitioned. Monthly-partitioned TPC-H SF10 reaches 8.86× in [local Iceberg results](https://spiraldb.github.io/scandal/reference/benchmarks/iceberg-local/).
+Each cell is the geometric mean of whole-query wall-time speedups over the engine's existing reader, with 8 workers on cached local files. Iceberg rows are unpartitioned. Monthly-partitioned TPC-H SF10 reaches 8.64× in [local Iceberg results](https://spiraldb.github.io/scandal/reference/benchmarks/iceberg-local/).
 
 <!-- BEGIN:BENCHMARKS -->
 | Existing reader | TPC-H SF10 | TPC-DS SF10 | ClickBench |
 | --- | ---: | ---: | ---: |
-| Parquet, DataFusion | 1.31× | 1.76× | 1.67× |
-| Vortex, DataFusion | 1.39× | 1.42× | 1.79× |
-| Lance, DataFusion | 3.59× | – | – |
-| Parquet, DuckDB | 1.11× | 1.18× | 1.62× |
-| Vortex, DuckDB | 1.52× | 1.57× | 1.48× |
-| Lance, DuckDB | 1.96× | – | – |
-| Parquet, Polars | 0.90× | – | – |
-| Iceberg, DataFusion (Apache Iceberg Rust) | 11.03× | – | 6.85× |
-| Delta, DataFusion (delta-rs) | 2.90× | – | – |
+| Parquet, DataFusion | 1.30× | 1.73× | 1.74× |
+| Vortex, DataFusion | 1.37× | 1.43× | 1.68× |
+| Lance, DataFusion | 3.64× | – | – |
+| Parquet, DuckDB | 1.08× | 1.16× | 1.74× |
+| Vortex, DuckDB | 1.56× | 1.57× | 1.50× |
+| Lance, DuckDB | 1.98× | – | – |
+| Parquet, Polars | 0.94× | – | – |
+| Iceberg, DataFusion (Apache Iceberg Rust) | 11.13× | – | 7.22× |
+| Delta, DataFusion (delta-rs) | 2.96× | – | – |
 <!-- END:BENCHMARKS -->
 
 Polars' own reader is faster on local TPC-H SF10, and several DuckDB TPC-DS queries slow down when DuckDB picks a worse join order from our estimates.
 
-Against ScanDAL on DataFusion 56.0, Iceberg Rust 0.11 runs on DataFusion 54.2, and Lance 15.0 and `delta-rs` run on DataFusion 55.3. Remote storage is measured only in simulation. [Benchmarks](https://spiraldb.github.io/scandal/reference/benchmarks/) has every query, versions and method.
+Against ScanDAL on DataFusion 56.1, Iceberg Rust 0.11 runs on DataFusion 54.2, and Lance 15.0 and `delta-rs` run on DataFusion 55.3. Remote storage is measured only in simulation. [Benchmarks](https://spiraldb.github.io/scandal/reference/benchmarks/) has every query, versions and method.
 
 ## Read on
 

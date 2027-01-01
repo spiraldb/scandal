@@ -40,6 +40,8 @@ impl Inputs {
     }
 
     pub(super) fn new(
+        d: &Scheduler,
+        col: usize,
         node: Arc<ColumnPlan>,
         base: u64,
         rows: &RowSet,
@@ -47,8 +49,20 @@ impl Inputs {
     ) -> VortexResult<Self> {
         let (mut spans, mut cells) = (vec![], vec![]);
         let mut shared = vec![];
-        let plan =
-            crate::decode::page_inputs(&node, rows, scope, &mut spans, &mut shared, &mut cells)?;
+        // Price and request the same level stream that decoding will use.
+        let masks = node
+            .dtype()
+            .is_list()
+            .then(|| d.program.query.wanted(col, d.program.limit).masks);
+        let plan = crate::decode::page_inputs(
+            &node,
+            rows,
+            masks.as_deref().unwrap_or_default(),
+            scope,
+            &mut spans,
+            &mut shared,
+            &mut cells,
+        )?;
         if !shared.is_empty() {
             spans.retain(|a| !shared.contains(a));
         }
@@ -90,7 +104,7 @@ impl Inputs {
         let at = Arrived::new(&read, &d.program.ctx, scope);
         let local = rows.shifted_back(self.base);
         let Some(fine) = at.plan(&cell).ok().flatten() else {
-            *self = Self::new(self.plan.clone(), self.base, &local, scope)?;
+            *self = Self::new(d, col, self.plan.clone(), self.base, &local, scope)?;
             self.finer = None;
             return Ok(());
         };
@@ -112,7 +126,7 @@ impl Inputs {
             Some(valid) => self.plan.with_validity(fine, valid.clone()),
             None => fine,
         };
-        let mut next = Self::new(fine, self.base, &local, scope)?;
+        let mut next = Self::new(d, col, fine, self.base, &local, scope)?;
         next.held.append(&mut self.held);
         *self = next;
         Ok(())

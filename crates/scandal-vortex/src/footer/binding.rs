@@ -10,6 +10,8 @@ use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::aggregate_fn::{AggregateFnId, AggregateFnPluginRef};
 use vortex_array::dtype::session::DTypeSession;
 use vortex_array::memory::MemorySessionExt;
+use vortex_array::optimizer::kernels::KernelSession;
+use vortex_array::scalar_fn::session::ScalarFnSession;
 use vortex_array::session::ArraySession;
 use vortex_error::VortexResult;
 use vortex_file::Footer;
@@ -110,20 +112,30 @@ struct Zoned {
 }
 
 impl Parsed {
-    fn zone_aggregates(&self, node: Layout<'_>, ids: &mut Vec<AggregateFnId>) -> Option<()> {
-        if self.layouts.resolve(node.encoding())?.as_str() == "vortex.zoned" {
+    // Columns of one file mostly repeat the same zone description. Decode
+    // each run of equal ones once.
+    fn zone_aggregates<'a>(
+        node: Layout<'a>,
+        zoned: u16,
+        last: &mut &'a [u8],
+        ids: &mut Vec<AggregateFnId>,
+    ) -> Option<()> {
+        if node.encoding() == zoned {
             let [1, data @ ..] = node.metadata()?.bytes() else {
                 return None;
             };
-            for spec in Zoned::decode(data).ok()?.specs {
-                let id = AggregateFnId::new(&spec.id);
-                if !ids.contains(&id) {
-                    ids.push(id);
+            if data != *last {
+                for spec in Zoned::decode(data).ok()?.specs {
+                    let id = AggregateFnId::new(&spec.id);
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
                 }
+                *last = data;
             }
         }
         for child in node.children().into_iter().flat_map(|v| v.iter()) {
-            self.zone_aggregates(child, ids)?;
+            Self::zone_aggregates(child, zoned, last, ids)?;
         }
         Some(())
     }
@@ -159,26 +171,6 @@ impl Parsed {
         let layouts_key = layouts.registry().snapshot() as Snapshot;
         let types_key = types.registry().snapshot() as Snapshot;
         let arrays_key = arrays.registry().snapshot() as Snapshot;
-        let mut ids = vec![];
-        if let Some(data) = &self.statistics
-            && let Ok(table) = flatbuffers::root::<fb::FileStatistics>(data)
-            && let Some(specs) = table.aggregate_specs()
-        {
-            ids.extend(specs.iter().map(|spec| AggregateFnId::new(spec.id())));
-        }
-        let reusable = !self
-            .layouts
-            .ids()
-            .iter()
-            .any(|id| id.as_str() == "vortex.zoned")
-            || flatbuffers::root::<Layout>(&self.layout)
-                .ok()
-                .and_then(|root| self.zone_aggregates(root, &mut ids))
-                .is_some();
-        let aggregates = ids
-            .into_iter()
-            .map(|id| (id, functions.find_plugin(&id)))
-            .collect();
         // Lazy children keep their decoder. Never carry the host session,
         // which may itself own the store, into a cached layout.
         let session = VortexSession::empty().with_allocator(source.allocator());
@@ -186,10 +178,38 @@ impl Parsed {
         session.register((*types).clone());
         session.register((*arrays).clone());
         session.register((*functions).clone());
+        // Statistics run here too. A session without these builds the
+        // whole default set again for every file.
+        session.register((*source.get::<KernelSession>()).clone());
+        session.register((*source.get::<ScalarFnSession>()).clone());
         if unknown {
             session.allow_unknown();
         }
         let (footer, columns) = self.bind(&session)?;
+        let mut ids = vec![];
+        if let Some(data) = &self.statistics
+            && let Ok(table) = flatbuffers::root::<fb::FileStatistics>(data)
+            && let Some(specs) = table.aggregate_specs()
+        {
+            ids.extend(specs.iter().map(|spec| AggregateFnId::new(spec.id())));
+        }
+        let zoned = self
+            .layouts
+            .ids()
+            .iter()
+            .position(|id| id.as_str() == "vortex.zoned");
+        let reusable = zoned.is_none_or(|zoned| {
+            // SAFETY: binding just verified this same immutable layout.
+            let root = unsafe { flatbuffers::root_unchecked::<Layout>(&self.layout) };
+            u16::try_from(zoned)
+                .ok()
+                .and_then(|zoned| Self::zone_aggregates(root, zoned, &mut &[][..], &mut ids))
+                .is_some()
+        });
+        let aggregates = ids
+            .into_iter()
+            .map(|id| (id, functions.find_plugin(&id)))
+            .collect();
         let bound = Arc::new(Binding {
             layouts: layouts_key,
             types: types_key,

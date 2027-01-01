@@ -404,3 +404,35 @@ fn mixed_distinct_rewrites_each_filter_term_before_pushdown() -> VortexResult<()
     )?;
     Ok(())
 }
+
+#[test]
+fn zipped_lists_remap_each_output_and_filter_after_padding() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query(
+        "CREATE TABLE native AS SELECT * FROM (VALUES
+        (1, [1,2,NULL], [10]), (2, NULL, [20,21]), (3, [], []),
+        (4, [4], NULL), (5, [5,6], [50,60])) t(id,xs,ys)",
+    )?;
+    let path = dir.path().join("zipped.parquet");
+    conn.query(&format!(
+        "COPY native TO '{}' (FORMAT PARQUET)",
+        path.display()
+    ))?;
+    let source = format!("scandal_parquet('{}')", path.display());
+    let sql = "SELECT id, unnest(xs) AS x, unnest(ys) AS y FROM {t}";
+    let explain = format!("EXPLAIN (FORMAT JSON) {}", sql.replace("{t}", &source));
+    let plan = format!("{:?}", rows(&conn, &explain)?);
+    assert!(plan.contains("xs, ys"), "{plan}");
+    for query in [
+        format!("{sql} ORDER BY 1,2,3"),
+        format!("SELECT y, id, x FROM ({sql}) WHERE x IS NULL OR y > 10 ORDER BY 2,1,3"),
+        format!("SELECT SUM(y), COUNT(*) FROM ({sql}) WHERE x IS NULL"),
+        "SELECT id, unnest(xs), unnest(ys) FROM {t} WHERE xs IS NOT NULL ORDER BY 1,2,3".to_owned(),
+    ] {
+        assert_same(&conn, &source, &query)?;
+    }
+    Ok(())
+}

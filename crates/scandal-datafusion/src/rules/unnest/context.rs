@@ -13,7 +13,7 @@ use scandal::plan::UnnestNullHandling;
 use vortex_expr::{Expression, get_item, root, transform::replace};
 
 use super::UnnestInput;
-use super::expr::{classify_virtual_expr_refs, substitute_columns};
+use super::expr::{classify_virtual_expr_refs, extract_struct_field_chain, substitute_columns};
 use crate::convert::ExpressionConverter;
 use crate::expr::{PushedPredicate, is_infallible, remap_physical_expr_to_table};
 
@@ -44,7 +44,14 @@ pub(super) fn extract_pre_unnest_context(
             let Some(sub) = substitute_columns(&pe.expr, &cur_to_table)? else {
                 return Ok(None);
             };
-            if is_volatile(&sub) {
+            // Expansion can erase an entire parent. Moving a failing expression
+            // past that point would silently erase the error along with it.
+            if extract_struct_field_chain(&sub, table_schema).is_none()
+                && !converter
+                    .try_convert(&sub, table_schema)?
+                    .as_ref()
+                    .is_some_and(is_infallible)
+            {
                 return Ok(None);
             }
             next.push(sub);
@@ -109,6 +116,7 @@ pub(super) fn partition_outer_filter_conjuncts(
     list_root_idx: usize,
     list_path_names: &[String],
     effective_null_handling: UnnestNullHandling,
+    zipped: bool,
     parent_predicates: &mut Vec<PushedPredicate>,
     element_filter_exprs: &mut Vec<Expression>,
     post_filter_exprs: &mut Vec<Expression>,
@@ -122,6 +130,16 @@ pub(super) fn partition_outer_filter_conjuncts(
     for c in split_conjunction(pred) {
         if is_volatile(c) || DynamicFilterTracking::classify(c).contains_dynamic_filter() {
             residual_filter_conjuncts.push(Arc::clone(c));
+            continue;
+        }
+        // Filtering a single child would change sibling alignment and the
+        // number of padded positions. Evaluate on the assembled row instead.
+        if zipped {
+            if let Some(expr) = converter.try_convert(c, virtual_table_schema)? {
+                post_filter_exprs.push(expr);
+            } else {
+                residual_filter_conjuncts.push(Arc::clone(c));
+            }
             continue;
         }
         let (uses_elem, uses_parent) = classify_virtual_expr_refs(c, list_root_idx, list_subpath);
@@ -154,4 +172,43 @@ pub(super) fn partition_outer_filter_conjuncts(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_schema::{DataType, Field};
+    use datafusion::physical_expr::expressions::CastExpr;
+    use datafusion::physical_plan::empty::EmptyExec;
+
+    #[test]
+    fn a_fallible_projection_must_run_even_for_empty_lists() -> DFResult<()> {
+        let list = DataType::new_list(DataType::Int64, true);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", list.clone(), false),
+            Field::new("b", list, false),
+            Field::new("text", DataType::Utf8, false),
+        ]));
+        let column = |name, index| Arc::new(Column::new(name, index)) as PhysicalExprRef;
+        let cast = Arc::new(CastExpr::new(column("text", 2), DataType::Int64, None));
+        let projection = ProjectionExec::try_new(
+            [
+                (column("a", 0), "a".to_owned()),
+                (column("b", 1), "b".to_owned()),
+                (cast as PhysicalExprRef, "n".to_owned()),
+            ],
+            Arc::new(EmptyExec::new(Arc::clone(&schema))),
+        )?;
+        let session = crate::default_scandal_session();
+        let input = UnnestInput {
+            schema: &schema,
+            session: &session,
+            projection: &[0, 1, 2],
+            predicates: &[],
+            dynamic: &[],
+        };
+        let converter = ExpressionConverter::new(session.clone());
+        assert!(extract_pre_unnest_context(&input, &converter, Some(&projection), None)?.is_none());
+        Ok(())
+    }
 }

@@ -469,15 +469,24 @@ pub unsafe extern "C-unwind" fn duckdb_copy_function_get_written_column_statisti
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_vx_unnest_pushdown(
     bind_data: *mut c_void,
-    storage_idx: usize,
-    elem_type: cpp::duckdb_logical_type,
+    indices: *const usize,
+    elem_types: *const cpp::duckdb_logical_type,
+    len: usize,
 ) -> bool {
-    if bind_data.is_null() || elem_type.is_null() {
+    if bind_data.is_null() || indices.is_null() || elem_types.is_null() || len == 0 {
         return false;
     }
     let bind = unsafe { &mut *bind_data.cast::<BindState>() };
-    let elem_type = unsafe { LogicalType::borrow(elem_type) }.to_owned();
-    pushdown_unnest(bind, storage_idx, elem_type)
+    let indices = unsafe { std::slice::from_raw_parts(indices, len) };
+    let types = unsafe { std::slice::from_raw_parts(elem_types, len) };
+    if types.iter().any(|ty| ty.is_null()) {
+        return false;
+    }
+    let types = types
+        .iter()
+        .map(|&ty| unsafe { LogicalType::borrow(ty) }.to_owned())
+        .collect();
+    pushdown_unnest(bind, indices, types)
 }
 
 #[unsafe(no_mangle)]

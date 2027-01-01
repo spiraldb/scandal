@@ -172,12 +172,17 @@ def sample(a, work, endpoint, q, sql, reader):
     if not inputs:
         raise ValueError(f"no {fmt} inputs for {q} under {a.data}")
     if a.host == "duckdb":
-        suite = fmt if q.startswith("C") else a.suite + {"parquet": "", "lance": "l", "vortex": "v"}[fmt]
+        if a.suite == "nested":
+            # The single-table driver numbers statements from zero.
+            suite, stem, number = fmt, stem / "order_lines", str(int(q[1:]) - 1)
+        else:
+            suite = fmt if q.startswith("C") else a.suite + {"parquet": "", "lance": "l", "vortex": "v"}[fmt]
+            number = q[1:]
         binary = "vortex_native_suites" if reader in ("v1", "v2") else "duckdb_native_suites"
         env.update(MODES="scandal" if reader == "scandal" else "read", TABLES=",".join(inputs),
                    VORTEX_SCAN_V2=str(int(reader == "v2")),
                    VORTEX_BENCH_DIR=str(HERE if q.startswith("C") else work))
-        cmd = [a.bin / binary, suite, workers, "0", stem, q[1:]]
+        cmd = [a.bin / binary, suite, workers, "0", stem, number]
     else:
         query = work / "query.sql"
         query.write_text(f"-- {q}\n{sql.rstrip(';')};\n")
@@ -187,6 +192,9 @@ def sample(a, work, endpoint, q, sql, reader):
         else:
             mode = reader if reader in ("scandal", "v2") else "df"
             cmd = [a.bin / "compare", *args, "--partitions", workers, "--engines", mode]
+    memory = {}
+    if a.suite == "nested":
+        cmd = ["/usr/bin/time", "-o", work / "rss", "-f", "%M", *cmd]
     p = subprocess.run(cmd, cwd=work, env=env, capture_output=True, text=True)
     lines = [line for line in p.stdout.splitlines() if line.startswith("sample,")]
     if p.returncode or len(lines) != 1 or not answer.exists():
@@ -194,6 +202,8 @@ def sample(a, work, endpoint, q, sql, reader):
     _, wall, cpu, *counts = lines[0].split(",")
     if min(int(wall), int(cpu)) <= 0:
         raise ValueError("nonpositive sample time")
+    if a.suite == "nested":
+        memory["peak_kib"] = int((work / "rss").read_text())
     data = answer.read_bytes()
     if a.suite == "tpcds":
         # Tied rows may be returned in any order. Preserve multiplicities and framing.
@@ -209,7 +219,7 @@ def sample(a, work, endpoint, q, sql, reader):
                 rows.append(data[i:end])
                 i = end
             data = b"".join(sorted(rows))
-    return dict(wall_ms=int(wall)/1e6, cpu_ms=int(cpu)/1e6, answer=hashlib.sha256(data).hexdigest(),
+    return dict(wall_ms=int(wall)/1e6, cpu_ms=int(cpu)/1e6, answer=hashlib.sha256(data).hexdigest(), **memory,
                 **{k: int(v) for k, v in zip(("reads", "bytes", "rows"), counts) if v})
 
 

@@ -2,6 +2,7 @@
 use super::scheduler::tests::{Ask, ints, table};
 use super::*;
 use crate::condition::Advice;
+use crate::kernel::list_reduce::{ListReduce, Reduction};
 use crate::plan::{Children, Plan};
 use crate::plan::{Emit, UnnestSpec};
 use crate::scan::Wanted;
@@ -10,7 +11,7 @@ use vortex_array::dtype::FieldPath;
 use vortex_array::dtype::{DType, Nullability::NonNullable, PType, StructFields};
 use vortex_array::scalar::NumericOperator;
 use vortex_array::{IntoArray, arrays::PrimitiveArray};
-use vortex_expr::{Expression, and, col, get_item, gt, lit, lt, pack};
+use vortex_expr::{Expression, ScalarFnExprExt, and, col, get_item, gt, lit, lt, pack};
 use vortex_expr::{binary, root};
 use vortex_functions::expr::list_length;
 
@@ -84,6 +85,40 @@ fn a_list_reads_its_offsets_and_then_the_elements_of_the_selected_rows() {
         assert_eq!(rows, [&[3][..], &[3], &[4]].map(some));
         assert_eq!(reads, [0, 6], "{workers}");
     }
+}
+
+#[test]
+fn list_count_reads_nullable_codes_without_the_dictionary_values() {
+    let codes = ColumnPlan::resident(
+        PrimitiveArray::from_option_iter::<u32, _>([Some(0), None, Some(0), Some(1)]).into_array(),
+    );
+    let elements = ColumnPlan::dict(codes, ints([40, 60], &[2], 100)).unwrap();
+    let list = ColumnPlan::list(
+        DType::List(Arc::new(elements.dtype().clone()), NonNullable),
+        ints([0, 2, 2, 4], &[4], 0),
+        Arc::new(elements),
+        None,
+    )
+    .unwrap();
+    let plan = table(vec![Arc::new(list)]);
+    let count = ListReduce.new_expr(Reduction::Count, [col("a")]);
+    let emit = Emit::Project(
+        pack([("n", count)], NonNullable)
+            .bind(plan.dtype())
+            .unwrap(),
+    );
+    let (rows, reads) = Ask {
+        workers: 1,
+        plan,
+        filter: None,
+        rows: None,
+        wanted: Wanted::All,
+        emit: Some(emit),
+    }
+    .reads(None)
+    .unwrap();
+    assert_eq!(rows, [vec![Some(1)], vec![Some(0)], vec![Some(2)]]);
+    assert_eq!(reads, [0]);
 }
 
 #[test]
@@ -223,4 +258,75 @@ fn cold_advice_before_a_fallible_expansion() {
     .output()
     .unwrap();
     assert_eq!(rows, (3..=6).map(|v| vec![Some(v)]).collect::<Vec<_>>());
+}
+
+#[test]
+fn zipped_lists_pad_before_filtering_and_counting_the_limit() {
+    let list = |offsets: [i64; 5], base| {
+        Arc::new(
+            ColumnPlan::list(
+                DType::List(Arc::new(DType::from(PType::I64)), NonNullable),
+                ints(offsets, &[5], base),
+                ints(1..5, &[4], base + 20),
+                None,
+            )
+            .unwrap(),
+        )
+    };
+    let plan = table(vec![
+        list([0, 0, 0, 3, 4], 0),
+        list([0, 0, 2, 3, 4], 100),
+        ints(0..4, &[4], 200),
+    ]);
+    let a = FieldPath::from_name("a");
+    let b = FieldPath::from_name("b");
+    let row = UnnestSpec::virtual_row_dtype_zipped(
+        plan.dtype(),
+        &a,
+        std::slice::from_ref(&b),
+        Default::default(),
+    )
+    .unwrap();
+    let spec = UnnestSpec::new(a, root().bind(&row).unwrap()).with_zip_paths(vec![b]);
+    let run = |spec, wanted| {
+        Ask {
+            workers: 1,
+            plan: plan.clone(),
+            filter: None,
+            rows: None,
+            wanted,
+            emit: Some(Emit::unnest(spec)),
+        }
+        .reads(None)
+        .unwrap()
+        .0
+    };
+    assert_eq!(
+        run(spec.clone(), Wanted::All),
+        [
+            vec![None, Some(1), Some(1)],
+            vec![None, Some(2), Some(1)],
+            vec![Some(1), Some(3), Some(2)],
+            vec![Some(2), None, Some(2)],
+            vec![Some(3), None, Some(2)],
+            vec![Some(4), Some(4), Some(3)],
+        ]
+    );
+    // The unprojected sibling can extend the result, but only its offsets matter.
+    let mut only_a = spec.clone();
+    only_a.projection = pack([("a", col("a"))], NonNullable).bind(&row).unwrap();
+    let (rows, reads) = Ask {
+        workers: 1,
+        plan: plan.clone(),
+        filter: None,
+        rows: None,
+        wanted: Wanted::All,
+        emit: Some(Emit::unnest(only_a)),
+    }
+    .reads(None)
+    .unwrap();
+    assert_eq!(rows.len(), 6);
+    assert_eq!(reads, [0, 20, 100]);
+    let spec = spec.with_post_filter(gt(col("a"), lit(1i64)).bind(&row).unwrap());
+    assert_eq!(run(spec, Wanted::First(1)), [vec![Some(2), None, Some(2)]]);
 }

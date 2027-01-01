@@ -102,7 +102,8 @@ impl Dictionary {
             span,
             embedded.map(Into::into),
             (span.offset, CompressionCodec::from(meta.compression())),
-            |input, &(offset, compression), allocator| {
+            |input, &(offset, compression), session| {
+                let allocator = &session.allocator();
                 let head = FastPageDecompressor::page_head(input)
                     .ok_or_else(|| vortex_err!("malformed dictionary at {offset}"))?;
                 let bytes = input.clone().into_bytes();
