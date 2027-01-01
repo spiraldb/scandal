@@ -373,7 +373,7 @@ impl AggregateEmit {
     }
 
     pub fn accepts_parallel(req: &AggRequest) -> bool {
-        req.func().is::<DistinctCount>() || req.is_floating_sum()
+        req.func().is::<DistinctCount>()
     }
 
     pub fn bind(dtype: &DType, aggs: &[ScandalAggExpr], keys: &[Expression]) -> DFResult<Emit> {
@@ -381,14 +381,20 @@ impl AggregateEmit {
         for agg in aggs {
             agg.push_agg_requests(dtype, &mut requests)?;
         }
-        for req in &mut requests {
-            if let Some(opts) = req.func().as_opt::<SumV2>()
-                && let Some(input) = req.input()
-                && (!keys.is_empty() || input.dtype().is_decimal())
-            {
-                *req = AggRequest::expr(input.clone(), scandal::plan::NullableSum.bind(*opts));
-            }
-        }
+        let requests = requests
+            .into_iter()
+            .map(|req| {
+                if let Some(opts) = req.func().as_opt::<SumV2>()
+                    && let Some(input) = req.input()
+                    && (!keys.is_empty() || input.dtype().is_decimal())
+                {
+                    AggRequest::expr(input.clone(), scandal::plan::NullableSum.bind(*opts))
+                } else {
+                    req
+                }
+            })
+            .map(AggRequest::with_float_reassociation)
+            .collect();
         if keys.is_empty() {
             Ok(Emit::scalar_aggregate(requests))
         } else {
