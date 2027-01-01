@@ -89,8 +89,9 @@
 +    pub scandal_small: bool = false,
 +    pub scandal_validate: bool = false,
      pub field_id: i32,
-@@ -234,2 +237,4 @@
+@@ -234,2 +237,5 @@
  pub struct ScanSpec {
++    pub scandal_extreme_order: bool = false,
 +    pub scandal_totals: Option<Vec<u64>> = .None,
 +    pub scandal_filters: Vec<str> = [],
      pub columns: Vec<Column>,
@@ -119,6 +120,17 @@
      a.rows_in += b.rows_in
 --- a/pkg/scan/exec.blood
 +++ b/pkg/scan/exec.blood
+@@ -659 +659,3 @@
+-    if pass == .Whole && !drops && spec.totals && sums_up(spec, u, tallies, slot, skims, cur) && w.sink.totals(shared, u.rows, .Offer) {
++    // Native cursor totals lack extrema. Dictionary delivery below still applies.
++    let native_totals: bool = spec.totals && !spec.columns.any(|c: Column| -> bool { c.scandal_measures > 1 })
++    if pass == .Whole && !drops && native_totals && sums_up(spec, u, tallies, slot, skims, cur) && w.sink.totals(shared, u.rows, .Offer) {
+@@ -674 +676,1 @@
+-    if pass == .Whole && !drops && spec.totals && proven_count_only(spec, u, tallies, slot) && w.sink.totals(shared, u.rows, .Offer) {
++    if pass == .Whole && !drops && native_totals && proven_count_only(spec, u, tallies, slot) && w.sink.totals(shared, u.rows, .Offer) {
+@@ -682 +684,1 @@
+-    if pass == .Whole && !drops && spec.totals && nc == 1 && tested[0] && single_dict_live(spec, u, tallies, slot, exact, false) {
++    if pass == .Whole && !drops && native_totals && nc == 1 && tested[0] && single_dict_live(spec, u, tallies, slot, exact, false) {
 @@ -1335,8 +1335,12 @@
  /// Gives the sink the first `n` rows of the batch.
 -priv fn deliver_values<C, S: Sink<C>>(mut w: Worker<S>, shared: C, spec: ScanSpec, n: u64, maps: Option<[std.ReadMap]> = .None) needs { std.sys.Fs } fails { parquet.Error } {
@@ -213,7 +225,11 @@
 -            read.limit_exact = n
 +            read.limit_exact = if read.scandal_filters.len() == 0 && scandal_can_prune(p) { n } else { 0 }
          }
-@@ -737,2 +757,14 @@
+@@ -726,2 +746,3 @@
+         if extreme_order(p, read, ids) is .Some(o) {
++            read.scandal_extreme_order = true
+             read.order = .Some(o)
+@@ -737,2 +758,12 @@
      read.totals = opt.takes(.Totals)
 +    if read.totals && prog.totals_ok {
 +        read.scandal_totals = .Some(prog.summed.clone())
@@ -223,8 +239,6 @@
 +                .SumInt => 1, .MinInt => 2, .MaxInt => 4, _ => 0,
 +            }
 +            read.columns[c].scandal_measures |= flag
-+            // Native row-group totals carry only counts and sums.
-+            if flag > 1 { read.totals = false }
 +        }
 +    }
      read.members = move sets
@@ -714,10 +728,14 @@
      pub count: u64 = 0,
 --- a/pkg/exec/state.blood
 +++ b/pkg/exec/state.blood
-@@ -480,2 +480,5 @@
+@@ -480,2 +480,9 @@
 -    if s.spec.kind != .SumInt || t.count == 0 { return }
 +    if t.count == 0 { return }
-+    if s.spec.kind == .MinInt { s.a[0] = std.num.min(s.a[0], t.least); return }
-+    if s.spec.kind == .MaxInt { s.a[0] = std.num.max(s.a[0], t.greatest); return }
++    if s.spec.kind is .MinInt | .MaxInt {
++        let least: bool = s.spec.kind == .MinInt
++        if s.wide { s.offer_wide(0, Wide.of(if least { t.least } else { t.greatest })) }
++        else { s.a[0] = if least { std.num.min(s.a[0], t.least) } else { std.num.max(s.a[0], t.greatest) } }
++        return
++    }
 +    if s.spec.kind != .SumInt { return }
      s.spill()

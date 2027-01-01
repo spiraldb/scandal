@@ -49,8 +49,10 @@ priv fn scandal_can_distinct(spec: ScanSpec) -> bool {
 /// when their columns do not contribute to the totals.
 priv fn scandal_can_total(spec: ScanSpec) -> bool {
     let .Some(summed) = spec.scandal_totals else { return false }
-    if spec.members.len() > 0 || spec.order is .Some(_) || spec.in_order ||
-       spec.brief || spec.limit_exact != 0 || spec.numbers is .Some(_) { return false }
+    // An extremum bar only discards rows that cannot improve this answer.
+    // Keep it for ordinary delivery if the file declines the aggregate.
+    if !spec.scandal_extreme_order && (spec.order is .Some(_) || spec.brief) { return false }
+    if spec.members.len() > 0 || spec.in_order || spec.limit_exact != 0 || spec.numbers is .Some(_) { return false }
     for col in spec.columns {
         if col.scandal_validate || col.screened || col.screened_only || col.inside == .Some(true) ||
            col.step > 0 || (col.limits is .Some(_) && col.of is .None) { return false }
