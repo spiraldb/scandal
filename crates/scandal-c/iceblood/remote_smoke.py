@@ -9,41 +9,44 @@ from urllib.parse import unquote
 
 
 class Failure(BaseHTTPRequestHandler):
-    def do_HEAD(self):
-        self.server.seen.append(("HEAD", unquote(self.path)))
-        self.send_response(404 if "missing" in self.path else 200)
-        self.send_header("Content-Length", "4096")
-        self.end_headers()
-
     def do_GET(self):
-        self.server.seen.append(("GET", self.headers.get("Range")))
-        if "busy" in self.path:
-            self.send_error(503)
+        path = unquote(self.path)
+        self.server.seen.append((path, self.headers.get("Range")))
+        if "missing" in path or "busy" in path:
+            self.send_error(404 if "missing" in path else 503)
             return
+        content_range = {
+            "wrong": "bytes 1-4096/4097",
+            "unknown": "bytes 0-4095/*",
+            "short": "bytes 0-4095/4096",
+            "valid": "bytes 0-4095/4096",
+        }[path.split("/")[-1].split()[0]]
+        length = 4095 if "short" in path else 4096
         self.send_response(206)
-        self.send_header("Content-Range", "bytes 1-4096/4097")
-        self.send_header("Content-Length", "4096")
+        self.send_header("Content-Range", content_range)
+        self.send_header("Content-Length", str(length))
         self.end_headers()
-        self.wfile.write(bytes(4096))
+        self.wfile.write(bytes(length))
 
 
 def check(lib, server):
     session = lib.ibsc_session(0)
     assert session
     try:
-        for case in ("missing", "busy", "wrong"):
+        for case in ("missing", "busy", "wrong", "unknown", "short", "valid"):
             server.seen = []
             path = f"/bench/{case} 10%.parquet"
             uri = ("s3:/" + path).encode()
             handle = lib.ibsc_open(session, uri, len(uri))
             try:
-                assert server.seen == [("HEAD", path)], server.seen
-                if case == "missing":
+                assert server.seen == [(path, "bytes=-65535")], server.seen
+                if case == "valid":
+                    assert handle
+                    # The dummy object fails decoding without a second GET.
+                    assert lib.ibsc_field(handle, 0, c.create_string_buffer(256), 256) == -1
+                    assert len(server.seen) == 1, server.seen
+                else:
                     assert not handle
-                    continue
-                assert handle
-                assert lib.ibsc_field(handle, 0, c.create_string_buffer(256), 256) == -1
-                assert ("GET", "bytes=0-4095") in server.seen, server.seen
             finally:
                 if handle:
                     lib.ibsc_close(handle)

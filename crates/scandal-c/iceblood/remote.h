@@ -17,7 +17,8 @@ typedef struct transfer {
     struct transfer *next;
     CURL *easy;
     scandal_read *read;
-    uint64_t sent;
+    uint64_t sent, size;
+    uint32_t object;
     uint8_t *data;
     size_t used, len;
     char range[48];
@@ -53,10 +54,10 @@ static void remote_close(local *h) {
     h->remote = NULL;
 }
 
-static CURL *request(remote *r) {
+static CURL *request(const char *url) {
     CURL *e = curl_easy_init();
     if (!e) return NULL;
-    if (curl_easy_setopt(e, CURLOPT_URL, r->url) ||
+    if (curl_easy_setopt(e, CURLOPT_URL, url) ||
         curl_easy_setopt(e, CURLOPT_NOPROXY, "*") ||
         curl_easy_setopt(e, CURLOPT_PATH_AS_IS, 1L) ||
         curl_easy_setopt(e, CURLOPT_NOSIGNAL, 1L) ||
@@ -68,11 +69,11 @@ static CURL *request(remote *r) {
 }
 
 // Only an explicit simulator origin is accepted. Never consult AWS credentials.
-static bool remote_open(local *h) {
+static char *remote_url(const char *name) {
     const char *origin = getenv("SCANDAL_S3_ENDPOINT");
-    const char *key = h->name + 5;
+    const char *key = name + 5;
     const char *slash = strchr(key, '/');
-    if (!slash || slash == key || !slash[1]) return false;
+    if (!slash || slash == key || !slash[1]) return NULL;
     if (!origin) origin = "";
     const char *hosts[] = {"http://127.0.0.1:", "http://localhost:", "http://[::1]:"};
     const char *port = NULL;
@@ -80,49 +81,26 @@ static bool remote_open(local *h) {
         if (!strncmp(origin, hosts[i], strlen(hosts[i]))) port = origin + strlen(hosts[i]);
     if (!port || !*port || port[strspn(port, "0123456789")]) {
         fprintf(stderr, "ScanDAL requires SCANDAL_S3_ENDPOINT=http://127.0.0.1:PORT\n");
-        return false;
+        return NULL;
     }
 
-    remote *r = h->remote = calloc(1, sizeof(*r));
-    if (!r || !(r->multi = curl_multi_init())) return false;
+    char *encoded = NULL;
     // Blood strips occurrence tags with plain_url. The remaining S3 key is
     // raw text. Encode it once, preserving path separators and numeric names.
     CURLU *url = curl_url();
-    if (!url) return false;
+    if (!url) return NULL;
     bool valid = !curl_url_set(url, CURLUPART_URL, origin, 0) &&
                  !curl_url_set(url, CURLUPART_PATH, key - 1, CURLU_URLENCODE) &&
-                 !curl_url_get(url, CURLUPART_URL, &r->url, 0);
+                 !curl_url_get(url, CURLUPART_URL, &encoded, 0);
     curl_url_cleanup(url);
-    if (!valid) return false;
-    CURL *e = request(r);
-    if (!e) return false;
-    long status = 0;
-    curl_off_t size = -1;
-    CURLcode rc = curl_easy_setopt(e, CURLOPT_NOBODY, 1L);
-    // Run HEAD on the same connection pool as the subsequent range requests.
-    if (!rc) {
-        CURLMcode multi = curl_multi_add_handle(r->multi, e);
-        int running = 0, pending;
-        while (!multi) {
-            multi = curl_multi_perform(r->multi, &running);
-            if (multi || !running) break;
-            multi = curl_multi_poll(r->multi, NULL, 0, INT_MAX, NULL);
-        }
-        CURLMsg *msg = multi ? NULL : curl_multi_info_read(r->multi, &pending);
-        rc = msg && msg->msg == CURLMSG_DONE ? msg->data.result : CURLE_FAILED_INIT;
-        curl_multi_remove_handle(r->multi, e);
-    }
-    curl_easy_getinfo(e, CURLINFO_RESPONSE_CODE, &status);
-    curl_easy_getinfo(e, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &size);
-    curl_easy_cleanup(e);
-    if (rc || status != 200 || size < 0) {
-        fprintf(stderr, "ScanDAL HEAD %s: HTTP %ld, %s\n", h->name, status,
-                rc ? curl_easy_strerror(rc) : "expected HTTP 200 with Content-Length");
-        return false;
-    }
-    h->size = size;
-    h->stats.reads++;
-    return true;
+    return valid ? encoded : NULL;
+}
+
+static bool remote_open(local *h) {
+    remote *r = h->remote = calloc(1, sizeof(*r));
+    if (!r || !(r->multi = curl_multi_init())) return false;
+    if (!h->listing) r->url = remote_url(h->name);
+    return h->listing || r->url;
 }
 
 static size_t receive(char *data, size_t size, size_t count, void *context) {
@@ -134,29 +112,115 @@ static size_t receive(char *data, size_t size, size_t count, void *context) {
     return n;
 }
 
+static bool start_range(local *h, transfer *t) {
+    const char *url = h->listing ? h->listing->urls[t->object] : h->remote->url;
+    t->data = allocate(NULL, t->len, h->alignment);
+    t->easy = request(url);
+    return t->data && t->easy &&
+           !curl_easy_setopt(t->easy, CURLOPT_RANGE, t->range) &&
+           !curl_easy_setopt(t->easy, CURLOPT_WRITEFUNCTION, receive) &&
+           !curl_easy_setopt(t->easy, CURLOPT_WRITEDATA, t) &&
+           !curl_easy_setopt(t->easy, CURLOPT_PRIVATE, t) &&
+           !curl_multi_add_handle(h->remote->multi, t->easy);
+}
+
+static bool valid_range(transfer *t, bool suffix) {
+    struct curl_header *header;
+    if (curl_easy_header(t->easy, "Content-Range", 0, CURLH_HEADER, -1, &header) ||
+        header->amount != 1) return false;
+    if (suffix) {
+        const char *slash = strchr(header->value, '/');
+        if (!slash) return false;
+        errno = 0;
+        char *end;
+        t->size = strtoull(slash + 1, &end, 10);
+        if (errno || *end || !t->size) return false;
+        scandal_span span = scandal_span_trailer(t->object, t->size);
+        t->len = span.len;
+        snprintf(t->range, sizeof(t->range), "%" PRIu64 "-%" PRIu64,
+                 span.offset, t->size - 1);
+    }
+    char expected[80];
+    snprintf(expected, sizeof(expected), "bytes %s/%" PRIu64, t->range, t->size);
+    return t->used == t->len && !strcmp(header->value, expected);
+}
+
+// Run the opening reads together on the pool used by subsequent requests.
+// The caller owns each populated output, including on partial failure.
+static bool remote_suffixes(local *h, scandal_buffer *out) {
+    remote *r = h->remote;
+    size_t count = h->listing ? h->listing->len : 1;
+    for (size_t i = 0; i < count; ++i) {
+        transfer *t = calloc(1, sizeof(*t));
+        if (!t) return false;
+        t->object = i;
+        t->len = scandal_span_trailer(i, UINT64_MAX).len;
+        snprintf(t->range, sizeof(t->range), "-%zu", t->len);
+        t->next = r->active;
+        r->active = t;
+        if (!start_range(h, t)) return false;
+    }
+    int running, pending;
+    CURLMcode rc;
+    while (!(rc = curl_multi_perform(r->multi, &running)) && running) {
+        rc = curl_multi_poll(r->multi, NULL, 0, INT_MAX, NULL);
+        if (rc) break;
+    }
+    if (rc) {
+        fprintf(stderr, "ScanDAL S3: %s\n", curl_multi_strerror(rc));
+        return false;
+    }
+    CURLMsg *msg;
+    while ((msg = curl_multi_info_read(r->multi, &pending))) {
+        transfer *t = NULL;
+        long status = 0;
+        curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, &t);
+        curl_easy_getinfo(msg->easy_handle, CURLINFO_RESPONSE_CODE, &status);
+        if (!t || msg->msg != CURLMSG_DONE || msg->data.result ||
+            status != 206 || !valid_range(t, true)) {
+            fprintf(stderr, "ScanDAL S3 suffix: HTTP %ld, %s\n", status,
+                    msg->data.result ? curl_easy_strerror(msg->data.result) : "invalid range response");
+            return false;
+        }
+        if (h->listing) h->listing->sizes[t->object] = t->size;
+        else h->size = t->size;
+        h->stats.reads++;
+        h->stats.bytes += t->used;
+        out[t->object] = (scandal_buffer){.data = t->data, .len = t->used,
+                                         .release = free, .owner = t->data};
+        t->data = NULL;
+        --count;
+    }
+    while (r->active) {
+        transfer *t = r->active;
+        r->active = t->next;
+        transfer_free(r, t);
+    }
+    return count == 0;
+}
+
 static bool submit(local *h, scandal_read *read) {
     remote *r = h->remote;
     scandal_span span = scandal_read_span(read);
-    if (!span.len || span.offset >= h->size || span.len > h->size - span.offset) {
+    uint64_t size = h->listing && span.object < h->listing->len
+                        ? h->listing->sizes[span.object]
+                        : (!h->listing && !span.object ? h->size : 0);
+    if (!span.len || span.offset >= size || span.len > size - span.offset) {
         scandal_read_fail(read, NULL, bytes("invalid S3 range"));
         return false;
     }
-    if (h->load) {
+    if (!h->scan) {
         h->stats.reads++;
         h->stats.bytes += span.len;
     }
     transfer *t = calloc(1, sizeof(*t));
     if (!t) goto fail;
     t->len = span.len;
-    t->data = allocate(NULL, t->len, h->alignment);
-    t->easy = request(r);
+    t->object = span.object;
+    t->size = size;
     snprintf(t->range, sizeof(t->range), "%" PRIu64 "-%" PRIu64,
              span.offset, span.offset + span.len - 1);
-    if (!t->data || !t->easy ||
-        curl_easy_setopt(t->easy, CURLOPT_RANGE, t->range) ||
-        curl_easy_setopt(t->easy, CURLOPT_WRITEFUNCTION, receive) ||
-        curl_easy_setopt(t->easy, CURLOPT_WRITEDATA, t) ||
-        curl_multi_add_handle(r->multi, t->easy)) goto fail;
+    if (!start_range(h, t)) goto fail;
     t->sent = now(NULL);
     t->read = read;
     t->next = r->active;
@@ -175,12 +239,7 @@ static void finish_transfer(local *h, CURLMsg *msg) {
     *slot = t->next;
     long status = 0;
     curl_easy_getinfo(t->easy, CURLINFO_RESPONSE_CODE, &status);
-    struct curl_header *header;
-    char expected[80];
-    snprintf(expected, sizeof(expected), "bytes %s/%" PRIu64, t->range, h->size);
-    if (msg->data.result || status != 206 || t->used != t->len ||
-        curl_easy_header(t->easy, "Content-Range", 0, CURLH_HEADER, -1, &header) ||
-        strcmp(header->value, expected)) {
+    if (msg->data.result || status != 206 || !valid_range(t, false)) {
         char error[192];
         snprintf(error, sizeof(error), "S3 range %s: HTTP %ld, %s", t->range, status,
                  msg->data.result ? curl_easy_strerror(msg->data.result) : "invalid range response");
@@ -197,7 +256,8 @@ static void finish_transfer(local *h, CURLMsg *msg) {
 static bool remote_drive(local *h, bool idle) {
     remote *r = h->remote;
     scandal_read *read;
-    while ((read = h->load ? scandal_load_next_read(h->load) : scandal_scan_next_read(h->scan))) {
+    while ((h->load || h->scan) &&
+           (read = h->load ? scandal_load_next_read(h->load) : scandal_scan_next_read(h->scan))) {
         if (!submit(h, read)) return true; // Step the engine after a delivered failure.
     }
     int running, remaining;

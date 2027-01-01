@@ -67,6 +67,18 @@ typedef struct {
     uint64_t reads, bytes, batches, rows;
 } counts;
 
+#ifdef IBSC_S3
+typedef struct listing {
+    char **urls;
+    uint64_t *sizes;
+    size_t len, capacity;
+    scandal_object *objects;
+    scandal_load **loads;
+    scandal_plan **plans;
+    ib_session *session;
+} listing;
+#endif
+
 enum { PROJECT, TOTALS, GROUPED, DISTINCT };
 
 typedef struct {
@@ -77,6 +89,7 @@ typedef struct {
     scandal_format *format;
 #ifdef IBSC_S3
     struct remote *remote;
+    listing *listing;
 #endif
     size_t alignment;
     char *name;
@@ -214,11 +227,14 @@ void ibsc_stats(local *h, uint64_t *out, size_t n) {
                 c.reads, c.bytes, c.batches, c.rows, h->name);
 }
 
+#include "listing.h"
+
 void ibsc_close(local *h) {
     if (!h->cancelled && h->error)
         fprintf(stderr, "ScanDAL: %s\n", scandal_error_message(h->error));
 #ifdef IBSC_S3
     remote_close(h);
+    listing_free(h->listing);
 #endif
     scandal_error_free(h->error);
     scandal_format_free(h->format);
@@ -236,6 +252,7 @@ void ibsc_close(local *h) {
 }
 
 local *ibsc_open(ib_session *s, const char *path, size_t len) {
+    scandal_buffer suffix = {0};
     local *h = calloc(1, sizeof(*h));
     if (!h) return NULL;
     h->wake = &s->wake;
@@ -274,14 +291,25 @@ local *ibsc_open(ib_session *s, const char *path, size_t len) {
     bool ready = scandal_lookup_question(check) == SCANDAL_READY;
     scandal_lookup_free(check);
     if (!ready) goto fail;
-    scandal_span first = scandal_span_first(0, h->size, 1, h->config.resources.link);
+#ifdef IBSC_S3
+    if (h->remote && !remote_suffixes(h, &suffix)) goto fail;
+#endif
+    scandal_span first = suffix.data ? scandal_span_trailer(0, h->size)
+                                     : scandal_span_first(0, h->size, 1, h->config.resources.link);
     scandal_file *file = scandal_format_open(h->format, h->session, first, &h->error);
     if (!file) goto fail;
     h->load = scandal_load_new(file, &h->config.resources, &h->error);
     scandal_file_free(file);
-    if (!h->load || !(h->builder = ibq_new())) goto fail;
+    if (!h->load) goto fail;
+    if (suffix.data) {
+        bool supplied = scandal_load_supply(h->load, first, &suffix, &h->error);
+        suffix.owner = NULL;
+        if (!supplied) goto fail;
+    }
+    if (!(h->builder = ibq_new())) goto fail;
     return h;
 fail:
+    free(suffix.owner);
     ibsc_close(h);
     return NULL;
 }
@@ -309,7 +337,7 @@ int32_t ibsc_place(local *h) {
 }
 
 int32_t ibsc_only(local *h, const uint64_t *rows, size_t n) {
-    return h->load ? ibq_only(h->builder, rows, n) : -1;
+    return loading(h) ? ibq_only(h->builder, rows, n) : -1;
 }
 
 // Both the request builder and the exported vectors omit the virtual slot.
@@ -392,29 +420,39 @@ static int32_t start(local *h) {
 
 static int64_t load_plan(local *h, bool schema) {
     h->observed = atomic_load(&h->wake->generation);
-    switch (scandal_load_step(h->load, &h->error)) {
-    case SCANDAL_IDLE:
-        return fetch(h, true) ? -2 : -1;
-    case SCANDAL_DONE:
+#ifdef IBSC_S3
+    if (h->listing) {
+        switch (listing_step(h)) {
+        case SCANDAL_IDLE: return -2;
+        case SCANDAL_DONE: break;
+        default: return -1;
+        }
+    } else
+#endif
+    {
+        switch (scandal_load_step(h->load, &h->error)) {
+        case SCANDAL_IDLE: return fetch(h, true) ? -2 : -1;
+        case SCANDAL_DONE: break;
+        default: return -1;
+        }
         h->config.resources.link = scandal_load_link(h->load);
         h->plan = scandal_load_finish(h->load, &h->error);
         h->load = NULL;
         if (!h->plan) return -1;
-        if (schema) {
-            h->whole = scandal_plan_count(h->plan).physical;
-            return 0;
-        }
-        if (h->offer && !h->place_slot && ibq_can_sum(h->builder, h->plan, h->rows_only) &&
-            (h->whole = scandal_plan_count(h->plan).physical)) return -3;
-        return start(h) ? -1 : -2;
-    default: return -1;
     }
+    if (schema) {
+        h->whole = scandal_plan_count(h->plan).physical;
+        return 0;
+    }
+    if (h->offer && !h->place_slot && ibq_can_sum(h->builder, h->plan, h->rows_only) &&
+        (h->whole = scandal_plan_count(h->plan).physical)) return -3;
+    return start(h) ? -1 : -2;
 }
 
 // Discovery uses a separate open handle. All fields share one metadata load.
 static bool discover(local *h) {
     if (!h || h->cancelled || h->scan || h->error) return false;
-    while (h->load && load_plan(h, true) == -2) {}
+    while (loading(h) && load_plan(h, true) == -2) {}
     return h->plan != NULL;
 }
 
@@ -446,7 +484,7 @@ static bool positions(local *h, const scandal_batch *batch) {
 int64_t ibsc_next(local *h, uint64_t cap) {
     if (h->cancelled || !cap) return -1;
     if (h->done) return 0;
-    if (h->load) return load_plan(h, false);
+    if (loading(h)) return load_plan(h, false);
     if (!h->worker) return -1;
     h->row += h->n;
     h->n = 0;
@@ -495,7 +533,7 @@ int64_t ibsc_next(local *h, uint64_t cap) {
 }
 
 int32_t ibsc_first(local *h, uint64_t limit) {
-    if (!h->load || h->mode != PROJECT) return -1;
+    if (!loading(h) || h->mode != PROJECT) return -1;
     return ibq_first(h->builder, limit);
 }
 
@@ -509,14 +547,14 @@ int32_t ibsc_topn(local *h, size_t i, int32_t descending, int32_t nulls_first, u
 }
 
 int32_t ibsc_request(local *h, int32_t rows_only) {
-    if (!h->load || h->mode != PROJECT || (rows_only != 0 && rows_only != 1)) return -1;
+    if (!loading(h) || h->mode != PROJECT || (rows_only != 0 && rows_only != 1)) return -1;
     h->rows_only = rows_only;
     h->offer = true;
     return 0;
 }
 
 int32_t ibsc_group(local *h, int32_t distinct) {
-    if (!h->load || h->offer || h->place_slot || h->mode != PROJECT) return -1;
+    if (!loading(h) || h->offer || h->place_slot || h->mode != PROJECT) return -1;
     if (distinct != 0 && distinct != 1) return -1;
     if (!h->columns || (!distinct && h->columns == SIZE_MAX)) return -1;
     h->mode = distinct ? DISTINCT : GROUPED;
@@ -524,7 +562,7 @@ int32_t ibsc_group(local *h, int32_t distinct) {
 }
 
 int32_t ibsc_measures(local *h, size_t i, int32_t flags) {
-    if (!h->load || h->mode != PROJECT) return -1;
+    if (!loading(h) || h->mode != PROJECT) return -1;
     i = column(h, i);
     return ibq_measures(h->builder, i, flags);
 }
