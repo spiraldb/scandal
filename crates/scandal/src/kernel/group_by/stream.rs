@@ -106,7 +106,7 @@ pub(super) fn integer(
                 return out.map(|out| adaptive::compact(out, 1, ctx)).transpose();
             }
             Shape::Runs if aggs.is_empty() && key.is::<Primitive>() => {
-                return adaptive::mark_runs(batch, &mut [key.clone()], aggs, scratch, ctx);
+                return adaptive::distinct_runs(batch, std::slice::from_ref(key), ctx);
             }
             Shape::RepeatedRuns | Shape::Runs => {
                 // A sample cannot prove that a key occupies only one run.

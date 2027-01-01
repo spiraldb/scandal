@@ -197,22 +197,15 @@ pub(super) fn runs(
             return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
         }
     }
-    mark_runs(batch, keys, aggs, scratch, ctx)
-}
-
-pub(super) fn mark_runs(
-    batch: &ArrayRef,
-    keys: &mut [ArrayRef],
-    aggs: &[AggRequest],
-    scratch: &mut GroupScratch,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<ArrayRef>> {
-    let n = batch.len();
+    if aggs.is_empty()
+        && let Some(out) = distinct_runs(batch, keys, ctx)?
+    {
+        return Ok(Some(out));
+    }
     let starts = &mut scratch.starts;
     starts.clear();
     starts.resize(n, false);
     starts[0] = true;
-    let single = keys.len() == 1;
     for key in keys.iter_mut() {
         if key.is::<Dict>() || key.dtype().is_int() || key.is::<Chunked>() {
             if !chunks::changes(key, starts, ctx)? {
@@ -227,7 +220,7 @@ pub(super) fn mark_runs(
             // representative gathers and for the singleton fallback.
             *key = views.clone().into_array();
             let pairs = starts[1..].iter_mut().zip(views.views().windows(2));
-            if single {
+            if single_string {
                 let buffers = (0..views.data_buffers().len())
                     .map(|i| views.buffer(i).as_slice())
                     .collect::<Vec<_>>();
@@ -266,32 +259,60 @@ pub(super) fn mark_runs(
     if !pays(n, starts.true_count(), keys.len(), aggs.len()) {
         return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
     }
-    // With no states to reduce, the run heads are the entire partial.
-    if aggs.is_empty()
-        && keys
-            .iter()
-            .all(|k| k.is::<Primitive>() && k.dtype().is_int())
-    {
-        let mask = Mask::from_buffer(starts);
-        let fields = keys
-            .iter()
-            .map(|key| {
-                Ok(key
-                    .filter(mask.clone())?
-                    .execute::<PrimitiveArray>(ctx)?
-                    .into_array())
-            })
-            .collect::<VortexResult<Vec<_>>>()?;
-        let out = StructArray::try_new(
-            group_by_field_names(keys.len(), 0),
-            fields,
-            mask.true_count(),
-            Validity::NonNullable,
-        )?;
-        return Ok(Some(out.into_array()));
-    }
     let first: Vec<_> = starts.set_indices().map(|i| i as u64).collect();
     emit_runs(batch, keys, aggs, scratch, first, ctx).map(Some)
+}
+
+/// With no states to reduce, the run heads are the entire partial.
+/// Pack each column directly and combine boundaries in batch coordinates.
+pub(super) fn distinct_runs(
+    batch: &ArrayRef,
+    keys: &[ArrayRef],
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    for key in keys {
+        if !key.is::<Primitive>() || !key.dtype().is_int() || !key.all_valid(ctx)? {
+            return Ok(None);
+        }
+    }
+    let n = batch.len();
+    let starts = keys
+        .iter()
+        .map(|key| {
+            let prim = key.as_::<Primitive>().into_owned();
+            match_each_integer_ptype!(prim.ptype(), |T| {
+                let input = prim.as_slice::<T>();
+                let prev = &input[..n - 1];
+                let curr = &input[1..];
+                BitBuffer::collect_bool_multiversioned_in(
+                    n,
+                    |i| i == 0 || prev[i - 1] != curr[i - 1],
+                    ctx.allocator().clone(),
+                )
+            })
+        })
+        .reduce(|a, b| a | b)
+        .expect("at least one grouping key");
+    let mask = Mask::from_buffer(starts);
+    if !pays(n, mask.true_count(), keys.len(), 0) {
+        return singleton_groups(batch, keys.to_vec(), &[], ctx).map(Some);
+    }
+    let fields = keys
+        .iter()
+        .map(|key| {
+            Ok(key
+                .filter(mask.clone())?
+                .execute::<PrimitiveArray>(ctx)?
+                .into_array())
+        })
+        .collect::<VortexResult<Vec<_>>>()?;
+    let out = StructArray::try_new(
+        group_by_field_names(keys.len(), 0),
+        fields,
+        mask.true_count(),
+        Validity::NonNullable,
+    )?;
+    Ok(Some(out.into_array()))
 }
 
 pub(super) fn emit_runs(
