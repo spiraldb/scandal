@@ -1544,6 +1544,46 @@ impl vortex_functions::dynamic_expression::DynamicExpressionSource for Tightenin
 }
 
 #[test]
+fn dictionary_exclusion_needs_the_filter_and_both_frozen_bounds() -> VortexResult<()> {
+    let dtype = root_dtype(Nullability::NonNullable);
+    let host = vortex_functions::expr::dynamic_expression(
+        Arc::new(Tightening::default()),
+        vec![col("a")],
+    );
+    let required = and(not(eq(col("a"), lit(5i32))), host).bind(&dtype)?;
+    let cutoff = dynamic(
+        CompareOperator::Gt,
+        || Some(0i32.into()),
+        DType::Primitive(PType::I32, Nullability::NonNullable),
+        true,
+        col("a"),
+    );
+    let tests = Conditions::build(
+        &mut Fields::new(&dtype),
+        Some(&required),
+        &[Advice::new(cutoff.bind(&dtype)?)?],
+        Reading::Strip,
+    )?;
+    let frozen = tests.freeze_tests(&mut Snapshot::default());
+    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+    // Each pair admits one of 0, 5 and 12. Only 7 passes all three.
+    for (last, excluded) in [(12, true), (7, false)] {
+        let entries = PrimitiveArray::from_option_iter([Some(0i32), Some(5), Some(last)]);
+        let dict = Dictionary::from_array(&entries.into_array());
+        assert_eq!(
+            tests.excludes_dictionary(
+                tests.get(ConditionId(0)),
+                &dict,
+                |id| frozen[id.0 as usize].as_ref()?.as_ref().ok().cloned(),
+                &mut ctx,
+            ),
+            excluded
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn shared_predicate_uses_one_bound_for_different_arguments() -> VortexResult<()> {
     let source = Arc::new(Tightening::default());
     let check = |arg| vortex_functions::expr::dynamic_expression(source.clone(), vec![col(arg)]);
