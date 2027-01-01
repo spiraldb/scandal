@@ -69,7 +69,7 @@ typedef struct {
 
 typedef struct listing {
     int *fds;
-    size_t remote_count;
+    size_t suffixes_remaining;
 #ifdef IBSC_S3
     char **urls;
     uint64_t *sizes;
@@ -155,6 +155,7 @@ static void wait_for_progress(local *h) {
 static void local_read(local *h, scandal_read *read);
 
 #ifdef IBSC_S3
+static bool listing_load(local *h, size_t i, uint64_t size, scandal_buffer *buf);
 #include "remote.h"
 #endif
 
@@ -233,15 +234,21 @@ void ibsc_stats(local *h, uint64_t *out, size_t n) {
 
 static void local_read(local *h, scandal_read *read) {
     scandal_span span = scandal_read_span(read);
+    int fd = span.object == 0 ? h->fd : -1;
+    if (h->listing) {
+        listing *l = h->listing;
+        fd = l->fds && span.object < l->len ? l->fds[span.object] : -1;
+    }
+    if (fd < 0) {
+        scandal_read_fail(read, NULL, bytes("invalid local file object"));
+        return;
+    }
     if (!h->scan) {
         h->stats.reads++;
         h->stats.bytes += span.len;
     }
     uint64_t sent = now(NULL);
     uint8_t *buf = allocate(NULL, span.len, h->alignment);
-    int fd = h->fd;
-    if (h->listing && span.object < h->listing->len)
-        fd = h->listing->fds[span.object];
     size_t done = 0;
     while (buf && done < span.len) {
         ssize_t n = pread(fd, buf + done, span.len - done, span.offset + done);
@@ -323,8 +330,11 @@ local *ibsc_open(ib_session *s, const char *path, size_t len) {
     scandal_lookup_free(check);
     if (!ready) goto fail;
 #ifdef IBSC_S3
-    if (h->remote && (!scandal_format_trailer(h->format) || !remote_suffixes(h, &suffix)))
-        goto fail;
+    if (h->remote) {
+        if (!scandal_format_trailer(h->format)) goto fail;
+        while (!suffix.data)
+            if (!remote_suffixes(h, &suffix)) goto fail;
+    }
 #endif
     scandal_span first = suffix.data ? scandal_span_trailer(0, h->size)
                                      : scandal_span_first(0, h->size, 1, h->config.resources.link);

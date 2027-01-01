@@ -59,7 +59,7 @@ int32_t ibsc_add(local *h, const char *path, size_t len) {
     }
     char *name = strndup(path, len);
     if (!name) return -1;
-    l->remote_count += s3;
+    l->suffixes_remaining += s3;
     l->objects[l->len++] = (scandal_object){.name = bytes(name)};
     h->failed = false;
     return 0;
@@ -102,15 +102,7 @@ static bool remote_listing(local *h) {
         l->urls[i] = remote_url((const char *)l->objects[i].name.data);
         if (!l->urls[i]) return false;
     }
-    scandal_buffer *buffers = calloc(l->len, sizeof(*buffers));
-    if (!buffers) return false;
-    bool ok = remote_suffixes(h, buffers);
-    for (size_t i = 0; i < l->len; ++i) {
-        if (ok && l->urls[i]) ok = listing_load(h, i, l->sizes[i], &buffers[i]);
-        if (buffers[i].release) buffers[i].release(buffers[i].owner);
-    }
-    free(buffers);
-    return ok;
+    return true;
 }
 #endif
 
@@ -126,9 +118,9 @@ int32_t ibsc_finish(local *h) {
         .host = l->session->host, .memory = l->session->memory,
         .objects = l->objects, .objects_len = l->len
     };
-    if (l->remote_count) h->config.resources.link = scandal_object_store();
+    if (l->suffixes_remaining) h->config.resources.link = scandal_object_store();
     else h->config.reads = 1;
-    if (l->remote_count < l->len) {
+    if (l->suffixes_remaining < l->len) {
         l->fds = malloc(l->len * sizeof(*l->fds));
         if (!l->fds) return -1;
         for (size_t i = 0; i < l->len; ++i) l->fds[i] = -1;
@@ -141,7 +133,7 @@ int32_t ibsc_finish(local *h) {
                 !listing_load(h, i, st.st_size, NULL)) return -1;
         }
     }
-    if (l->remote_count) {
+    if (l->suffixes_remaining) {
 #ifdef IBSC_S3
         if (!remote_listing(h)) return -1;
 #else
@@ -156,6 +148,12 @@ int32_t ibsc_finish(local *h) {
 // Yield to Blood between polls so cancellation covers follow-up footer reads.
 static scandal_progress listing_step(local *h) {
     listing *l = h->listing;
+#ifdef IBSC_S3
+    if (l->suffixes_remaining) {
+        if (!remote_suffixes(h, NULL)) return SCANDAL_ERROR;
+        if (l->suffixes_remaining) return SCANDAL_IDLE;
+    }
+#endif
     bool idle = false;
     for (size_t i = 0; i < l->len; ++i) {
         scandal_load *load = l->loads[i];
@@ -192,6 +190,11 @@ static scandal_progress listing_step(local *h) {
         wait_for_progress(h);
         return SCANDAL_IDLE;
     }
+    // A mixed scan can service one synchronous pread alongside all S3 connections.
+    // Curl still enforces the host connection limit if the next read is remote.
+#ifdef IBSC_S3
+    if (h->remote && l->fds) ++h->config.reads;
+#endif
     h->plan = scandal_directory_union((const scandal_plan *const *)l->plans, l->len,
                                       NULL, 0, SCANDAL_NAMES_EXACT, &h->error);
     return h->plan ? SCANDAL_DONE : SCANDAL_ERROR;

@@ -28,7 +28,7 @@ typedef struct remote {
     CURLM *multi;
     char *url;
     transfer *active;
-    size_t outstanding;
+    size_t outstanding, next_suffix;
 } remote;
 
 static void transfer_free(remote *r, transfer *t) {
@@ -177,49 +177,46 @@ static bool finish_suffix(local *h, CURLMsg *msg, scandal_buffer *out) {
         else h->size = t->size;
         h->stats.reads++;
         h->stats.bytes += t->used;
-        out[t->object] = (scandal_buffer){.data = t->data, .len = t->used,
-                                         .release = free, .owner = t->data};
+        scandal_buffer buf = {.data = t->data, .len = t->used, .release = free, .owner = t->data};
+        if (h->listing) {
+            ok = listing_load(h, t->object, t->size, &buf);
+            if (ok) --h->listing->suffixes_remaining;
+            if (buf.release) buf.release(buf.owner);
+        } else {
+            *out = buf;
+        }
         t->data = NULL;
     }
     transfer_free(h->remote, t);
     return ok;
 }
 
-// Refill each freed slot immediately. The caller owns populated buffers
-// even on partial failure. remote_close releases any unfinished transfers.
+// One poll per turn. Completed listing suffixes go directly to their loads.
 static bool remote_suffixes(local *h, scandal_buffer *out) {
     remote *r = h->remote;
     size_t count = h->listing ? h->listing->len : 1;
-    size_t next = 0;
-    while (next < count || r->active) {
-        while (next < count && remote_capacity(h)) {
-            if (h->listing && !h->listing->urls[next]) {
-                ++next;
-                continue;
-            }
-            transfer *t = calloc(1, sizeof(*t));
-            if (!t) return false;
-            t->object = next++;
-            t->len = scandal_span_trailer(t->object, UINT64_MAX).len;
-            snprintf(t->range, sizeof(t->range), "-%zu", t->len);
-            track_transfer(r, t);
-            if (!start_range(h, t)) return false;
-        }
-        int running, pending;
-        CURLMcode rc = curl_multi_perform(r->multi, &running);
-        if (!rc) {
-            CURLMsg *msg;
-            while ((msg = curl_multi_info_read(r->multi, &pending)))
-                if (msg->msg != CURLMSG_DONE || !finish_suffix(h, msg, out)) return false;
-            if (running && (next == count || !remote_capacity(h)))
-                rc = curl_multi_poll(r->multi, NULL, 0, INT_MAX, NULL);
-        }
-        if (rc) {
-            fprintf(stderr, "ScanDAL S3: %s\n", curl_multi_strerror(rc));
-            return false;
-        }
+    while (r->next_suffix < count && remote_capacity(h)) {
+        size_t i = r->next_suffix++;
+        if (h->listing && !h->listing->urls[i]) continue;
+        transfer *t = calloc(1, sizeof(*t));
+        if (!t) return false;
+        t->object = i;
+        t->len = scandal_span_trailer(i, UINT64_MAX).len;
+        snprintf(t->range, sizeof(t->range), "-%zu", t->len);
+        track_transfer(r, t);
+        if (!start_range(h, t)) return false;
     }
-    return true;
+    int running, pending;
+    CURLMcode rc = curl_multi_perform(r->multi, &running);
+    if (!rc) {
+        CURLMsg *msg;
+        while ((msg = curl_multi_info_read(r->multi, &pending)))
+            if (msg->msg != CURLMSG_DONE || !finish_suffix(h, msg, out)) return false;
+        if (running && (r->next_suffix == count || !remote_capacity(h)))
+            rc = curl_multi_poll(r->multi, NULL, 0, CANCEL_POLL_MS, NULL);
+    }
+    if (rc) fprintf(stderr, "ScanDAL S3: %s\n", curl_multi_strerror(rc));
+    return !rc;
 }
 
 static bool submit(local *h, scandal_read *read) {
@@ -227,7 +224,7 @@ static bool submit(local *h, scandal_read *read) {
     scandal_span span = scandal_read_span(read);
     if (h->listing && span.object < h->listing->len && !h->listing->urls[span.object]) {
         local_read(h, read);
-        return true;
+        return false; // Synchronous completion makes CPU work runnable.
     }
     uint64_t size = h->listing && span.object < h->listing->len
                         ? h->listing->sizes[span.object]
@@ -281,7 +278,10 @@ static bool remote_drive(local *h, bool idle) {
     scandal_read *read;
     while ((h->load || h->scan) && remote_capacity(h) &&
            (read = h->load ? scandal_load_next_read(h->load) : scandal_scan_next_read(h->scan))) {
-        if (!submit(h, read)) return true; // Step the engine after a delivered failure.
+        if (!submit(h, read)) {
+            idle = false;
+            break;
+        }
     }
     int running, remaining;
     CURLMcode rc = curl_multi_perform(r->multi, &running);
