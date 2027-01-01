@@ -274,13 +274,26 @@ fn histogram_request_keeps_plain_whole_leaves_eager() {
 
 #[test]
 fn unary_filter_requests_encoded_codes_through_concat() -> VortexResult<()> {
+    unary_filter_through_concat(true)
+}
+
+#[test]
+fn unary_filter_requests_encoded_leaf_through_concat() -> VortexResult<()> {
+    unary_filter_through_concat(false)
+}
+
+fn unary_filter_through_concat(codes: bool) -> VortexResult<()> {
     let session = crate::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
-    // Select one complete code page inside a two-page dictionary.
+    // Select the second page in full. Both representations yield [9, 7, 8].
     let codec = Arc::new(Joined {
         require_encoded: Some(true),
-        values: vec![0, 0, 0, 2, 0, 1],
-        codes: true,
+        values: if codes {
+            vec![0, 0, 0, 2, 0, 1]
+        } else {
+            vec![7, 7, 7, 9, 7, 8]
+        },
+        codes,
         whole: true,
     });
     let parts = [0, 3]
@@ -294,9 +307,11 @@ fn unary_filter_requests_encoded_codes_through_concat() -> VortexResult<()> {
             Arc::new(ColumnPlan::leaf(3, codec.leaf(start, span)))
         })
         .collect();
-    let codes = ColumnPlan::concat(codec.dtype(), parts)?;
-    let entries = ColumnPlan::resident(PrimitiveArray::from_iter([7i64, 8, 9]).into_array());
-    let column = ColumnPlan::dict(Arc::new(codes), entries)?;
+    let mut column = ColumnPlan::concat(codec.dtype(), parts)?;
+    if codes {
+        let entries = ColumnPlan::resident(PrimitiveArray::from_iter([7i64, 8, 9]).into_array());
+        column = ColumnPlan::dict(Arc::new(column), entries)?;
+    }
     let root = DType::Struct(
         StructFields::new(["x"].into(), vec![column.dtype().clone()]),
         NonNullable,
