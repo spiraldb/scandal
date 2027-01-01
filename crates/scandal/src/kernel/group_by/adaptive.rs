@@ -24,8 +24,14 @@ impl AtomicGroupByCardinalityPolicy {
         scratch: &mut GroupScratch,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let result =
-            self.partials_with(batch, keys, measures, scratch, ctx, &mut Evaluated::new)?;
+        let result = self.partials_with(
+            batch,
+            keys,
+            (measures, u64::MAX),
+            scratch,
+            ctx,
+            &mut Evaluated::new,
+        )?;
         self.observe_morsel(batch.len() as u64, result.len() as u64);
         Ok(result)
     }
@@ -36,29 +42,18 @@ impl AtomicGroupByCardinalityPolicy {
         &self,
         batch: &ArrayRef,
         keys: &[BoundExpression],
-        measures: &[AggRequest],
+        (measures, row_bound): (&[AggRequest], u64),
         scratch: &mut GroupScratch,
         ctx: &mut ExecutionCtx,
         values: &mut Values<'_, E>,
     ) -> Result<ArrayRef, E> {
         if !self.should_group() && !keys.is_empty() && !batch.is_empty() {
-            let columns = keys
-                .iter()
-                .map(|key| {
-                    let array = eval_expr_preserving_encoding(batch, key)?;
-                    if crate::kernel::project::contains_scalar_fn(&array) {
-                        chunks::prepare(array, ctx, values)
-                    } else {
-                        Ok(array)
-                    }
-                })
-                .collect::<Result<_, E>>()?;
-            return singleton_groups(batch, columns, measures, ctx).map_err(E::from);
+            return singletons(batch, keys, measures, ctx, values);
         }
         let result = eval_group_by_chunk_inner(
             batch,
             keys,
-            measures,
+            (measures, row_bound),
             &mut PolicyHandle::Adaptive,
             scratch,
             values,
@@ -67,6 +62,27 @@ impl AtomicGroupByCardinalityPolicy {
         scratch.release();
         result
     }
+}
+
+pub(super) fn singletons<E: EvaluationError>(
+    batch: &ArrayRef,
+    keys: &[BoundExpression],
+    measures: &[AggRequest],
+    ctx: &mut ExecutionCtx,
+    values: &mut Values<'_, E>,
+) -> Result<ArrayRef, E> {
+    let columns = keys
+        .iter()
+        .map(|key| {
+            let array = eval_expr_preserving_encoding(batch, key)?;
+            if crate::kernel::project::contains_scalar_fn(&array) {
+                chunks::prepare(array, ctx, values)
+            } else {
+                Ok(array)
+            }
+        })
+        .collect::<Result<_, E>>()?;
+    singleton_groups(batch, columns, measures, ctx).map_err(E::from)
 }
 
 /// Emit mergeable states for one batch, independently of worker order. The calling worker keeps
@@ -79,7 +95,14 @@ pub fn eval_grouped_partials(
     scratch: &mut GroupScratch,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    AtomicGroupByCardinalityPolicy::new().partials(batch, keys, measures, scratch, ctx)
+    AtomicGroupByCardinalityPolicy::new().partials_with(
+        batch,
+        keys,
+        (measures, batch.len() as u64),
+        scratch,
+        ctx,
+        &mut Evaluated::new,
+    )
 }
 
 /// Compare the remaining work only. Each exported row requires the host to
@@ -179,9 +202,6 @@ pub(super) fn runs(
     if single_integer && !keys[0].is::<Chunked>() {
         return stream::integer(batch, &keys[0], aggs, scratch, ctx);
     }
-    if !aggs.iter().all(|agg| agg.permits_run_partials(n)) {
-        return Ok(None);
-    }
     // A change in the leading key alone ends a tuple run. Check a
     // short prefix before allocating flags or decoding the other keys.
     if keys.len() > 1
@@ -210,7 +230,7 @@ pub(super) fn runs(
                 let a = prim.as_slice::<i64>();
                 let second = second.into_owned();
                 let b = second.as_slice::<i64>();
-                match stream::shape(n, 2, aggs, |i| (a[i], b[i])) {
+                match stream::shape(n, 2, aggs.len(), |i| (a[i], b[i])) {
                     stream::Shape::Indexed | stream::Shape::RepeatedRuns => return Ok(None),
                     stream::Shape::Runs => {}
                     stream::Shape::Singles => {

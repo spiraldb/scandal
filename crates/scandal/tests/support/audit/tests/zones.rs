@@ -323,3 +323,38 @@ fn decimal_totals_can_exceed_i128() {
         );
     }
 }
+
+#[test]
+fn audit_checks_the_complete_total_even_when_a_prefix_overflows() {
+    let check = |data: &ArrayRef, sum, error| {
+        check_claim(
+            data,
+            &[],
+            data.dtype().clone(),
+            false,
+            Zone {
+                sum: Some(sum),
+                ..Default::default()
+            },
+            error,
+        )
+    };
+    let wrong = Some("wrong sum");
+    for m in [f64::MAX, -f64::MAX] {
+        let data = PrimitiveArray::from_iter([m, m, -m]).into_array();
+        check(&data, m.into(), None);
+        check(&data, 0f64.into(), wrong);
+        check(&data, (m + m).into(), wrong);
+    }
+    let dtype = DecimalDType::new(76, 0);
+    let decimal = |n| Scalar::decimal(DecimalValue::I256(n), dtype, Nullability::NonNullable);
+    let n = i256::from_i128(99 * 10i128.pow(36)) * i256::from_i128(10i128.pow(38));
+    for m in [n, -n] {
+        let data = DecimalArray::from_iter([m; 6].into_iter().chain([-m; 6]), dtype).into_array();
+        check(&data, decimal(i256::ZERO), None);
+        check(&data, decimal(m), wrong);
+        // A genuinely overflowing sum can wrap back to a valid 76-digit value.
+        let data = DecimalArray::from_iter([m; 12], dtype).into_array();
+        check(&data, decimal(m.wrapping_mul(i256::from(12i64))), wrong);
+    }
+}

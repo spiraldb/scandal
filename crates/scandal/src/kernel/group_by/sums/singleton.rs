@@ -2,7 +2,7 @@
 //! original buffers for identity operations.
 use super::*;
 use vortex_array::buffer::BufferHandle;
-use vortex_array::match_each_signed_integer_ptype;
+use vortex_array::{match_each_float_ptype, match_each_signed_integer_ptype};
 
 fn counts(alloc: &BufferAllocatorRef, valid: &Mask) -> ArrayRef {
     if valid.all_true() || valid.all_false() {
@@ -77,7 +77,7 @@ pub(in crate::kernel::group_by) fn singleton_sum(
             })
         }
         SumKind::Legacy { .. } | SumKind::Mean { .. } | SumKind::SumV2 { .. } => {
-            let (skip_sum, skip_count) = Slots::float_nan_flags(kind);
+            let (skip_sum, skip_count) = kind.float_nan_flags();
             let floating = prim.dtype().is_float();
             let sum = if widen_to_f64 || floating {
                 singleton_sum_v2_f64(ctx.allocator(), &prim, &valid, widen_to_f64, skip_sum)?
@@ -95,23 +95,16 @@ pub(in crate::kernel::group_by) fn singleton_sum(
                 );
             }
             let count = if floating && skip_count {
-                macro_rules! count {
-                    ($t:ty) => {
-                        output::primitive(
-                            ctx.allocator(),
-                            prim.as_slice::<$t>()
-                                .iter()
-                                .enumerate()
-                                .map(|(i, x)| u64::from(valid.value(i) && !x.is_nan())),
-                        )
-                        .into_array()
-                    };
-                }
-                match prim.ptype() {
-                    PType::F32 => count!(f32),
-                    PType::F64 => count!(f64),
-                    other => vortex_bail!("unsupported float mean input {other}"),
-                }
+                match_each_float_ptype!(prim.ptype(), |T| {
+                    output::primitive(
+                        ctx.allocator(),
+                        prim.as_slice::<T>()
+                            .iter()
+                            .enumerate()
+                            .map(|(i, x)| u64::from(valid.value(i) && !x.is_nan())),
+                    )
+                    .into_array()
+                })
             } else {
                 counts(ctx.allocator(), &valid)
             };
@@ -121,6 +114,10 @@ pub(in crate::kernel::group_by) fn singleton_sum(
     }
 }
 
+#[expect(
+    clippy::useless_conversion,
+    reason = "only the f64 arm is already wide"
+)]
 fn singleton_sum_v2_f64(
     alloc: &BufferAllocatorRef,
     prim: &PrimitiveArray,
@@ -147,31 +144,23 @@ fn singleton_sum_v2_f64(
             Ok(PrimitiveArray::new(sums.freeze(), Validity::NonNullable).into_array())
         });
     }
-    macro_rules! build_float_sum {
-        ($t:ty, $to_f64:expr) => {{
-            let slice = prim.as_slice::<$t>();
-            let all_valid = valid.all_true();
-            let mut sums = alloc.with_capacity::<f64>(n);
-            for (row, &v) in slice.iter().enumerate() {
-                if all_valid || valid.value(row) {
-                    let x = $to_f64(v);
-                    sums.push(if skip_nans && x.is_nan() {
-                        0.0
-                    } else {
-                        0.0 + x
-                    });
+    match_each_float_ptype!(prim.ptype(), |T| {
+        let all_valid = valid.all_true();
+        let mut sums = alloc.with_capacity::<f64>(n);
+        for (row, &v) in prim.as_slice::<T>().iter().enumerate() {
+            if all_valid || valid.value(row) {
+                let x = f64::from(v);
+                sums.push(if skip_nans && x.is_nan() {
+                    0.0
                 } else {
-                    sums.push(0.0);
-                }
+                    0.0 + x
+                });
+            } else {
+                sums.push(0.0);
             }
-            Ok(PrimitiveArray::new(sums.freeze(), Validity::NonNullable).into_array())
-        }};
-    }
-    match prim.ptype() {
-        PType::F32 => build_float_sum!(f32, f64::from),
-        PType::F64 => build_float_sum!(f64, |v: f64| v),
-        other => vortex_bail!("unsupported float singleton sum input {other}"),
-    }
+        }
+        Ok(PrimitiveArray::new(sums.freeze(), Validity::NonNullable).into_array())
+    })
 }
 
 fn singleton_sum_int(

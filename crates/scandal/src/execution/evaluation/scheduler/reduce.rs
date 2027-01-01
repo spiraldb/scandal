@@ -190,7 +190,7 @@ impl File {
                     match d.grouping.partials_with(
                         batch,
                         keys,
-                        requests,
+                        (requests, program.plan.rows()),
                         &mut seat.1,
                         &mut ctx,
                         &mut values,

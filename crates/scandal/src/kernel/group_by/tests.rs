@@ -104,8 +104,14 @@ fn sum_i64_and_u64_overflow_returns_err() -> VortexResult<()> {
         )];
         let groups = eval_group_by_chunk(&batch, &[k_expr], &aggs, &mut ctx)?
             .execute::<StructArray>(&mut ctx)?;
-        let state = groups.unmasked_field(1).execute_scalar(0, &mut ctx)?;
-        let err = finish_sum(aggs[0].input_dtype(), state).unwrap_err();
+        let mut state = AccumulatorSet::try_new(&aggs)?;
+        for row in 0..groups.len() {
+            state.merge_planned_partial(
+                0,
+                &groups.unmasked_field(1).execute_scalar(row, &mut ctx)?,
+            )?;
+        }
+        let err = state.finish().unwrap_err();
         assert!(
             err.to_string()
                 .contains("Arithmetic overflow in SUM aggregate"),
@@ -133,8 +139,14 @@ fn sum_i64_and_u64_overflow_returns_err() -> VortexResult<()> {
         )];
         let groups = eval_group_by_chunk(&batch, &[k_expr], &aggs, &mut ctx)?
             .execute::<StructArray>(&mut ctx)?;
-        let state = groups.unmasked_field(1).execute_scalar(0, &mut ctx)?;
-        let err = finish_sum(aggs[0].input_dtype(), state).unwrap_err();
+        let mut state = AccumulatorSet::try_new(&aggs)?;
+        for row in 0..groups.len() {
+            state.merge_planned_partial(
+                0,
+                &groups.unmasked_field(1).execute_scalar(row, &mut ctx)?,
+            )?;
+        }
+        let err = state.finish().unwrap_err();
         assert!(
             err.to_string()
                 .contains("Arithmetic overflow in SUM aggregate"),
@@ -175,7 +187,8 @@ fn float_min_max_sum_nan_and_skip_nans_are_order_independent() -> VortexResult<(
             AggRequest::expr(
                 v_expr.clone(),
                 SumV2.bind(NumericalAggregateOpts { skip_nans: false }),
-            ),
+            )
+            .with_float_reassociation(),
         ];
         let out_nan =
             eval_group_by_chunk(&batch, std::slice::from_ref(&k_expr), &aggs_nan, &mut ctx)?
@@ -207,7 +220,8 @@ fn float_min_max_sum_nan_and_skip_nans_are_order_independent() -> VortexResult<(
             AggRequest::expr(
                 v_expr,
                 SumV2.bind(NumericalAggregateOpts { skip_nans: true }),
-            ),
+            )
+            .with_float_reassociation(),
         ];
         let out_skip = eval_group_by_chunk(&batch, &[k_expr], &aggs_skip, &mut ctx)?
             .execute::<StructArray>(&mut ctx)?;

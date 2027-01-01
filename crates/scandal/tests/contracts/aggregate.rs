@@ -2,7 +2,7 @@ use super::*;
 use rustc_hash::FxHashSet as HashSet;
 use scandal::condition::InclusiveUpper;
 use scandal::plan::{AggRequest, Emit, UnnestNullHandling, UnnestSpec};
-use scandal::plan::{Span, Step};
+use scandal::plan::{IntegerSum, Span, Step, SumWidth};
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::aggregate_fn::fns::{
     count::Count, max::Max, min::Min, null_count::NullCount, sum::Sum,
@@ -655,8 +655,12 @@ fn grouped_reduction_keeps_varying_zones_together() {
             .with_zones(Cell::ready(zones)),
     );
     let p = group(vec![key, Arc::new(data(0, 1))]);
-    let req =
-        AggRequest::top_field(p.dtype(), FieldOrdinal(1), Sum.bind(Default::default())).unwrap();
+    let req = AggRequest::top_field(
+        p.dtype(),
+        FieldOrdinal(1),
+        IntegerSum.bind(SumWidth::Wrapping),
+    )
+    .unwrap();
     let emit = Emit::grouped_aggregate(vec![col("a").bind(p.dtype()).unwrap()], vec![req]).unwrap();
     let (rows, _) = run(p, emit, None, Wanted::All);
     assert_eq!(rows.len(), 2);
@@ -682,8 +686,12 @@ fn grouping_keeps_separate_dictionary_domains_for_the_code_kernel() {
     )
     .unwrap();
     let p = group(vec![Arc::new(key), ints(std::iter::repeat_n(1, 100_000))]);
-    let req =
-        AggRequest::top_field(p.dtype(), FieldOrdinal(1), Sum.bind(Default::default())).unwrap();
+    let req = AggRequest::top_field(
+        p.dtype(),
+        FieldOrdinal(1),
+        IntegerSum.bind(SumWidth::Wrapping),
+    )
+    .unwrap();
     let emit = Emit::grouped_aggregate(vec![col("a").bind(p.dtype()).unwrap()], vec![req]).unwrap();
     let (rows, _) = run(p, emit, None, Wanted::All);
     assert_eq!(rows.len(), 4);

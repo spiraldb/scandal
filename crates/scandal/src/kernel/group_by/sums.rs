@@ -3,7 +3,6 @@
 use super::*;
 
 mod singleton;
-use crate::kernel::agg::unwrap_int_to_f64_cast;
 use crate::plan::{Reduction, SumKind, SumWidth};
 pub(super) use singleton::singleton_sum;
 use vortex_array::arrays::{BoolArray, DecimalArray};
@@ -61,20 +60,23 @@ fn decimal_fits_precision<I: NativeDecimalType>(value: I, out_dec: DecimalDType)
 }
 
 impl AggRequest {
-    /// Runs of the same key can be separated. Starting from zero, every
-    /// prefix of their merge is bounded by the entire input batch.
-    pub(super) fn permits_run_partials(&self, rows: usize) -> bool {
+    /// Can the host append a subtotal to an unknown prefix? For checked
+    /// sums every possible prefix and subtotal must fit the accumulator.
+    pub(super) fn permits_local_reduction(&self, rows: u64) -> bool {
         if self.permits_concatenated_partials() {
             return true;
         }
         if !matches!(self.reduction(), Reduction::Sum(_)) {
             return false;
         }
-        let input = self.input().unwrap();
-        if let Some(inner) = unwrap_int_to_f64_cast(input) {
-            return Slots::exact_double(inner.dtype().as_ptype(), rows);
+        match self.input().unwrap().dtype() {
+            DType::Primitive(p, _) => Self::integer_sum_fits(*p, rows),
+            DType::Decimal(input, _) => self
+                .partial_dtype()
+                .and_then(|state| decimal_sum_out_dtype(&state).ok())
+                .is_some_and(|out| Self::decimal_sum_fits(*input, out, rows)),
+            _ => false,
         }
-        matches!(input.dtype(), DType::Primitive(p, _) if Self::integer_sum_fits(*p, rows as u64))
     }
 }
 
@@ -421,28 +423,13 @@ impl Slots<'_> {
         self.finish_sum(kind, &states)
     }
 
-    #[inline]
-    fn float_nan_flags(kind: SumKind) -> (bool, bool) {
-        match kind {
-            // A skipped NaN still makes a SumV2 partial nonempty.
-            SumKind::Legacy { skip_nans }
-            | SumKind::SumV2 { skip_nans }
-            | SumKind::Nullable { skip_nans } => (skip_nans, false),
-            SumKind::Mean {
-                skip_nans,
-                skip_count_nans,
-            } => (skip_nans, skip_count_nans),
-            SumKind::Wide => unreachable!(),
-        }
-    }
-
     fn sum_floats(
         &self,
         kind: SumKind,
         valid: &Mask,
         mut value: impl FnMut(usize) -> VortexResult<Option<f64>>,
     ) -> VortexResult<ArrayRef> {
-        let (skip_sum, skip_count) = Self::float_nan_flags(kind);
+        let (skip_sum, skip_count) = kind.float_nan_flags();
         let mut states = vec![SumState::<f64>::default(); self.counts.len()];
         for (row, &slot) in self.rows.iter().enumerate() {
             if valid.value(row)

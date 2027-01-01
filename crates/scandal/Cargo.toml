@@ -47,7 +47,9 @@ vortex-session = { workspace = true }
 loom = { workspace = true, optional = true }
 
 [dev-dependencies]
+vortex-fastlanes.workspace = true
 vortex-scan.workspace = true
+vortex-sparse.workspace = true
 bolero = "0.13"
 scandal-core = { path = "../scandal-core", features = ["counts", "row-set-work"] }
 

@@ -16,10 +16,9 @@ pub(super) const SAMPLE: usize = 256;
 pub(super) fn shape<T: Copy + Ord>(
     n: usize,
     keys: usize,
-    aggs: &[AggRequest],
+    states: usize,
     value: impl Fn(usize) -> T,
 ) -> Shape {
-    let states = aggs.len();
     if n <= 1 {
         return Shape::Singles;
     }
@@ -63,10 +62,6 @@ pub(super) fn shape<T: Copy + Ord>(
     // Price the expected reduction here and check the actual run count
     // before gathering. The estimate excludes scan and probe costs.
     if adaptive::pays(n, runs, keys, states) {
-        // An unsorted sample cannot prove that each key occupies one run.
-        if !aggs.iter().all(|agg| agg.permits_run_partials(n)) {
-            return Shape::RepeatedRuns;
-        }
         if observed == sampled {
             return Shape::Runs;
         }
@@ -108,7 +103,7 @@ pub(super) fn integer(
     let prim = values.clone().execute::<PrimitiveArray>(ctx)?;
     let first = match_each_integer_ptype!(prim.ptype(), |T| {
         let values = prim.as_slice::<T>();
-        match shape(values.len(), 1, aggs, |i| values[i]) {
+        match shape(values.len(), 1, aggs.len(), |i| values[i]) {
             Shape::Indexed => return Ok(None),
             Shape::Singles => {
                 return singleton_groups(batch, vec![key.clone()], aggs, ctx).map(Some);
@@ -166,13 +161,6 @@ pub(super) fn integer(
             }
             Shape::RepeatedRuns => return Ok(None),
             Shape::Runs => {
-                // A sample cannot prove that a key occupies only one run.
-                // Sorted codes can still be aliases of the same value.
-                if !aggs.iter().all(|agg| agg.permits_run_partials(batch.len()))
-                    && (dict.is_some() || !(values.is_sorted() || values.iter().rev().is_sorted()))
-                {
-                    return Ok(None);
-                }
                 let mut first = Vec::with_capacity(values.len() / 4);
                 first.push(0);
                 for (i, pair) in values.windows(2).enumerate() {

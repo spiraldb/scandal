@@ -10,7 +10,7 @@ use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::aggregate_fn::fns::sum::Sum;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::aggregate_fn::{AggregateFnRef, NumericalAggregateOpts};
-use vortex_array::dtype::{DType, Field, FieldMask, FieldPath, Nullability, PType};
+use vortex_array::dtype::{DType, DecimalDType, Field, FieldMask, FieldPath, Nullability, PType};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_error::{VortexResult, vortex_bail};
@@ -229,27 +229,34 @@ impl AggRequest {
         }
     }
 
+    fn floating_sum_kind(&self) -> Option<SumKind> {
+        if !self.input()?.dtype().is_float() {
+            return None;
+        }
+        match self.reduction() {
+            Reduction::Sum(SumKind::Wide) => None,
+            Reduction::Sum(kind) => Some(kind),
+            _ => None,
+        }
+    }
+
+    /// A subtotal cannot be appended to an unknown floating-point prefix.
+    pub(crate) fn strict_float_sum(&self) -> Option<SumKind> {
+        if self.allows_float_reassociation() {
+            return None;
+        }
+        self.floating_sum_kind()
+    }
+
     /// Whether this reduction sums floating-point inputs, including for a mean.
     pub fn is_floating_sum(&self) -> bool {
-        let Some(input) = self.input().filter(|input| input.dtype().is_float()) else {
-            return false;
-        };
-        let sums = |request: &Self| {
-            matches!(
-                request.reduction(),
-                Reduction::Sum(
-                    SumKind::Legacy { .. }
-                        | SumKind::SumV2 { .. }
-                        | SumKind::Nullable { .. }
-                        | SumKind::Mean { .. }
-                )
-            )
-        };
-        sums(self)
+        self.floating_sum_kind().is_some()
             || self.children.as_ref().is_some_and(|children| {
-                children
-                    .iter()
-                    .any(|func| sums(&Self::expr(input.clone(), func.clone())))
+                children.iter().any(|func| {
+                    Self::expr(self.input().unwrap().clone(), func.clone())
+                        .floating_sum_kind()
+                        .is_some()
+                })
             })
     }
 
@@ -368,6 +375,13 @@ fn covers_type(ptype: PType, row_count: u64, lower: i128, upper: i128) -> bool {
 }
 
 impl AggRequest {
+    pub(crate) fn decimal_sum_fits(input: DecimalDType, output: DecimalDType, rows: u64) -> bool {
+        output
+            .precision()
+            .checked_sub(input.precision())
+            .is_some_and(|extra| rows <= 10u64.saturating_pow(u32::from(extra)))
+    }
+
     /// Can Vortex's integer SUM represent every subset of this many inputs?
     /// Hosts merging states across scans must supply a bound for the entire
     /// merge domain, including all files and repeated occurrences.
