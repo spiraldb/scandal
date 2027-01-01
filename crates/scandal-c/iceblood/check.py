@@ -169,6 +169,20 @@ def check_distinct_text(directory):
         raise AssertionError(f"expected one non-null histogram key: {actual!r}, {counts}")
 
 
+def check_distinct_tuples(directory):
+    # The same user occurs in two groups. NULL must survive as a key even
+    # in a group where COUNT(DISTINCT uid) has no non-null input.
+    path = pathlib.Path(directory) / "tuples.parquet"
+    rows = "(1, 7), (1, 7), (1, 8), (2, 7), (2, 7), (2, NULL), (3, NULL), (3, NULL)"
+    query(args.native, f"COPY (SELECT * FROM (VALUES {rows}) t(g, uid)) TO '{path}' (FORMAT PARQUET)")
+    for extra, exported in [("", 5), (", COUNT(*)", 8)]:
+        sql = f'SELECT g, COUNT(DISTINCT uid){extra} FROM "{path}" GROUP BY g ORDER BY g'
+        expected = query(args.native, sql)
+        actual, counts = query(args.patched, sql, sql, expected_files=[path.name])
+        if actual != expected or counts["exported_rows"] != exported or counts["weighted_rows"]:
+            raise AssertionError(f"{sql}: {actual!r} != {expected!r}, {counts}")
+
+
 def check_expressions(directory):
     # Exercise equal byte lengths, repeated long values, and Unicode case mappings.
     values = ["", "é", "é", "abc", "x" * 4096, "💡" * 1025, "y" * 4097,
@@ -285,6 +299,7 @@ def check_filtered_files(directory):
 
 with tempfile.TemporaryDirectory() as directory:
     check_distinct_text(directory)
+    check_distinct_tuples(directory)
     check_expressions(directory)
     check_scalar_subqueries(directory)
     check_filtered_files(directory)
