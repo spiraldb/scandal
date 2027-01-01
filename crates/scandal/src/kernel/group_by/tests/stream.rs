@@ -478,3 +478,35 @@ fn hashing_runs_requires_enough_recurring_keys() {
     assert!(matches!(rare, Shape::Runs));
     assert!(matches!(frequent, Shape::RepeatedRuns));
 }
+
+#[test]
+fn distinct_tuple_run_ends_cross_a_bitmap_word() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let rows = (0..70i64)
+        .map(|i| (i / 11, (i / 7) as u8))
+        .collect::<Vec<_>>();
+    let a = PrimitiveArray::from_iter(rows.iter().map(|r| r.0))
+        .into_array()
+        .slice(3..68)?;
+    let b = PrimitiveArray::from_iter(rows.iter().map(|r| r.1))
+        .into_array()
+        .slice(3..68)?;
+    let batch = StructArray::from_fields(&[("a", a.clone()), ("b", b.clone())])?.into_array();
+    let out = adaptive::distinct_runs(&batch, &[a, b], &mut ctx)?
+        .unwrap()
+        .execute::<StructArray>(&mut ctx)?;
+    let mut expected = rows[3..68].to_vec();
+    expected.dedup();
+    assert_eq!(out.len(), expected.len());
+    for (i, (a, b)) in expected.into_iter().enumerate() {
+        assert_eq!(
+            out.unmasked_field(0).execute_scalar(i, &mut ctx)?,
+            Scalar::from(a)
+        );
+        assert_eq!(
+            out.unmasked_field(1).execute_scalar(i, &mut ctx)?,
+            Scalar::from(b)
+        );
+    }
+    Ok(())
+}
