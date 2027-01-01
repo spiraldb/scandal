@@ -4,11 +4,14 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
 use scandal::kernel::register_code_histogram;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::slice::{Slice, SliceReduce, SliceReduceAdaptor};
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::{DType, PType};
+use vortex_array::dtype::{DType, NativePType, PType};
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::ScalarFnVTable;
+use vortex_array::scalar_fn::builtin::cast::{Cast, CastExecuteAdaptor, CastKernel};
 use vortex_array::validity::Validity;
 use vortex_array::vtable::{ArrayVTable, OperationsVTable, ValidityVTable};
 use vortex_array::{
@@ -37,6 +40,9 @@ pub(crate) struct CodePages {
 pub(super) fn register(session: &VortexSession) {
     register_code_histogram(session, Codes.id(), histogram);
     session.kernels().register_execute(Codes);
+    session
+        .kernels()
+        .register_execute_parent_kernel(Cast.id(), Codes, CastExecuteAdaptor(Codes));
     session
         .kernels()
         .register_reduce_parent_rule(Slice, Codes, &SliceReduceAdaptor(Codes));
@@ -74,7 +80,54 @@ fn histogram(array: &ArrayRef, counts: &mut [u64], _: &mut ExecutionCtx) -> Vort
     Ok(true)
 }
 
+impl CastKernel for Codes {
+    fn cast(
+        array: ArrayView<'_, Self>,
+        dtype: &DType,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if array.dtype().nullability() != dtype.nullability() {
+            return Ok(None);
+        }
+        Ok(match dtype {
+            DType::Primitive(PType::U8, _) => CodePages::narrow::<u8>(array, ctx),
+            DType::Primitive(PType::U16, _) => CodePages::narrow::<u16>(array, ctx),
+            _ => None,
+        })
+    }
+}
+
 impl CodePages {
+    fn narrow<T: NativePType + TryFrom<u32>>(
+        array: ArrayView<'_, Codes>,
+        ctx: &mut ExecutionCtx,
+    ) -> Option<ArrayRef> {
+        // Leave malformed streams and overflow to the ordinary decode and cast
+        // so that errors have the same precedence across pages.
+        let mut out = ctx.allocator().with_capacity::<T>(0);
+        for page in &array.data().pages {
+            if !page.validity.is_all_present() || page.rows != (0..page.validity.logical_len()) {
+                return None;
+            }
+            SelectedCodes::new(&page.bytes, page.rows.len())
+                .ok()?
+                .repeated(|value, n| {
+                    let code = T::try_from(value).ok()?;
+                    if out.is_empty() {
+                        out.reserve(array.len());
+                    }
+                    out.push_n(code, n);
+                    Some(())
+                })?;
+        }
+        let validity = if array.dtype().is_nullable() {
+            Validity::AllValid
+        } else {
+            Validity::NonNullable
+        };
+        Some(PrimitiveArray::new(out.freeze(), validity).into_array())
+    }
+
     pub(crate) fn array(
         pages: Vec<PageValues>,
         dtype: &DType,
@@ -296,7 +349,6 @@ mod tests {
     use crate::pages::vortex_page::initialize_session;
     use bytes::Bytes;
     use scandal::session::new_scan_session;
-    use vortex_array::arrays::PrimitiveArray;
     use vortex_array::dtype::Nullability;
     use vortex_buffer::BitBuffer;
 

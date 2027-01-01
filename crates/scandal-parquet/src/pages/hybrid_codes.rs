@@ -114,6 +114,24 @@ impl<'a> SelectedCodes<'a> {
         })
     }
 
+    /// Stop at the first packed run or value the destination cannot represent.
+    pub(super) fn repeated(mut self, mut emit: impl FnMut(u32, usize) -> Option<()>) -> Option<()> {
+        if self.width == 0 {
+            return emit(0, self.count);
+        }
+        let mut remaining = self.count;
+        while remaining > 0 {
+            let (run, n) =
+                HybridRleDecoder::read_run(&mut self.input, self.width, remaining).ok()?;
+            let Run::Repeated(value) = run else {
+                return None;
+            };
+            emit(value, n)?;
+            remaining -= n;
+        }
+        Some(())
+    }
+
     /// Count a contiguous range in physical (non-null) coordinates.
     /// The cursor skips whole runs and touches only intersecting packed blocks.
     pub(super) fn histogram(mut self, rows: Range<usize>, counts: &mut [u64]) -> VortexResult<()> {
