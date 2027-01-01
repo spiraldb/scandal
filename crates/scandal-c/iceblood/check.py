@@ -182,7 +182,8 @@ def check_integer_groups(directory):
     for aggregates, predicate, weight in [
         ("COUNT(*), COUNT(k), SUM(k)", "", 8),
         ("COUNT(*)", "WHERE k <> 0", 5),
-        ("COUNT(*)", "WHERE k <> 0 AND ABS(k) > 3", 0),
+        ("COUNT(*)", "WHERE k <> 0 AND ABS(k) > 3", 3),
+        ("COUNT(*)", "WHERE k <> 0 AND k % 2 = 0", 0),
         ("COUNT(*), COUNT(DISTINCT k)", "", 0),
     ]:
         sql = f'SELECT k, {aggregates} FROM "{path}" {predicate} GROUP BY k ORDER BY k'
