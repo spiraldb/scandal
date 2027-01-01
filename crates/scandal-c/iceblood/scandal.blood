@@ -109,6 +109,9 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     let f: view DataFile = plan.files[i]
     let spec: view ScanSpec = plan.spec
     let files: u64 = if i == 0 && scandal_listing(plan) { plan.files.len() } else { 1 }
+    // Each claimed file is one open unit. On failure give_up retires
+    // the outstanding units, including failures before the handle opens.
+    for _ in 0..files { pool.progress.plan(1, true) }
     let subset: bool = spec.only is .Some(_)
     let remap_places: bool = i != 0
     for k in i..i + files {
@@ -277,12 +280,17 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     if objstore.ScanDAL.sc_workers(h, workers) != 0 { fail bad_table(f.url, "ScanDAL worker setup failed") }
     let scan = ScandalScan { handle: h, totals: totals, count_rows: count_rows, once: once, weighted: weighted,
         remap_places: remap_places, text_order: text_order, distinct: distinct }
-    // Withdraw the handle under the same lock used to acquire a worker reference.
-    defer { lock.with(|mut s: State| { if s.scandal is .Some(active) && active.handle == h { s.scandal = .None } }) }
-    scandal_drain(mut w, shared, lock, plan, pool, i, scan, true)?
+    // Publish failure before closing the handle can signal EOF to peers.
+    scandal_drain(mut w, shared, lock, plan, pool, i, scan, true) catch { e => {
+        give_up(lock, e)
+        lock.with(|mut s: State| { s.scandal = .None })
+        pool.crew.wake_all()
+        return
+    } }
     w.stats.scandal_files += files
-    for _ in 0..files { pool.progress.plan(0, true) }
+    for _ in 0..files { pool.progress.finish(0) }
     let done: bool = lock.with(|mut s: State| -> bool {
+        s.scandal = .None
         s.footers -= files
         s.open -= files
         s.settled.add(i << 32, 1)
@@ -323,7 +331,7 @@ priv fn scandal_drain<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync
     let ceded: Option<u64> = w.sink.borrows(shared)
     if once || weighted { for c in 0..w.batch.tested.len() { w.batch.tested[c] = false } }
     let sent: Option<Vec<u8>> = .None
-    let registered: bool = false
+    let registered: bool = !leader
     let remap: Vec<Vec<u32>> = [[] for _ in 0..spec.columns.len()]
     w.batch.file = i
     let offsets: Vec<u64> = []
@@ -332,16 +340,21 @@ priv fn scandal_drain<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync
     let first_slice: bool = true
     if ceded is .Some(c) { w.tables[c].ceded = w.tables[c].loose }
     loop {
-        if pool.stopped() {
-            objstore.ScanDAL.sc_cancel(h)
-            fail .Cancelled
-        }
-        // An order hint permits pruning, but a full top-K can still improve.
-        if lock.with(|mut s: State| -> bool { s.error is .Some(_) || s.enough }) || (!spec.in_order && spec.order is .None && spec.brief && w.sink.full(shared)) {
+        if pool.stopped() { fail .Cancelled }
+        // A full ordered Top can still improve. Publish an unordered LIMIT
+        // before cancelling so other callers cannot join or start more work.
+        let full: bool = !spec.in_order && spec.order is .None && spec.brief && w.sink.full(shared)
+        if lock.with(|mut s: State| -> bool {
+            if full { s.enough = true }
+            s.error is .Some(_) || s.enough
+        }) {
+            if full { pool.crew.wake_all() }
             objstore.ScanDAL.sc_cancel(h)
             break
         }
-        if leader && first_slice && text_order is .Some(o) {
+        // Only the leader registers the expression. After publication the
+        // shared builder ignores stale bounds from concurrent workers.
+        if !totals && first_slice && text_order is .Some(o) {
             let tighter: bool = if sent is .Some(old) { o.compare(w.bar_text, old) == .Less } else { w.bar is .Some(_) }
             if !registered || tighter {
                 let present: i32 = if w.bar is .Some(_) { 1 } else { 0 }
@@ -367,7 +380,7 @@ priv fn scandal_drain<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync
         }
         if got == -4 {
             let rows: u64 = objstore.ScanDAL.sc_whole(h)
-            if rows == 0 { continue }
+            if rows == 0 { break }
             if rows > std.i64.MAX.to_u64() { fail bad_table(f.url, "invalid ScanDAL partial size") }
             let of: Vec<parquet.Total> = []
             for c in 0..spec.columns.len() {
@@ -387,7 +400,7 @@ priv fn scandal_drain<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync
             }
             w.stats.rows_in += rows
             w.stats.rows_out += rows
-            continue
+            break
         }
         if got < 0 { fail bad_table(f.url, "ScanDAL read or decode failed") }
         if got == 0 { break }

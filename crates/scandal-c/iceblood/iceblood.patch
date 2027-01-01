@@ -80,7 +80,7 @@
 -            let net = Local { parked: [], free: [], coming: 0, asked: 0, slots: pool.cfg.max_conns / pool.callers(), helper: !pool.crew.calls_out(k), file: Vec.new_linear<std.sync.Shared<std.os.Fd>>(), map: Vec.new_linear<std.ReadMap>(), walked: Vec.new_linear<std.sync.Shared<parquet.WalkedMap>>(), meta: Vec.new_linear<std.sync.Shared<parquet.FileMetaData>>(), meta_prep: Vec.new_linear<std.sync.Shared<FilePrep>>(), scan_metas: scan_metas.share(), held: Vec.new_linear<std.ReadMap>(), held_count: held_count.share(), multi_plan: plans.len() > 1 }
 +            let net = Local { scandal_session: session, parked: [], free: [], coming: 0, asked: 0, slots: pool.cfg.max_conns / pool.callers(), helper: !pool.crew.calls_out(k), file: Vec.new_linear<std.sync.Shared<std.os.Fd>>(), map: Vec.new_linear<std.ReadMap>(), walked: Vec.new_linear<std.sync.Shared<parquet.WalkedMap>>(), meta: Vec.new_linear<std.sync.Shared<parquet.FileMetaData>>(), meta_prep: Vec.new_linear<std.sync.Shared<FilePrep>>(), scan_metas: scan_metas.share(), held: Vec.new_linear<std.ReadMap>(), held_count: held_count.share(), multi_plan: plans.len() > 1 }
              io.begin()
-@@ -922,2 +927,19 @@
+@@ -922,2 +927,20 @@
  ) -> Step needs { std.sys.Fs, objstore.Host } {
 +    if plan.files.len() > 0 && plan.files[0].format == .Scandal && !pool.stopped() {
 +        let joined: Option<ScandalScan> = lock.with(|mut s: State| -> Option<ScandalScan> {
@@ -93,6 +93,7 @@
 +            .Some(scan)
 +        })
 +        if joined is .Some(scan) {
++            rouse(mut net, pool.crew)
 +            defer objstore.ScanDAL.sc_close(scan.handle)
 +            try { scandal_drain(mut w, shared, lock, plan, pool, 0, scan, false)? } catch { e => abort_scan(lock, pool.crew, e) }
 +            if lock.with(|mut s: State| -> bool { s.open -= 1; s.open == 0 }) { pool.crew.wake_all() }
@@ -100,7 +101,7 @@
 +        }
 +    }
      if plan.spec.brief && w.sink.full(shared) {
-@@ -1018,3 +1040,7 @@
+@@ -1018,3 +1041,7 @@
          .File(i) => {
 -            try { start_file(mut w, shared, mut io, mut net, lock, plan, pool, i)? } catch { e => abort_scan(lock, pool.crew, e) }
 +            if plan.files[i].format != .Scandal {
@@ -109,7 +110,7 @@
 +                try { scandal_file(mut w, shared, lock, plan, pool, i, net.scandal_session)? } catch { e => abort_scan(lock, pool.crew, e) }
 +            }
          }
-@@ -1180,2 +1206,8 @@
+@@ -1180,2 +1207,8 @@
      if opens {
 +        // Claim the entire listing before another caller can take a file.
 +        if s.next_file == 0 && scandal_listing(plan) {
