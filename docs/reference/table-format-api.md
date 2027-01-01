@@ -166,7 +166,7 @@ file.read((), |plan, _, arrays, session| {
 
 `file.read` returns a cell for one selection. Return `Step::More` to request pages in this file. The next call receives the decoded arrays. Return `Step::Ready` with the result and its weight.
 
-Neither function can capture. Pass options to each function in place of `()`. The store compares both sets of options and both functions. Reuse also requires the same reader, object, revision and span. See [`scandal-lance-table/src/deletes.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-lance-table/src/deletes.rs), [`scandal-delta/src/checkpoint.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-delta/src/checkpoint.rs), and [`scandal-iceberg/src/deletes.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-iceberg/src/deletes.rs).
+Neither function can capture. Pass options to each function in place of `()`. The store compares both sets of options and both functions. Reuse also requires the same object, revision and span. Readers with no state share by type. Other readers share only within one registration. See [`scandal-lance-table/src/deletes.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-lance-table/src/deletes.rs), [`scandal-delta/src/checkpoint.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-delta/src/checkpoint.rs), and [`scandal-iceberg/src/deletes.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-iceberg/src/deletes.rs).
 
 ## Bind schemas, defaults and partitions
 

@@ -2,6 +2,7 @@
 pub use crate::lookup::Lookup;
 pub use crate::operator::scan::Cardinality;
 use crate::scan::LinkEstimate;
+use std::any::{Any, TypeId};
 use std::collections::BTreeSet;
 #[path = "options.rs"]
 mod options;
@@ -18,7 +19,7 @@ use vortex_session::VortexSession;
 use crate::plan::{Cell, Plan, Span, Step};
 
 /// Map one file to a plan. The tail ends at the object length.
-pub trait FileFormat: Debug + Send + Sync + 'static {
+pub trait FileFormat: Debug + Send + Sync + Any {
     fn name(&self) -> &str;
     fn extensions(&self) -> &[&str];
     fn open(&self, tail: Span, session: &VortexSession) -> Cell<Arc<Plan>>;
@@ -49,6 +50,17 @@ pub trait FileFormat: Debug + Send + Sync + 'static {
 // A manifest can count physical positions without opening a dense file.
 #[derive(Debug)]
 struct Checked(Arc<dyn FileFormat>);
+
+impl dyn FileFormat {
+    // The checked wrapper owns a pointer even when its reader carries
+    // no state. Keep the wrapper in the identity as it validates density.
+    pub(crate) fn stateless(&self) -> Option<(TypeId, TypeId)> {
+        let inner = (self as &dyn Any)
+            .downcast_ref::<Checked>()
+            .map_or(self, |checked| checked.0.as_ref());
+        (size_of_val(inner) == 0).then(|| (self.type_id(), inner.type_id()))
+    }
+}
 
 impl FileFormat for Checked {
     fn options(&self) -> &[OptionSpec] {

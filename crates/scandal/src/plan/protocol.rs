@@ -3,7 +3,7 @@ use super::{
     Cell, CellInner, FileFormat, Handles, Need, Plan, Requests, Span, Step, erase, sealed,
 };
 use crate::values::Recipe;
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock};
@@ -13,34 +13,49 @@ use vortex_session::{SessionExt, SessionVar, VortexSession};
 
 // A weak reference pins the address without keeping a reader (and possibly
 // its host) alive in the store. Distinct bound readers never alias.
-struct Reader(std::sync::Weak<dyn FileFormat>);
+#[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Reader {
+    Stateless((TypeId, TypeId)),
+    Bound(BoundReader),
+}
 
 impl Reader {
+    fn new(reader: &Arc<dyn FileFormat>) -> Self {
+        reader.stateless().map_or_else(
+            || Self::Bound(BoundReader(Arc::downgrade(reader))),
+            Self::Stateless,
+        )
+    }
+}
+
+struct BoundReader(std::sync::Weak<dyn FileFormat>);
+
+impl BoundReader {
     fn id(&self) -> *const () {
         self.0.as_ptr().cast()
     }
 }
-impl Hash for Reader {
+impl Hash for BoundReader {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.id().hash(state);
     }
 }
-impl Ord for Reader {
+impl Ord for BoundReader {
     fn cmp(&self, other: &Self) -> Ordering {
         self.id().cmp(&other.id())
     }
 }
-impl PartialOrd for Reader {
+impl PartialOrd for BoundReader {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
-impl PartialEq for Reader {
+impl PartialEq for BoundReader {
     fn eq(&self, other: &Self) -> bool {
         self.id() == other.id()
     }
 }
-impl Eq for Reader {}
+impl Eq for BoundReader {}
 
 #[derive(Debug)]
 struct Protocol(VortexSession);
@@ -97,7 +112,7 @@ impl<I: Send + Sync + 'static> Indexed<I> {
         F: Fn(Cell<Arc<Plan>>, &O, &VortexSession) -> Cell<I> + Send + Sync + 'static,
     {
         const { assert!(size_of::<F>() == 0, "pass captured state as keyed options") }
-        let opts = Arc::new((Reader(Arc::downgrade(&reader)), span.object, options));
+        let opts = Arc::new((Reader::new(&reader), span.object, options));
         let recipe = Recipe::new::<F, I, _>(span.offset..span.offset + u64::from(span.len), &opts);
         let host = host.clone();
         let open: Open<I> = Box::new(move || {
