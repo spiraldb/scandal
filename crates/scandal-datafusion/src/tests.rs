@@ -460,27 +460,6 @@ async fn reduce_exact_physical_filters() -> datafusion::common::Result<()> {
 }
 
 #[tokio::test]
-async fn restore_fetch_guards_the_next_subtree() -> datafusion::common::Result<()> {
-    let dir = TempDir::new()?;
-    let scan = ScandalExec::try_new(export_table(&dir).await, vec![0], vec![], None, 2)?;
-    let mut plan: Arc<dyn ExecutionPlan> =
-        Arc::new(CoalescePartitionsExec::new(Arc::new(scan)).with_fetch(Some(1)));
-    let state = crate::register_rules(SessionStateBuilder::new().with_default_features()).build();
-    for rule in state.physical_optimizers() {
-        if rule.name() == "scandal_restore_fetch" {
-            plan = rule.optimize(plan, &ConfigOptions::default())?;
-        }
-        if rule.name() == "FilterPushdown(Post)" {
-            let guard = plan.downcast_ref::<LocalLimitExec>().unwrap();
-            assert!(guard.input().is::<CoalescePartitionsExec>());
-            assert_eq!(guard.fetch(), 1);
-            return Ok(());
-        }
-    }
-    panic!("missing post pass")
-}
-
-#[tokio::test]
 async fn local_fetch_must_not_become_a_shared_limit_or_widen_an_existing_one()
 -> datafusion::common::Result<()> {
     let dir = TempDir::new()?;
@@ -647,8 +626,7 @@ async fn sources_partition_zones_precede_discovery() {
         std::fs::create_dir(&folder).unwrap();
         std::fs::hard_link(&source, folder.join("part.parquet")).unwrap();
     }
-    let state = crate::register_rules(SessionStateBuilder::new().with_default_features()).build();
-    let ctx = SessionContext::new_with_state(state);
+    let ctx = SessionContext::new();
     let pattern = format!("{}/*/*.parquet", dir.path().display());
     let table = ScandalTable::open_partitioned(
         &ctx.state(),

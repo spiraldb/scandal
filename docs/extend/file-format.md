@@ -412,7 +412,7 @@ impl FileFormat for Tiny {
 }
 ```
 
-Collect readers into a `Formats` registry with `Formats::new().file(Tiny)`, or chain onto `scandal_formats::defaults()` to keep the built-in readers. In DataFusion, call `register_rules` on `SessionStateBuilder` before registering `register_table_functions_with(&ctx, formats)` so ScanDAL's fetch-pushdown guard protects general SQL queries from pushing an outer filter past an inner row limit ([DataFusion](../engines/datafusion.md)). Calling `scandal_tiny(...)` requires a multi-threaded Tokio runtime.
+Collect readers into a `Formats` registry with `Formats::new().file(Tiny)`, or chain onto `scandal_formats::defaults()` to keep the built-in readers. In [DataFusion](../engines/datafusion.md), `register_table_functions_with(&ctx, formats)` makes `scandal_tiny(...)` available in SQL. Calling it requires a multi-threaded Tokio runtime.
 
 In [`sql.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/file-format/src/bin/sql.rs):
 

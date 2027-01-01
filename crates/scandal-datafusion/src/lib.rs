@@ -48,7 +48,6 @@ use vortex_array::memory::MemorySessionExt;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_session::VortexSession;
 
-use crate::rules::fetch::RestoreFetch;
 use crate::rules::{AggregatePushdownRule, ScalarInputs, ScandalUnnestRule};
 
 #[doc(hidden)]
@@ -65,8 +64,8 @@ fn to_df(error: vortex_error::VortexError) -> datafusion::common::DataFusionErro
     datafusion::common::DataFusionError::External(Box::new(error))
 }
 
-/// Install chain rewrites over ScanDAL scans. Direct projections use the
-/// standard DataFusion execution-plan hook even without these rules.
+/// Install chain rewrites over ScanDAL scans. Direct projections and filters,
+/// including runtime filters, use DataFusion's standard hooks.
 pub fn register_rules(builder: SessionStateBuilder) -> SessionStateBuilder {
     register_rules_with_aggregates(builder, true)
 }
@@ -122,7 +121,6 @@ fn physical_rules(mut builder: SessionStateBuilder, enabled: bool) -> SessionSta
                 | "scandal_group_topn"
                 | "scandal_defer_probe"
                 | "scandal_position_join"
-                | "scandal_restore_fetch"
                 | "scandal_aggregate_pushdown"
                 | "scandal_scalar_inputs"
         )
@@ -136,24 +134,11 @@ fn physical_rules(mut builder: SessionStateBuilder, enabled: bool) -> SessionSta
         before,
         Arc::new(ScandalUnnestRule::<ScandalExec>::default()),
     );
-    let guard = || Arc::new(RestoreFetch::with_scan(|p| p.is::<ScandalExec>()));
-    let mut pending = true;
-    for i in (0..rules.len()).rev() {
-        let name = rules[i].name();
-        let guarded = matches!(name, "FilterPushdown" | "FilterPushdown(Post)");
-        let top_n = name == "FilterPushdown(Post)" && pending;
-        // Keep the guard adjacent to the pass it protects.
-        if guarded {
-            rules.insert(i, guard());
-        }
-        if top_n {
-            rules.insert(i, Arc::new(exec::topk::PushTopN::Rows));
-            pending = false;
-        }
-    }
-    if pending {
-        rules.push(Arc::new(exec::topk::PushTopN::Rows));
-    }
+    let before = rules
+        .iter()
+        .rposition(|rule| rule.name() == "FilterPushdown(Post)")
+        .unwrap_or(rules.len());
+    rules.insert(before, Arc::new(exec::topk::PushTopN::Rows));
     builder = builder.with_physical_optimizer_rules(rules);
     if enabled {
         builder = builder.with_physical_optimizer_rule(Arc::new(AggregatePushdownRule::<
