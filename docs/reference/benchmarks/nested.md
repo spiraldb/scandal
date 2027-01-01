@@ -68,4 +68,4 @@ The [list queries](https://github.com/spiraldb/scandal/blob/develop/benchmarks/s
 
 The [additional queries](https://github.com/spiraldb/scandal/blob/develop/benchmarks/sql/nested.sql) use null, empty and unequal lists in N4–N5 and nested GH Archive events in N6–N7. These single-file development workloads are separate from the SF10 measurements.
 
-The SF10 results do not generalize to every list. On the PolarSignals Vortex file, DuckDB U6 is slower through ScanDAL. The file stores the line fields together. Rebuilding the list with nulls in the unrequested fields takes extra work without reducing bytes read. On Parquet, those fields can be skipped. See [Lists and UNNEST](../../internals/lists.md) for how the scan reads selected fields and aligns lists.
+In U6 both adapters pass the requested line field through the two expansions. The PolarSignals Vortex file stores the line fields together, so requesting one field saves no reads. In the Parquet file, the line number is stored separately and the scan can skip the other fields. See [Lists and UNNEST](../../internals/lists.md) for how the scan reads selected fields and aligns lists.
