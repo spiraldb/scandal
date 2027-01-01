@@ -39,8 +39,21 @@ pub(super) fn shape<T: Copy + Ord>(
     sample.sort_unstable();
     let duplicates = sample.windows(2).filter(|p| p[0] == p[1]).count();
     if equal * 2 >= len {
-        // Compare sampled runs with the distinct keys left after hashing.
-        return if adaptive::pays(len - adjacent, len - duplicates, keys, states) {
+        let repeats = duplicates - adjacent;
+        if repeats == 0 {
+            return Shape::Runs;
+        }
+        // Unsorted run partials can be illegal for ordered measures.
+        if states != 0 {
+            return Shape::RepeatedRuns;
+        }
+        // Estimate run starts from neighboring rows. Among sampled runs,
+        // the fraction of matching pairs estimates inverse cardinality.
+        let sampled = len - adjacent;
+        let runs = ((n as u128 * (len - equal) as u128 / len as u128) as usize).max(sampled);
+        let pairs = sampled * (sampled - 1) / 2;
+        let distinct = (pairs / repeats).clamp(len - duplicates, runs);
+        return if adaptive::pays(runs, distinct, keys, states) {
             Shape::RepeatedRuns
         } else {
             Shape::Runs
