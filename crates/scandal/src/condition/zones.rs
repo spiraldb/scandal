@@ -63,7 +63,8 @@ pub struct ZoneColumns {
     /// Complete totals in the accumulator type. Ordinary f64 rounding is allowed.
     /// Use null for approximate statistics, overflow or unavailable totals.
     pub sum: Option<ArrayRef>,
-    /// Whether the stored floating-point sum excludes NaNs.
+    /// A published floating-point sum propagates NaNs by default. Set this
+    /// when it skips them. Omit the sum if the writer's semantics are unknown.
     pub sum_skips_nans: bool,
     pub distinct_count: Option<ArrayRef>,
     /// Estimated non-null domain, for planning only.
@@ -83,7 +84,8 @@ pub struct Zone {
     /// Complete total in the accumulator type. Ordinary f64 rounding is allowed.
     /// Omit approximate statistics and overflowed totals.
     pub sum: Option<Scalar>,
-    /// Whether the stored floating-point sum excludes NaNs.
+    /// A published floating-point sum propagates NaNs by default. Set this
+    /// when it skips them. Omit the sum if the writer's semantics are unknown.
     pub sum_skips_nans: bool,
     pub distinct_count: Option<u64>,
     /// Estimated non-null domain, for planning only.
