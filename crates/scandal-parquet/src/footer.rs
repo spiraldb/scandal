@@ -3,6 +3,8 @@
 mod compact;
 mod groups;
 mod index;
+#[cfg(test)]
+mod tests;
 
 use scandal::condition::ZoneTable;
 use std::any::Any;
