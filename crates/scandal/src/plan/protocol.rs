@@ -44,6 +44,22 @@ impl Eq for Reader {}
 
 #[derive(Debug)]
 struct Protocol(VortexSession);
+impl Protocol {
+    fn session(host: &VortexSession) -> VortexSession {
+        let allocator = host.allocator();
+        if let Some(protocol) = host.get_opt::<Self>()
+            && protocol.0.allocator().ptr_eq(&allocator)
+        {
+            return protocol.0.clone();
+        }
+        // Replacing the allocator affects future opens. Never mutate a
+        // session already in use by a reader.
+        let session = crate::session::new_scan_session().with_allocator(allocator);
+        host.register(Self(session.clone()));
+        session
+    }
+}
+
 impl SessionVar for Protocol {
     fn as_any(&self) -> &dyn Any {
         self
@@ -85,12 +101,7 @@ impl<I: Send + Sync + 'static> Indexed<I> {
         let recipe = Recipe::new::<F, I, _>(span.offset..span.offset + u64::from(span.len), &opts);
         let host = host.clone();
         let open: Open<I> = Box::new(move || {
-            let session = host
-                .get_or_insert_with(|| {
-                    Protocol(crate::session::new_scan_session().with_allocator(host.allocator()))
-                })
-                .0
-                .clone();
+            let session = Protocol::session(&host);
             let file = reader.open(span, &session);
             let index = project(file.clone(), &opts.2, &session);
             Binding {
@@ -152,5 +163,22 @@ impl<I: Send + Sync + 'static> Indexed<I> {
         };
         *indexed = Some(self.object);
         cell
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{default_buffer_pool, new_scan_session};
+
+    #[test]
+    fn changing_allocators_preserves_live_protocol_bindings() {
+        let host = new_scan_session();
+        let first = host.allocator();
+        let live = Protocol::session(&host);
+        let second = default_buffer_pool();
+        let host = host.with_allocator(second.clone());
+        assert!(Protocol::session(&host).allocator().ptr_eq(&second));
+        assert!(live.allocator().ptr_eq(&first));
     }
 }
