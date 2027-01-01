@@ -240,7 +240,7 @@ int main(int argc, char **argv) {
     for (int none = 0; none <= 1; ++none) {
         h = ibsc_open(session, argv[1], strlen(argv[1]));
         assert(h && !ibsc_project(h, (const uint8_t *)"flag", 4, nullable, sizeof(nullable) - 1));
-        assert(!ibsc_measures(h, 0, 0));
+        assert(!ibsc_measures(h, 0, none ? 0 : 6));
         assert(!ibsc_project(h, (const uint8_t *)"SearchPhrase", 12, (const uint8_t *)"skip", 4));
         assert(!ibsc_project(h, (const uint8_t *)"size", 4, projection, sizeof(projection) - 1));
         assert(!ibsc_filter(h, filter, sizeof(filter) - 1));
@@ -252,7 +252,7 @@ int main(int argc, char **argv) {
         assert(n == (none ? 0 : -4) && ibsc_whole(h) == (none ? 0 : survivors));
         for (size_t i = 0; i < 2; ++i) {
             assert(!ibsc_total(h, i, &hi, &lo, &valid_rows, &min, &max));
-            assert(!hi && !lo && !valid_rows);
+            assert(!hi && !lo && !valid_rows && !min && !max);
         }
         assert(!ibsc_total(h, 2, &hi, &lo, &valid_rows, &min, &max));
         assert(!hi && lo == (none ? 0 : flat_bytes + survivors));
@@ -456,10 +456,10 @@ int main(int argc, char **argv) {
 
     // The offer uses the footer count. Declining or skipping the offer
     // preserves the original slices. Acceptance never exports a row.
-    for (int mode = 0; mode < 3; ++mode) {
+    for (int mode = 0; mode < 4; ++mode) {
         h = ibsc_open(session, argv[1], strlen(argv[1]));
         assert(h && !ibsc_project(h, (const uint8_t *)"UserID", 6, NULL, 0));
-        if (mode == 2) assert(!ibsc_measures(h, 0, 7));
+        if (mode >= 2) assert(!ibsc_measures(h, 0, mode == 2 ? 7 : 6));
         if (mode) assert(!ibsc_request(h, 0));
         __int128 actual = 0;
         int offers = 0;
@@ -467,21 +467,21 @@ int main(int argc, char **argv) {
             if (n == -2) continue;
             if (n == -3) {
                 assert(ibsc_whole(h) == rows && !offers++);
-                assert(!ibsc_answer(h, mode == 2));
+                assert(!ibsc_answer(h, mode >= 2));
             } else if (n == -4) {
                 int64_t high;
                 uint64_t low, valid;
-                assert(mode == 2 && !ibsc_total(h, 0, &high, &low, &valid, &min, &max) && valid == rows);
+                assert(mode >= 2 && !ibsc_total(h, 0, &high, &low, &valid, &min, &max) && valid == rows);
                 assert(min == smallest && max == largest);
                 actual += (__int128)high * ((__int128)1 << 64) + low;
             } else {
-                assert(mode != 2 && n > 0 && !ibsc_ints(h, 0, values, 127));
+                assert(mode < 2 && n > 0 && !ibsc_ints(h, 0, values, 127));
                 for (int64_t i = 0; i < n; ++i) actual += values[i];
             }
         }
         ibsc_stats(h, stats, 4);
-        assert(offers == (mode != 0) && actual == expected);
-        assert(stats[3] == (mode == 2 ? 0 : rows));
+        assert(offers == (mode != 0) && actual == (mode == 3 ? 0 : expected));
+        assert(stats[3] == (mode >= 2 ? 0 : rows));
         assert(h->total_rows + stats[3] == rows);
         ibsc_close(h);
     }
