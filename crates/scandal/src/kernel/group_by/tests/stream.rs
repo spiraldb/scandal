@@ -924,3 +924,51 @@ fn dictionary_tuple_runs_preserve_aliases_and_validate_codes() -> VortexResult<(
     }
     Ok(())
 }
+
+#[test]
+fn nullable_run_codes_are_checked_before_gathering_strings() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let entries = VarBinViewArray::from_iter_str(std::iter::repeat_n("label", 128)).into_array();
+    let slice = entries
+        .slice(0..1)?
+        .execute::<VarBinViewArray>(&mut ctx)?
+        .into_array();
+    for values in [entries, slice] {
+        for code in [-1, values.len() as i32, 0] {
+            // Two runs. The first has arbitrary payloads under nulls, while
+            // the second has a live code that must be checked before take.
+            let raw = Buffer::from_iter((0..64).map(|i| if i < 32 { -1 } else { code }));
+            let valid = BoolArray::from_iter((0..64).map(|i| i >= 32));
+            let codes = PrimitiveArray::new(raw, Validity::Array(valid.into_array()));
+            let key = DictArray::try_new(codes.into_array(), values.clone())?.into_array();
+            let batch = StructArray::from_fields(&[("x", key.clone())])?.into_array();
+            let result = adaptive::runs(
+                &batch,
+                &mut [key.clone()],
+                &[AggRequest::row_count()],
+                &mut GroupScratch::default(),
+                &mut ctx,
+            );
+            if code != 0 {
+                assert!(result.is_err());
+                continue;
+            }
+            let out = result?.unwrap().execute::<StructArray>(&mut ctx)?;
+            assert_eq!(out.len(), 2);
+            let labels = out.unmasked_field(0);
+            assert_eq!(labels.dtype(), key.dtype());
+            assert!(labels.execute_scalar(0, &mut ctx)?.is_null());
+            assert_eq!(
+                labels.execute_scalar(1, &mut ctx)?,
+                key.execute_scalar(32, &mut ctx)?
+            );
+            for i in 0..2 {
+                assert_eq!(
+                    out.unmasked_field(1).execute_scalar(i, &mut ctx)?,
+                    Scalar::from(32u64)
+                );
+            }
+        }
+    }
+    Ok(())
+}
