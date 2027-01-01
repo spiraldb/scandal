@@ -107,8 +107,16 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
 {
     let f: view DataFile = plan.files[i]
     let spec: view ScanSpec = plan.spec
-    for k in i..plan.files.len() {
+    let files: u64 = if i == 0 && scandal_listing(plan) { plan.files.len() } else { 1 }
+    let subset: bool = spec.only is .Some(_)
+    let remap_places: bool = i != 0
+    for k in i..i + files {
         let f: view DataFile = plan.files[k]
+        subset = subset || f.keep.len() > 0
+        remap_places = remap_places || f.number is .Some(_)
+        if spec.place is .Some(_) && (f.number ?? k) > (std.i64.MAX.to_u64() >> ROW_BITS) {
+            fail unsupported(f.url, "ScanDAL file number exceeds signed row position")
+        }
         if f.format != .Scandal { fail unsupported(f.url, "ScanDAL mixed formats") }
         if f.beside != 0 { fail unsupported(f.url, "ScanDAL: f.beside") }
         if f.same.any(|v: bool| -> bool { v }) { fail unsupported(f.url, "ScanDAL: f.same") }
@@ -130,25 +138,26 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     if spec.emit_ordered { fail unsupported(f.url, "ScanDAL: spec.emit_ordered") }
     if spec.only_groups is .Some(_) { fail unsupported(f.url, "ScanDAL: spec.only_groups") }
     if spec.parted is .Some(_) { fail unsupported(f.url, "ScanDAL: spec.parted") }
-    let files: u64 = if i == 0 && scandal_listing(plan) { plan.files.len() } else { 1 }
     let h: u64 = if files > 1 { objstore.ScanDAL.sc_listing(session, pool.cfg.max_conns) } else {
         objstore.ScanDAL.sc_open(session, if plan.src[i].local { plan.src[i].at } else { objstore.plain_url(f.url) })
     }
     if h == 0 { fail bad_table(f.url, "ScanDAL open failed") }
     defer objstore.ScanDAL.sc_close(h)
     if files > 1 {
-        for k in 0..files {
+        for k in i..i + files {
             let file: view DataFile = plan.files[k]
             if objstore.ScanDAL.sc_add(h, if plan.src[k].local { plan.src[k].at } else { objstore.plain_url(file.url) }) != 0 { fail bad_table(file.url, "ScanDAL listing add failed") }
         }
         if objstore.ScanDAL.sc_finish(h) != 0 { fail bad_table(f.url, "ScanDAL listing open failed") }
     }
     // kept_files resolves the URL and preserves the first scan's file number.
-    let subset: bool = spec.only is .Some(_) || f.keep.len() > 0
     if subset {
         let rows: Vec<u64> = []
         for k in 0..files {
-            for row in plan.files[k].keep { rows.push(place_of(k, row).to_u64()) }
+            for row in plan.files[i + k].keep {
+                if row >= ROWS_IN_PLACE.to_u64() { fail bad_table(f.url, "ScanDAL row exceeds file position") }
+                rows.push(place_of(k, row).to_u64())
+            }
         }
         if objstore.ScanDAL.sc_only(h, rows) != 0 { fail bad_table(f.url, "ScanDAL row selection failed") }
     }
@@ -345,10 +354,10 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
             if spec.columns[c].kind == .Int {
                 if objstore.ScanDAL.sc_ints(h, c, mut w.batch.ints[c].slice_mut(0, parquet.BATCH)) != 0 { fail unsupported(f.url, "ScanDAL expected integer") }
                 if spec.place == .Some(c) {
-                    if subset {
+                    if remap_places {
                         for j in 0..n {
                             let (k, row) = split_place(w.batch.ints[c][j])
-                            w.batch.ints[c][j] = place_of(plan.files[k].number ?? k, row)
+                            w.batch.ints[c][j] = place_of(plan.files[i + k].number ?? (i + k), row)
                         }
                     }
                 }
