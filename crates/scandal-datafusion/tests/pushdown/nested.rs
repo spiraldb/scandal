@@ -127,9 +127,9 @@ async fn repeated_projection_skips_unobserved_line_fields() {
             (
                 Arc::new(Field::new("label", DataType::Utf8, false)),
                 Arc::new(StringArray::from(vec![
-                    "a".repeat(4096),
-                    "b".repeat(4096),
-                    "c".repeat(4096),
+                    "a".repeat(131072),
+                    "b".repeat(131072),
+                    "c".repeat(131072),
                 ])) as ArrayRef,
             ),
         ],
@@ -194,27 +194,47 @@ async fn repeated_projection_skips_unobserved_line_fields() {
 async fn residual_filter_reuses_the_projected_reduction() {
     let dir = TempDir::new().unwrap();
     let (paths, batches) = write_probe_files(&dir, 1, 32);
-    let state = register_rules(SessionStateBuilder::new().with_default_features());
+    let mut config = SessionConfig::new().with_target_partitions(1);
+    config.options_mut().sql_parser.dialect = datafusion::common::config::Dialect::DuckDB;
+    let state = register_rules(
+        SessionStateBuilder::new()
+            .with_config(config)
+            .with_default_features(),
+    );
     let ctx = SessionContext::new_with_state(state.build());
     ctx.register_batch("reference", batches[0].clone()).unwrap();
     let table = ScandalTable::open(paths, scandal_formats::defaults())
         .await
         .unwrap();
     ctx.register_table("t", Arc::new(table)).unwrap();
-    let sql = "SELECT * FROM (SELECT list_sum(xs) / 2 AS rate, k FROM t)
-               WHERE rate < 1 OR rate > 2 ORDER BY k, rate";
-    let plan = ctx
-        .sql(sql)
-        .await
-        .unwrap()
-        .create_physical_plan()
-        .await
-        .unwrap();
-    let text = displayable(plan.as_ref()).indent(false).to_string();
-    assert!(
-        text.contains("FilterExec: rate@0") && text.matches("rate@0").count() >= 2,
-        "{text}"
-    );
+    for sql in [
+        "SELECT * FROM (SELECT list_sum(xs) / 2 AS rate, k FROM t)
+         WHERE rate < 1 OR rate > 2 ORDER BY k, rate",
+        "SELECT * FROM (SELECT 1.0 - CAST(list_sum(xs) AS DOUBLE)
+           / (2 * list_sum(list_transform(xs, lambda g: g IS NOT NULL))) AS rate, k, xs FROM t)
+         WHERE rate > 0.9 OR rate < 0.1 ORDER BY k, rate, xs",
+    ] {
+        let plan = ctx
+            .sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let text = displayable(plan.as_ref()).indent(false).to_string();
+        let filter = text
+            .lines()
+            .find(|line| line.contains("FilterExec:"))
+            .unwrap();
+        assert_eq!(filter.matches("rate@0").count(), 2, "{text}");
+        assert_eq!(
+            run_formatted(&ctx, sql).await,
+            run_formatted(&ctx, &sql.replace("FROM t", "FROM reference")).await
+        );
+    }
+    // The second comparison still needs an input absent from the select list.
+    let sql = "SELECT rate, k FROM (SELECT list_sum(xs) / 2 AS rate, k, x FROM t)
+               WHERE rate < 1 OR rate > x ORDER BY k, rate";
     assert_eq!(
         run_formatted(&ctx, sql).await,
         run_formatted(&ctx, &sql.replace("FROM t", "FROM reference")).await

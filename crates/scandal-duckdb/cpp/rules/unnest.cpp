@@ -209,11 +209,11 @@ public:
                 fn.GetChildren()[0]->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
                 const auto &col_ref = fn.GetChildren()[0]->Cast<BoundColumnRefExpression>();
                 if (col_ref.Depth() == 0 && col_ref.Binding() == target_) {
-                    if (std::find(subfields_.begin(), subfields_.end(), index) == subfields_.end()) {
+                    auto it = std::find(subfields_.begin(), subfields_.end(), index);
+                    if (it == subfields_.end()) {
                         subfields_.push_back(index);
                         extracts.push_back(&expr);
                     } else {
-                        auto it = std::find(subfields_.begin(), subfields_.end(), index);
                         extracts[it - subfields_.begin()] = nullptr;
                     }
                     return;

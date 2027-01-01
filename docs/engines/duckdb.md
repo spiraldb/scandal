@@ -146,6 +146,8 @@ Declines when:
 
 Matches `UNNEST(list_col)` over a scan or view. For one list, ScanDAL evaluates safe element filters and prunes unread struct subfields before expansion. For side-by-side lists, ScanDAL pads shorter lists with nulls before filtering the expanded row ([`unnest.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/rules/unnest.cpp)). Volatile or throwing filters stay in DuckDB.
 
+When one expansion produces a list of structs for a second `UNNEST`, DuckDB performs the second expansion. If only named fields of its elements are used, ScanDAL can skip the other fields while reading the first list. Selecting the whole element keeps all fields.
+
 ```sql
 SELECT customer, item.sku
 FROM (SELECT customer, status, UNNEST(items) AS item FROM scandal_parquet('orders/*.parquet'))
@@ -232,6 +234,8 @@ Declines when:
 ### Projections
 
 Matches computed `SELECT` expressions directly above a scan ([`project.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/rules/project.cpp)), avoiding intermediate exports and evaluating expressions directly on encoded columns such as dictionaries ([Decoding](../internals/decoding.md)). DuckDB also pushes `strlen`, list `len` or `array_length`, widening integer casts, and struct fields per column even when other expressions stay in DuckDB.
+
+A filter that remains in DuckDB can reuse a computed output by name. The rewrite requires a deterministic expression that every branch of the filter evaluates. All filter inputs must be available in the output, and moving the projection must preserve any guards on expressions that can fail.
 
 For variable-length lists of integers up to 64 bits, ScanDAL can return `list_count(v)` or `list_sum(v)` directly. It also sums the results of `list_transform(v, lambda x: x IS NOT NULL)` and comparisons of the form `x = 2` with an integer literal. An empty list has count zero and sum null. On a nonempty list of only nulls, the first predicate sums to zero and the comparison sums to null. DuckDB receives `BIGINT` counts and `HUGEINT` sums, so a surrounding division, cast or aggregate can keep its original semantics.
 

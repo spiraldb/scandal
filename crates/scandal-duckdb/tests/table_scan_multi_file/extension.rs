@@ -1251,7 +1251,9 @@ fn nested_field_demand_and_shared_filter_outputs() -> VortexResult<()> {
     assert_same(
         &conn,
         &scan,
-        "SELECT i, (i-1)::VARCHAR::INTEGER FROM {t} WHERE i=1 OR (i-1)::VARCHAR::INTEGER > 1 ORDER BY i",
+        "SELECT i, CAST(CASE WHEN i=1 THEN 'bad' ELSE i::VARCHAR END AS INTEGER)
+         FROM {t} WHERE i<>1 AND
+         CAST(CASE WHEN i=1 THEN 'bad' ELSE i::VARCHAR END AS INTEGER) > 1 ORDER BY i",
     )?;
     Ok(())
 }

@@ -462,8 +462,8 @@ impl DisplayAs for ScandalExec {
             }
             write!(
                 f,
-                "), element_filter={:?}, post_filter={:?}",
-                spec.element_filter, spec.post_filter
+                "), element_filter={:?}, post_filter={:?}, output={}",
+                spec.element_filter, spec.post_filter, spec.projection
             )?;
         }
         if !self.filters.is_empty() {

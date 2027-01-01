@@ -174,6 +174,8 @@ Declines when:
 
 Matches a depth-1 `UNNEST` of one or more lists (`List`, `LargeList`, `ListView`, `LargeListView`, or `FixedSizeList`) over `ScandalExec`, with surrounding projections and filters ([`rules/unnest/mod.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/rules/unnest/mod.rs)). For a single list, when `UNNEST` drops null lists, ScanDAL can apply element filters that cannot fail before decoding columns needed only for output. For side-by-side lists, ScanDAL pads each shorter list with nulls before applying element filters. Unpushed conditions above `UNNEST`, including runtime filters, stay in `FilterExec`.
 
+When one expansion produces a list of structs for a second `UNNEST`, DataFusion performs the second expansion. If only named fields of its elements are used, ScanDAL can skip the other fields while reading the first list. Selecting the whole element keeps all fields.
+
 ```sql
 SELECT customer, tag
 FROM (SELECT customer, UNNEST(tags) AS tag FROM orders)
@@ -252,6 +254,8 @@ Declines when:
 
 Matches ungrouped and grouped `COUNT`, `MIN`, `MAX`, `SUM`, and `AVG` (with `FILTER` and `DISTINCT`), plus `SELECT DISTINCT`, over `ScandalExec` through optional projections, fully pushed filters, and unfiltered limits ([`rules/aggregate/mod.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/rules/aggregate/mod.rs)). Where file or row-group metadata suffices, the scan answers without reading data pages. With a single dictionary key, it can group by code before export. DataFusion keeps a final merge for grouped results, multi-partition partials, `Decimal` `AVG`, and `DISTINCT` ([Aggregates and UNNEST](../internals/aggregates.md)).
 
+For an ungrouped `COUNT(DISTINCT expr)` over an `Int64` expression, including a nested field, ScanDAL can pass lists of distinct non-null keys directly to DataFusion's final merge. Ordinary counts can travel alongside those lists. This requires a plan that delivers partial states to the final aggregate without an intervening operator that needs individual keys.
+
 ```sql
 SELECT status, COUNT(*), SUM(amount) FROM orders GROUP BY status;
 ```
@@ -278,6 +282,8 @@ Declines when:
 ### `ScalarInputs`
 
 Matches a projection or a partial/single aggregate directly above `ScandalExec` with computed keys or arguments ([`rules/projection.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/rules/projection.rs)). When `AggregatePushdownRule` declines a query such as a custom UDAF, `ScalarInputs` can still move computed arguments into `emit=project(...)`.
+
+A filter that remains in DataFusion can reuse a computed output by name. The rewrite requires a deterministic expression that every branch of the filter evaluates. All filter inputs must be available in the output, and moving the projection must preserve any guards on expressions that can fail.
 
 When DataFusion casts a variable-length integer list to a list of doubles for `list_sum`, ScanDAL converts each element while adding it. It also recognizes sums of `list_transform` over the element's `IS NOT NULL` test or equality with an integer literal. Look for `scandal.list_reduce` in the scan expression. The sum skips nulls and returns null when there are no summands.
 
