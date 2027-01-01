@@ -44,7 +44,7 @@ pub(super) fn decode(
                 let offset = bytes.len() - input.0.len();
                 input.skip(LIST)?;
                 let range = offset..bytes.len() - input.0.len();
-                let descriptor = intern.parse(&bytes[range.clone()], |list| {
+                let descriptor = intern.parse(&bytes[range], |list| {
                     #[cfg(test)]
                     SCHEMAS.set(SCHEMAS.get() + 1);
                     // parquet-rs expects the field header of FileMetaData.schema

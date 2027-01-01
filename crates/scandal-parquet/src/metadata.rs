@@ -191,14 +191,10 @@ impl ParquetSchemaMap {
             );
         }
 
-        let plain = arrow_schema.fields().iter().all(|field| {
-            field.extension_type_name().is_none()
-                && !field.data_type().is_nested()
-                && !matches!(
-                    field.data_type(),
-                    DataType::Dictionary(..) | DataType::RunEndEncoded(..)
-                )
-        });
+        let plain = arrow_schema
+            .flattened_fields()
+            .iter()
+            .all(|field| field.extension_type_name().is_none());
         Ok(Self {
             signed_decimal_bytes: Self::writer_compares_signed_bytes(metadata),
             parquet_schema: metadata.file_metadata().schema_descr_ptr(),

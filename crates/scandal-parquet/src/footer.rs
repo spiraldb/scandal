@@ -55,7 +55,10 @@ pub(crate) struct Parsed {
 
 // Borrow only from an indexed footer still held by the engine.
 #[derive(Debug, Default)]
-struct Peer(ArcSwapWeak<Parsed>);
+struct Peer {
+    footer: ArcSwapWeak<Parsed>,
+    statistics: OnceLock<VortexSession>,
+}
 
 impl SessionVar for Peer {
     fn as_any(&self) -> &dyn Any {
@@ -68,7 +71,7 @@ impl SessionVar for Peer {
 
 impl Peer {
     fn borrow(&self) -> Option<Arc<Parsed>> {
-        self.0.load().upgrade()
+        self.footer.load().upgrade()
     }
 
     fn bind<'a>(&self, parsed: &'a Arc<Parsed>) -> VortexResult<&'a ParquetSchemaMap> {
@@ -96,7 +99,7 @@ impl Peer {
                 .borrow()
                 .is_some_and(|p| Arc::ptr_eq(p.schema().arrow_schema(), schema.arrow_schema()))
         {
-            self.0.store(Arc::downgrade(parsed));
+            self.footer.store(Arc::downgrade(parsed));
         }
         Ok(schema)
     }
@@ -173,7 +176,16 @@ impl Footer {
             parsed: Arc::clone(&self.parsed),
             dtype: self.dtype.clone(),
             schema: self.schema.clone(),
-            session: VortexSession::empty().with_allocator(self.session.allocator()),
+            session: self
+                .session
+                .get::<Peer>()
+                .statistics
+                .get_or_init(|| {
+                    let session = VortexSession::empty().with_allocator(self.session.allocator());
+                    scandal::session::register_scan_plugins(&session);
+                    session
+                })
+                .clone(),
         })
     }
 
