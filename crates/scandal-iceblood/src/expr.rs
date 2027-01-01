@@ -199,12 +199,8 @@ fn range(
         DType::Primitive(PType::I32, _) => (i32::MIN as i64, i32::MAX as i64, 1),
         DType::Primitive(PType::I64, _) => (i64::MIN, i64::MAX, 1),
         DType::Extension(ext) if ext.is::<Timestamp>() => {
-            let scale = match ext.metadata_opt::<Timestamp>().map(|ts| ts.unit) {
-                Some(TimeUnit::Seconds) => 1_000_000,
-                Some(TimeUnit::Milliseconds) => 1_000,
-                Some(TimeUnit::Microseconds) => 1,
-                _ => vortex_bail!("unsupported timestamp unit"),
-            };
+            let scale = crate::schema::timestamp_scale(dtype)
+                .ok_or_else(|| vortex_err!("unsupported timestamp {dtype}"))?;
             (i64::MIN, i64::MAX, scale)
         }
         _ => vortex_bail!("unsupported range type {dtype}"),

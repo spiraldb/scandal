@@ -411,3 +411,34 @@ fn private_text_slices_and_whole_dictionary_match_packed_export() {
         }
     }
 }
+
+#[test]
+fn temporal_constants_preserve_nulls_and_reject_zoned_wall_times() {
+    let session = scandal::session::new_scan_session();
+    let mut ctx = session.create_execution_ctx();
+    let timestamp = |unit, tz| {
+        Scalar::extension::<Timestamp>(TimestampOptions { unit, tz }, Scalar::from(-7i64))
+    };
+    for (unit, expected) in [
+        (TimeUnit::Seconds, -7_000_000),
+        (TimeUnit::Milliseconds, -7_000),
+        (TimeUnit::Microseconds, -7),
+    ] {
+        let value = timestamp(unit, None);
+        let nulls = ConstantArray::new(Scalar::null(value.dtype().as_nullable()), 65).into_array();
+        let Values::Nullable(data, valid) = Values::export::<true>(nulls, true, &mut ctx).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(data.len(), 65);
+        assert_eq!(valid.as_slice(), &[0, 0]);
+        let input = ConstantArray::new(value, 2).into_array();
+        let Values::Int(data) = Values::export::<true>(input, true, &mut ctx).unwrap() else {
+            panic!()
+        };
+        assert_eq!(data.as_slice(), &[expected; 2]);
+    }
+    let zoned = timestamp(TimeUnit::Microseconds, Some("UTC".into()));
+    let input = ConstantArray::new(zoned, 1).into_array();
+    assert!(Values::export::<true>(input, true, &mut ctx).is_err());
+}

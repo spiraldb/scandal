@@ -36,15 +36,25 @@ extern "C" fn ibq_field(
             DType::Extension(ext) if ext.metadata_opt::<Date>() == Some(&TimeUnit::Days) => 6,
             DType::Bool(_) => 7,
             DType::Primitive(PType::F32, _) => 8,
-            DType::Extension(ext)
-                if matches!(
-                    ext.metadata_opt::<Timestamp>().map(|ts| ts.unit),
-                    Some(TimeUnit::Seconds | TimeUnit::Milliseconds | TimeUnit::Microseconds)
-                ) =>
-            {
-                9
-            }
+            _ if timestamp_scale(&dtype).is_some() => 9,
             _ => -1,
         })
     })
+}
+
+// Iceblood's Timestamp is a naive wall time in microseconds.
+pub(super) fn timestamp_scale(dtype: &DType) -> Option<i64> {
+    let DType::Extension(ext) = dtype else {
+        return None;
+    };
+    let ts = ext.metadata_opt::<Timestamp>()?;
+    if ts.tz.is_some() {
+        return None;
+    }
+    match ts.unit {
+        TimeUnit::Seconds => Some(1_000_000),
+        TimeUnit::Milliseconds => Some(1_000),
+        TimeUnit::Microseconds => Some(1),
+        _ => None,
+    }
 }

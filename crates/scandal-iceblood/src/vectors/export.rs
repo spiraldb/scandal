@@ -85,12 +85,8 @@ impl Values {
             DType::Primitive(..) => 1,
             DType::Extension(ext) if ext.metadata_opt::<Date>() == Some(&TimeUnit::Days) => 1,
             DType::Extension(ext) if ext.is::<Timestamp>() => {
-                match ext.metadata_opt::<Timestamp>().map(|ts| ts.unit) {
-                    Some(TimeUnit::Seconds) => 1_000_000,
-                    Some(TimeUnit::Milliseconds) => 1_000,
-                    Some(TimeUnit::Microseconds) => 1,
-                    _ => vortex_bail!("unsupported timestamp unit"),
-                }
+                crate::schema::timestamp_scale(array.dtype())
+                    .ok_or_else(|| vortex_err!("unsupported timestamp {}", array.dtype()))?
             }
             other => vortex_bail!("unsupported type {other}"),
         };
@@ -104,6 +100,15 @@ impl Values {
         } else {
             array
         };
+        if let Some(constant) = storage.as_opt::<Constant>()
+            && matches!(storage.dtype(), DType::Extension(_))
+            && constant.scalar().value().is_none()
+        {
+            return Ok(Self::Nullable(
+                Buffer::full_in(0, storage.len(), ctx.allocator().clone()),
+                Buffer::full_in(0, storage.len().div_ceil(64), ctx.allocator().clone()),
+            ));
+        }
         if let Some(constant) = storage.as_opt::<Constant>()
             && matches!(storage.dtype(), DType::Primitive(PType::U64, _))
         {
