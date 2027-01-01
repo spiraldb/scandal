@@ -185,6 +185,7 @@ fn range(
     excluded: Option<i64>,
 ) -> VortexResult<Expression> {
     let (min, max, scale) = match dtype {
+        DType::Bool(_) => (0, 1, 1),
         DType::Primitive(PType::I8, _) => (i8::MIN as i64, i8::MAX as i64, 1),
         DType::Primitive(PType::I16, _) => (i16::MIN as i64, i16::MAX as i64, 1),
         DType::Primitive(PType::I32, _) => (i32::MIN as i64, i32::MAX as i64, 1),
@@ -208,6 +209,7 @@ fn range(
         return Ok(lit(false));
     }
     let value = |x: i64| match dtype {
+        DType::Bool(_) => Ok(lit(x != 0)),
         DType::Extension(ext) => Ok(lit(Scalar::extension_ref(
             ext.clone(),
             Scalar::from(x).cast(ext.storage_dtype())?,
