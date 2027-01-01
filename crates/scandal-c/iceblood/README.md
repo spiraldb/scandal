@@ -12,7 +12,9 @@ The matcher projects integer and Boolean results over flat columns. It handles c
 
 Iceblood can accept a per-file total for an ungrouped `COUNT(*)` when ScanDAL enforces every filter exactly and the sink needs only the row count. ScanDAL reads filter columns such as `RegionID` in `WHERE RegionID <> 0` without exporting them. Joins, residual checks, scan limits, row selections and deletes rule out this path. Eligible unfiltered scans also support column counts and integer sums such as `SUM(STRLEN(s))`.
 
-For a single integer or text key, ScanDAL can emit each partial group with its row count as a weight. Iceblood accepts weights when it can merge the groups without checking individual rows. For example, ScanDAL applies `WHERE k <> 0` before grouping by integer `k`. Iceblood uses the weights for `COUNT(*)`, `COUNT(k)` and `SUM(k)`. Without the filter, the NULL group contributes to `COUNT(*)` alone. The trace reports qualifying rows in `weighted_rows` and partial keys in `rows`.
+For direct integer and text grouping keys, Iceblood’s weighted sink accepts partial groups when it can merge them without checking individual rows. ScanDAL groups the complete projected tuple and appends its row count as a weight. For `SELECT UserID, SearchPhrase, COUNT(*) FROM hits GROUP BY UserID, SearchPhrase`, Iceblood adds the weights for each pair across batches and files. Shared scans, residual filters and distinct aggregate states rule out weighted tuple delivery.
+
+ScanDAL applies `WHERE k <> 0` before grouping by integer `k`. Iceblood uses the weights for `COUNT(*)`, `COUNT(k)` and `SUM(k)`. Without the filter, the NULL group contributes to `COUNT(*)` alone. The trace reports qualifying rows in `weighted_rows` and partial keys in `rows`.
 
 For a single text key, Iceblood can also use partial key counts when it needs only the keys. In a direct `COUNT(DISTINCT s)` with no grouping keys or remaining pipeline steps, Iceblood ignores the weights and merges keys across batches and files. NULL contributes nothing and the empty string counts once. Adding `WHERE s <> ''` excludes both before ScanDAL emits keys.
 

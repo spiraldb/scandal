@@ -193,6 +193,27 @@ def check_integer_groups(directory):
             raise AssertionError(f"{sql}: {actual!r} != {expected!r}, {counts}")
 
 
+def check_weighted_tuples(directory):
+    # Repeat keys across files and distinguish NULL text from the empty string.
+    names = ["weighted_0.parquet", "weighted_1.parquet"]
+    rows = "(1, 'a'), (1, 'a'), (2, 'a'), (1, ''), (1, NULL), (NULL, 'a'), (NULL, NULL)"
+    for name in names:
+        path = pathlib.Path(directory) / name
+        query(args.native, f"COPY (SELECT * FROM (VALUES {rows}) t(k, s)) TO '{path}' (FORMAT PARQUET)")
+    for extra, predicate, weight in [
+        ("", "", 14),
+        (", COUNT(k), COUNT(s), SUM(k)", "", 14),
+        (", COUNT(DISTINCT s)", "", 0),
+        ("", "WHERE k % 2 = 1", 0),
+    ]:
+        sql = (f'SELECT k, s, COUNT(*){extra} FROM "{directory}/weighted_*.parquet" '
+               f'{predicate} GROUP BY k, s ORDER BY k, s')
+        expected = query(args.native, sql)
+        actual, counts = query(args.patched, sql, sql, expected_files=names)
+        if actual != expected or counts["weighted_rows"] != weight or counts["distinct_rows"] is not None:
+            raise AssertionError(f"{sql}: {actual!r} != {expected!r}, {counts}")
+
+
 def check_distinct_tuples(directory):
     # The same user occurs in two groups. NULL must survive as a key even
     # in a group where COUNT(DISTINCT uid) has no non-null input.
@@ -331,6 +352,7 @@ def check_filtered_files(directory):
 with tempfile.TemporaryDirectory() as directory:
     check_distinct_text(directory)
     check_integer_groups(directory)
+    check_weighted_tuples(directory)
     check_distinct_tuples(directory)
     check_expressions(directory)
     check_scalar_subqueries(directory)
@@ -352,6 +374,8 @@ with tempfile.TemporaryDirectory() as directory:
         actual, counts = query(args.patched, sql, key, total_rows=filtered_count)
         if key in ("C5", "C15", "C33", "C34") and not (counts["weighted_rows"] == input_rows > counts["exported_rows"] > 0):
             raise AssertionError(f"{key}: missing grouped counts: {counts}")
+        if key == "C16" and counts["weighted_rows"] != input_rows:
+            raise AssertionError(f"expected weighted user and phrase pairs: {counts}")
         if key == "C7":
             groups = csv.reader(io.StringIO(expected.decode()))
             next(groups)
