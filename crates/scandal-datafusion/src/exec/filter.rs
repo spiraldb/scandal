@@ -15,10 +15,8 @@ impl ScandalExec {
                 PushedDown::No;
                 result.parent_filters.len()
             ]);
-        // DF56 can forward both ordinary and runtime filters through a
-        // parent's fused fetch. Only the table's own filters are safe then.
-        if !self.fetch_guarded
-            || self.limit.is_some()
+        // A limit shared across partitions is invisible to ExecutionPlan::fetch.
+        if self.limit.is_some()
             || self.skip != 0
             || self.aggregate_rows.is_some()
             || self.top_n.is_some()

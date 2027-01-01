@@ -309,19 +309,19 @@ async fn work_moves_into_the_scan() {
         (
             "SELECT b FROM t WHERE a > 5 AND s = 's1' LIMIT 3",
             "[b]",
-            Some(r#"filters=[($.a > 5i64), ($.s = "s1")], limit=3"#),
+            r#"filters=[($.a > 5i64), ($.s = "s1")], limit=3"#,
             None,
         ),
         (
             "SELECT b FROM t WHERE a > 5 AND md5(s) < '8' LIMIT 3",
             "[b, s]",
-            Some("filters=[($.a > 5i64)]"),
+            "filters=[($.a > 5i64)]",
             Some("FilterExec: md5"),
         ),
         (
             "SELECT b FROM t ORDER BY a DESC LIMIT 3",
             "[a, b]",
-            None,
+            "dynamic=[DynamicFilter [ empty ]]",
             Some("TopK(fetch=3)"),
         ),
     ] {
@@ -335,10 +335,9 @@ async fn work_moves_into_the_scan() {
         let text = displayable(plan.as_ref()).indent(false).to_string();
         let scan = text.lines().last().unwrap().trim();
         assert!(scan.starts_with("ScandalExec:"), "{text}");
-        assert!(!scan.contains("dynamic=["), "{text}");
         assert!(scan.contains("partitions=1"), "{text}");
         assert!(scan.contains(&format!("projection={projection}")), "{text}");
-        assert!(predicate.is_none_or(|p| scan.contains(p)), "{text}");
+        assert!(scan.contains(predicate), "{text}");
         assert_eq!(
             above.is_some(),
             text.contains("FilterExec") || text.contains("SortExec"),
@@ -373,6 +372,29 @@ async fn outer_filter_cannot_cross_a_fused_fetch() -> datafusion::common::Result
         );
         assert!(!text.contains("dynamic=["), "{text}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn join_filter_reaches_only_the_unlimited_union_branch() -> datafusion::common::Result<()> {
+    let (_dir, ctx, memory) = contexts(1, 40_000, 1).await;
+    memory
+        .sql("SET datafusion.optimizer.enable_dynamic_filter_pushdown = false")
+        .await?;
+    let sql = "SELECT a FROM (VALUES (30000), (30001)) b(k) JOIN (
+                  (SELECT a FROM t WHERE md5(s) <> '' LIMIT 3)
+                  UNION ALL SELECT a FROM t
+               ) p ON k = a ORDER BY a DESC";
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    let display = displayable(plan.as_ref()).indent(false).to_string();
+    assert!(display.contains("UnionExec"), "{display}");
+    assert_eq!(display.matches("dynamic=[").count(), 1, "{display}");
+    let batches = collect(plan, ctx.task_ctx()).await?;
+    assert_eq!(
+        pretty_format_batches(&batches)?.to_string(),
+        text(&memory, sql).await,
+        "{display}"
+    );
     Ok(())
 }
 
