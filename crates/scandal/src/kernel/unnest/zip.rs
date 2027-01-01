@@ -1,15 +1,16 @@
 //! Side-by-side expansion aligns lists by logical position within each parent.
 //! One run per nonempty parent drives all children, repeated values and row ids.
 use scandal_list::Resolved;
-use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::{ConstantArray, PrimitiveArray};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::scalar::Scalar;
+use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_buffer::BitBufferMut;
 use vortex_error::{VortexResult, vortex_err};
 
 use super::filter::materialize_gather_take;
 use super::{Expansion, ListInput};
-use crate::kernel::output;
 use crate::kernel::project::execute_projected_array;
 use crate::scan::Batch;
 
@@ -101,11 +102,23 @@ fn padded(
         }
         return execute_projected_array(array.cast(array.dtype().as_nullable())?, ctx);
     }
-    let indices = output::nullable(
-        ctx.allocator(),
-        map.spans()
-            .zip(widths)
-            .flat_map(|(list, &width)| (0..width).map(move |i| list.index(i))),
-    );
+    // Each parent contributes a run of consecutive indices and one
+    // padding run. Allocate once, and append validity by run rather than
+    // building a nullable scalar for every element.
+    let mut valid = BitBufferMut::with_capacity_in(len, ctx.allocator().clone());
+    let mut indices = ctx.allocator().with_capacity::<u64>(len);
+    for (list, &width) in map.spans().zip(widths) {
+        let count = list.length().unwrap_or(0);
+        let padding = (width - count) as usize;
+        if count != 0 {
+            indices.extend(list.elements());
+            valid.append_n(true, count as usize);
+        }
+        if padding != 0 {
+            indices.push_n(0, padding);
+            valid.append_n(false, padding);
+        }
+    }
+    let indices = PrimitiveArray::new(indices.freeze(), Validity::from(valid.freeze()));
     materialize_gather_take(elements, indices.into_array(), ctx)
 }
