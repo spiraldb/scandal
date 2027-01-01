@@ -25,8 +25,8 @@ use vortex_session::{VortexSession, registry::CachedId};
 use super::PageValues;
 use super::decode::finalize_validity;
 use crate::dictionary::CodeRun;
-use crate::pages::PageValidity;
 use crate::pages::hybrid_codes::SelectedCodes;
+use crate::pages::{HybridRleDecoder, PageValidity};
 
 #[derive(Clone, Debug)]
 struct Codes;
@@ -104,22 +104,23 @@ impl CodePages {
     ) -> Option<ArrayRef> {
         // Leave malformed streams and overflow to the ordinary decode and cast
         // so that errors have the same precedence across pages.
-        let mut out = ctx.allocator().with_capacity::<T>(0);
-        for page in &array.data().pages {
-            if !page.validity.is_all_present() || page.rows != (0..page.validity.logical_len()) {
-                return None;
-            }
-            SelectedCodes::new(&page.bytes, page.rows.len())
-                .ok()?
-                .repeated(|value, n| {
-                    let code = T::try_from(value).ok()?;
-                    if out.is_empty() {
-                        out.reserve(array.len());
-                    }
-                    out.push_n(code, n);
-                    Some(())
-                })?;
+        let pages = &array.data().pages;
+        if pages
+            .iter()
+            .any(|p| !p.validity.is_all_present() || p.rows != (0..p.validity.logical_len()))
+        {
+            return None;
         }
+        let mut out = ctx.allocator().with_capacity::<T>(array.len());
+        let mut remaining = &mut out.spare_capacity_mut()[..array.len()];
+        for page in pages {
+            let (dst, tail) = remaining.split_at_mut(page.rows.len());
+            HybridRleDecoder::decode_repeated(&page.bytes, dst)?;
+            remaining = tail;
+        }
+        // SAFETY: page lengths sum to array.len() and each successful decode
+        // initialized its entire slice. A declined cast returns before this point.
+        unsafe { out.set_len(array.len()) };
         let validity = if array.dtype().is_nullable() {
             Validity::AllValid
         } else {

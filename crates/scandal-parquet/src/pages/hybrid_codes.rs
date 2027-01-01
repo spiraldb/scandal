@@ -114,24 +114,6 @@ impl<'a> SelectedCodes<'a> {
         })
     }
 
-    /// Stop at the first packed run or value the destination cannot represent.
-    pub(super) fn repeated(mut self, mut emit: impl FnMut(u32, usize) -> Option<()>) -> Option<()> {
-        if self.width == 0 {
-            return emit(0, self.count);
-        }
-        let mut remaining = self.count;
-        while remaining > 0 {
-            let (run, n) =
-                HybridRleDecoder::read_run(&mut self.input, self.width, remaining).ok()?;
-            let Run::Repeated(value) = run else {
-                return None;
-            };
-            emit(value, n)?;
-            remaining -= n;
-        }
-        Some(())
-    }
-
     /// Count a contiguous range in physical (non-null) coordinates.
     /// The cursor skips whole runs and touches only intersecting packed blocks.
     pub(super) fn histogram(mut self, rows: Range<usize>, counts: &mut [u64]) -> VortexResult<()> {
@@ -395,6 +377,45 @@ impl HybridRleDecoder {
         }
     }
 
+    #[inline]
+    fn fill_run<T: Copy>(
+        output: &mut [MaybeUninit<T>],
+        value: T,
+        n: usize,
+    ) -> &mut [MaybeUninit<T>] {
+        // One vector store for short runs. Subsequent runs overwrite extra lanes.
+        let lanes = 32 / size_of::<T>();
+        if n <= lanes && output.len() >= lanes {
+            output[..lanes].fill(MaybeUninit::new(value));
+        } else {
+            output[..n].fill(MaybeUninit::new(value));
+        }
+        &mut output[n..]
+    }
+
+    /// Decline packed runs, malformed streams and values that need a wider cast.
+    pub(super) fn decode_repeated<T: Copy + TryFrom<u32>>(
+        encoded: &[u8],
+        mut output: &mut [MaybeUninit<T>],
+    ) -> Option<()> {
+        let (&width, mut input) = encoded.split_first()?;
+        if width > 32 {
+            return None;
+        }
+        if width == 0 {
+            output.fill(MaybeUninit::new(T::try_from(0).ok()?));
+        } else {
+            while !output.is_empty() {
+                let (run, n) = Self::read_run(&mut input, usize::from(width), output.len()).ok()?;
+                let Run::Repeated(value) = run else {
+                    return None;
+                };
+                output = Self::fill_run(output, T::try_from(value).ok()?, n);
+            }
+        }
+        Some(())
+    }
+
     fn decode_u32_into(
         mut input: &[u8],
         width: usize,
@@ -409,15 +430,7 @@ impl HybridRleDecoder {
             let packed = match run {
                 Run::Repeated(value) => {
                     max_code = max_code.max(value);
-                    // One vector store for short runs. The next run writes
-                    // over any extra lanes before exposing the output.
-                    const LANES: usize = 256 / u32::BITS as usize;
-                    if n <= LANES && output.len() >= LANES {
-                        output[..LANES].fill(MaybeUninit::new(value));
-                    } else {
-                        output[..n].fill(MaybeUninit::new(value));
-                    }
-                    output = &mut output[n..];
+                    output = Self::fill_run(output, value, n);
                     continue;
                 }
                 Run::Packed(bytes) => bytes,
