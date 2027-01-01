@@ -1,10 +1,14 @@
 // Linux host for Iceblood's worker threads. All filesystem and clock calls
 // stay here. Blood supplies the maximum slice length.
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include "scandal_table.h"
 #include "scandal_iceblood.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <linux/futex.h>
+#include <stdatomic.h>
+#include <sys/syscall.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -36,7 +40,23 @@ int32_t ibq_merge(void *, scandal_batch *);
 int32_t ibq_finish(void *, uint64_t *);
 int32_t ibq_sum(void *, size_t, int64_t *, uint64_t *, uint64_t *);
 
+// Blood checks for cancellation between calls. Bound both network and memory
+// waits by the same interval so either wait returns control to the caller.
+enum { CANCEL_POLL_MS = 10 };
+
 typedef struct {
+    _Atomic uint32_t generation, waiters;
+} wake_state;
+
+static void wake_all(void *context) {
+    wake_state *state = context;
+    atomic_fetch_add(&state->generation, 1);
+    if (atomic_load(&state->waiters))
+        syscall(SYS_futex, &state->generation, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+}
+
+typedef struct {
+    wake_state wake;
     scandal_session *session;
     scandal_host *host;
     scandal_memory *memory;
@@ -50,6 +70,8 @@ typedef struct {
 enum { PROJECT, TOTALS, GROUPED, DISTINCT };
 
 typedef struct {
+    wake_state *wake;
+    uint32_t observed;
     int fd;
     uint64_t size;
     scandal_format *format;
@@ -106,6 +128,15 @@ static scandal_bytes bytes(const char *s) {
     return (scandal_bytes){(const uint8_t *)s, strlen(s)};
 }
 
+// Sample before stepping. A signal between step and wait makes FUTEX_WAIT
+// return immediately. Blood joins all workers before releasing the session.
+static void wait_for_progress(local *h) {
+    struct timespec timeout = {.tv_nsec = CANCEL_POLL_MS * 1000000L};
+    atomic_fetch_add(&h->wake->waiters, 1);
+    syscall(SYS_futex, &h->wake->generation, FUTEX_WAIT_PRIVATE, h->observed, &timeout, NULL, 0);
+    atomic_fetch_sub(&h->wake->waiters, 1);
+}
+
 #ifdef IBSC_S3
 #include "remote.h"
 #endif
@@ -119,10 +150,18 @@ void ibsc_free(ib_session *s) {
 }
 
 ib_session *ibsc_session(size_t budget) {
+#ifdef IBSC_S3
+    if (pthread_once(&curl_once, init_curl) || curl_status != CURLE_OK) {
+        fprintf(stderr, "ScanDAL: curl initialization failed\n");
+        return NULL;
+    }
+#endif
     ib_session *s = calloc(1, sizeof(*s));
     if (!s) return NULL;
     scandal_allocator allocator = {.allocate = allocate, .deallocate = release};
-    scandal_callbacks callbacks = {.clock = now};
+    scandal_callbacks callbacks = {
+        .context = &s->wake, .clock = now, .notify = wake_all, .reader = wake_all
+    };
     s->session = scandal_session_new(&allocator, NULL);
     s->host = scandal_host_new(&callbacks, NULL);
     s->memory = scandal_memory_new(budget, NULL, NULL);
@@ -199,6 +238,7 @@ void ibsc_close(local *h) {
 local *ibsc_open(ib_session *s, const char *path, size_t len) {
     local *h = calloc(1, sizeof(*h));
     if (!h) return NULL;
+    h->wake = &s->wake;
     h->fd = -1;
     h->session = s->session;
     h->config.reads = 1;
@@ -312,11 +352,12 @@ int32_t ibsc_range(local *h, size_t i, int64_t lo, int64_t hi,
 static bool fetch(local *h, bool idle) {
 #ifdef IBSC_S3
     if (h->remote) return remote_drive(h, idle);
-#else
-    (void)idle;
 #endif
     scandal_read *read = h->load ? scandal_load_next_read(h->load) : scandal_scan_next_read(h->scan);
-    if (!read) return true;
+    if (!read) {
+        if (idle) wait_for_progress(h);
+        return true;
+    }
     scandal_span span = scandal_read_span(read);
     if (h->load) {
         h->stats.reads++;
@@ -350,6 +391,7 @@ static int32_t start(local *h) {
 }
 
 static int64_t load_plan(local *h, bool schema) {
+    h->observed = atomic_load(&h->wake->generation);
     switch (scandal_load_step(h->load, &h->error)) {
     case SCANDAL_IDLE:
         return fetch(h, true) ? -2 : -1;
@@ -413,6 +455,7 @@ int64_t ibsc_next(local *h, uint64_t cap) {
         h->vectors = NULL;
         h->row = h->rows = 0;
         scandal_batch *batch = NULL;
+        h->observed = atomic_load(&h->wake->generation);
         scandal_progress progress = scandal_worker_step(h->worker, &batch, &h->error);
         switch (progress) {
         case SCANDAL_CONTINUE:

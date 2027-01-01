@@ -2,6 +2,16 @@
 // cancellation between calls to ibsc_next, including while waiting for I/O.
 #include <curl/curl.h>
 #include <inttypes.h>
+#include <pthread.h>
+
+// The shim lives for the process lifetime. A session cannot tear down curl
+// while another session still has workers in flight.
+static pthread_once_t curl_once = PTHREAD_ONCE_INIT;
+static CURLcode curl_status;
+
+static void init_curl(void) {
+    curl_status = curl_global_init(CURL_GLOBAL_DEFAULT);
+}
 
 typedef struct transfer {
     struct transfer *next;
@@ -89,12 +99,25 @@ static bool remote_open(local *h) {
     long status = 0;
     curl_off_t size = -1;
     CURLcode rc = curl_easy_setopt(e, CURLOPT_NOBODY, 1L);
-    if (!rc) rc = curl_easy_perform(e);
+    // Run HEAD on the same connection pool as the subsequent range requests.
+    if (!rc) {
+        CURLMcode multi = curl_multi_add_handle(r->multi, e);
+        int running = 0, pending;
+        while (!multi) {
+            multi = curl_multi_perform(r->multi, &running);
+            if (multi || !running) break;
+            multi = curl_multi_poll(r->multi, NULL, 0, INT_MAX, NULL);
+        }
+        CURLMsg *msg = multi ? NULL : curl_multi_info_read(r->multi, &pending);
+        rc = msg && msg->msg == CURLMSG_DONE ? msg->data.result : CURLE_FAILED_INIT;
+        curl_multi_remove_handle(r->multi, e);
+    }
     curl_easy_getinfo(e, CURLINFO_RESPONSE_CODE, &status);
     curl_easy_getinfo(e, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &size);
     curl_easy_cleanup(e);
     if (rc || status != 200 || size < 0) {
-        fprintf(stderr, "ScanDAL HEAD %s: HTTP %ld, %s\n", h->name, status, curl_easy_strerror(rc));
+        fprintf(stderr, "ScanDAL HEAD %s: HTTP %ld, %s\n", h->name, status,
+                rc ? curl_easy_strerror(rc) : "expected HTTP 200 with Content-Length");
         return false;
     }
     h->size = size;
@@ -114,6 +137,10 @@ static size_t receive(char *data, size_t size, size_t count, void *context) {
 static bool submit(local *h, scandal_read *read) {
     remote *r = h->remote;
     scandal_span span = scandal_read_span(read);
+    if (!span.len || span.offset >= h->size || span.len > h->size - span.offset) {
+        scandal_read_fail(read, NULL, bytes("invalid S3 range"));
+        return false;
+    }
     if (h->load) {
         h->stats.reads++;
         h->stats.bytes += span.len;
@@ -125,7 +152,7 @@ static bool submit(local *h, scandal_read *read) {
     t->easy = request(r);
     snprintf(t->range, sizeof(t->range), "%" PRIu64 "-%" PRIu64,
              span.offset, span.offset + span.len - 1);
-    if (!t->data || !t->easy || !span.len ||
+    if (!t->data || !t->easy ||
         curl_easy_setopt(t->easy, CURLOPT_RANGE, t->range) ||
         curl_easy_setopt(t->easy, CURLOPT_WRITEFUNCTION, receive) ||
         curl_easy_setopt(t->easy, CURLOPT_WRITEDATA, t) ||
@@ -178,7 +205,7 @@ static bool remote_drive(local *h, bool idle) {
     // Yield periodically to the host's stop check. Never wait while CPU work remains.
     CURLMsg *msg = rc ? NULL : curl_multi_info_read(r->multi, &remaining);
     if (!rc && idle && running && !msg) {
-        rc = curl_multi_poll(r->multi, NULL, 0, 10, NULL);
+        rc = curl_multi_poll(r->multi, NULL, 0, CANCEL_POLL_MS, NULL);
         if (!rc) rc = curl_multi_perform(r->multi, &running);
     }
     if (rc) {
@@ -187,6 +214,7 @@ static bool remote_drive(local *h, bool idle) {
         return false;
     }
     if (!msg) msg = curl_multi_info_read(r->multi, &remaining);
+    if (idle && !running && !msg) wait_for_progress(h);
     while (msg) {
         if (msg->msg == CURLMSG_DONE) finish_transfer(h, msg);
         msg = curl_multi_info_read(r->multi, &remaining);
