@@ -10,6 +10,8 @@ The matcher projects integer and Boolean results over flat columns. It handles c
 
 Iceblood can accept a per-file total for an ungrouped `COUNT(*)` when ScanDAL enforces every filter exactly and the sink needs only the row count. ScanDAL reads filter columns such as `RegionID` in `WHERE RegionID <> 0` without exporting them. Joins, residual checks, scan limits, row selections and deletes rule out this path. Eligible unfiltered scans also support column counts and integer sums such as `SUM(STRLEN(s))`.
 
+For a single text key, ScanDAL can apply exact predicates before emitting partial key counts. In `COUNT(DISTINCT s) WHERE s <> ''`, Iceblood merges the surviving keys across batches and files and ignores their weights. The predicate excludes both NULL and empty strings. Without it, NULL contributes nothing and the empty string counts as one key. Iceblood permits this delivery only for direct distinct counts with no grouping keys or remaining pipeline steps. A residual filter, join, shared scan or additional `COUNT(*)` prevents discarding multiplicity. The trace reports qualifying rows in `weighted_rows` and partial keys in `rows`.
+
 Iceblood can combine counts proved by Parquet metadata with totals from scanned files. With `SCANDAL_TRACE=1`, each accepted scan reports qualifying rows in `total_rows`, including zero, with `batches=0` and `rows=0`. Files answered entirely by Iceblood from metadata produce no ScanDAL trace.
 
 ## Build and verify

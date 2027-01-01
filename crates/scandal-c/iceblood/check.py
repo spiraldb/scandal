@@ -137,7 +137,10 @@ def check_distinct_text(directory):
                        f"TO '{path}' (FORMAT PARQUET)")
     for select, suffix, weighted_rows in [
         ("COUNT(DISTINCT s)", "", 6),
-        ("COUNT(DISTINCT s)", "WHERE s <> ''", 0),
+        ("COUNT(DISTINCT s)", "WHERE s <> ''", 2),
+        ("COUNT(DISTINCT s)", "WHERE STRLEN(s) = 0", 2),
+        ("COUNT(DISTINCT s)", "WHERE s <> '' AND LENGTH(s) > 1", 0),
+        ("COUNT(DISTINCT s), COUNT(*)", "WHERE s <> ''", 0),
         ("COUNT(DISTINCT s), COUNT(*)", "", None),
     ]:
         sql = f'SELECT {select} FROM "{path}" {suffix}'
@@ -360,6 +363,14 @@ with tempfile.TemporaryDirectory() as directory:
     actual, counts = query(args.patched, sql, "weighted groups")
     if actual != expected or not (counts["weighted_rows"] == input_rows and 0 < counts["exported_rows"] < input_rows):
         raise AssertionError(f"expected weighted group partials: {counts}")
+
+    models = f"""{source} WHERE "MobilePhoneModel" <> ''"""
+    qualifying = int(query(args.native, f"SELECT COUNT(*) {models}").splitlines()[-1])
+    sql = f'SELECT COUNT(DISTINCT "MobilePhoneModel") {models}'
+    expected = query(args.native, sql)
+    actual, counts = query(args.patched, sql, "filtered distinct models")
+    if actual != expected or not 0 < counts["exported_rows"] < counts["weighted_rows"] == qualifying:
+        raise AssertionError(f"{sql}: {actual!r} != {expected!r}, {counts}")
 
     # The required literal is necessary but cannot enforce piece order.
     sql = (f'SELECT COUNT(*) FROM "{directory}/hits_*.parquet" '
