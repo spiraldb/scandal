@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / "benchmarks"))
 import run
+from check_clickbench import check_start
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("native")
@@ -36,44 +37,23 @@ def query(binary, sql, key=None, *, options=(), expected_files=files, expression
         raise RuntimeError(result.stderr.decode(errors="replace"))
     if key:
         records = re.findall(rb"scandal reads=(\d+) bytes=(\d+) batches=(\d+) rows=(\d+) file=(.+)", result.stderr)
-        paths = list(pathlib.Path(os.fsdecode(r[4])).name for r in records)
+        check_start(result.stderr, len(expected_files))
         if key in ("C0", "C6"):
             scanned = sum(map(int, re.findall(rb"scandal_files:\s*(\d+)", result.stderr)))
             if scanned != len(expected_files):
                 raise AssertionError(f"{key}: expected {len(expected_files)} ScanDAL files, got {scanned}")
-        # Bounds can prune files before worker dispatch for ordered or
-        # filtered scans. Winners and unordered groups can revisit a file.
-        passes = {}
-        for path, record in zip(paths, records):
-            passes.setdefault(path, []).append(int(record[3]))
-        max_passes = 2 if key in ("C23", "unordered C17") else 1
-        may_prune = key in {"ordered page", "C17", "C19", "C23", "C24", "C25", "C26",
-                            "C36", "C37", "C38", "C39", "C40", "C41", "C42", "first page"}
-        if (not paths or any(len(v) > max_passes for v in passes.values()) or not set(paths) <= set(expected_files)
-                or any(int(v) == 0 for r in records for v in r[:2])
-                or (not may_prune and set(paths) != set(expected_files))):
-            raise AssertionError(f"missing ScanDAL work: {result.stderr!r}")
-        counts = dict(zip(("reads", "bytes", "batches", "exported_rows"),
-                          (sum(int(r[i]) for r in records) for i in range(4))))
-        counts["files"] = len(passes)
-        if key == "C23":
-            # Iceblood finishes ranking before opening the late columns.
-            payload = [v[1] for v in passes.values() if len(v) == 2]
-            counts["payload_rows"] = sum(payload)
-            if sum(payload) != 10 or any(n <= 0 for n in payload):
-                raise AssertionError(f"expected ten winner payload rows: {passes}")
+        if len(records) != 1 or any(int(v) == 0 for v in records[0][:2]):
+            raise AssertionError(f"{key}: expected one completed scan: {result.stderr!r}")
+        counts = dict(zip(("reads", "bytes", "batches", "exported_rows"), map(int, records[0][:4])))
+        counts["files"] = len(expected_files)
         offers = re.findall(rb"scandal topn=0 column=\d+ descending=(\d) nulls_first=\d want=(\d+) file=", result.stderr)
-        if key == "boolean order":
-            bounds = re.findall(rb"scandal range=0 lo=-9223372036854775808 hi=0 file=(.+)", result.stderr)
-            if [pathlib.Path(os.fsdecode(p)).name for p in bounds] != paths[1:]:
-                raise AssertionError(f"missing inclusive false cutoff on later files: {result.stderr!r}")
-        if key == "text page" and offers != [(b"1", b"13")] * len(paths):
+        if key == "text page" and offers != [(b"1", b"13")]:
             raise AssertionError(f"missing text Top-N request: {offers}")
-        if key == "ordered page" and offers != [(b"1", b"17")] * len(paths):
+        if key == "ordered page" and offers != [(b"1", b"17")]:
             raise AssertionError(f"missing ordered limit with offset: {result.stderr!r}")
         # The nonempty predicate is exact. Both timestamp and text keys
         # can rank the filtered rows, retaining ties for any trailing key.
-        if key in ("C24", "C25", "C26") and offers != [(b"0", b"10")] * len(paths):
+        if key in ("C24", "C25", "C26") and offers != [(b"0", b"10")]:
             raise AssertionError(f"missing filtered Top-N for {key}: {offers}")
         if key in ("C17", "unordered C17", "C23", "residual text order") and offers:
             raise AssertionError(f"unsafe row limit for {key}: {offers}")
@@ -84,9 +64,8 @@ def query(binary, sql, key=None, *, options=(), expected_files=files, expression
         distinct = re.findall(rb"scandal distinct_rows=(\d+) file=(.+)", result.stderr)
         counts["distinct_rows"] = sum(int(n) for n, _ in distinct) if distinct else None
         if key in ("C10", "C11", "C13"):
-            completed = sorted(pathlib.Path(os.fsdecode(p)).name for _, p in distinct)
-            if completed != sorted(paths) or counts["distinct_rows"] != counts["exported_rows"]:
-                raise AssertionError(f"{key}: expected partial DISTINCT for each file: {result.stderr!r}")
+            if len(distinct) != 1 or counts["distinct_rows"] != counts["exported_rows"]:
+                raise AssertionError(f"{key}: expected partial DISTINCT: {result.stderr!r}")
         counts["weighted_rows"] = sum(map(int, re.findall(rb"scandal weighted_rows=(\d+)", result.stderr)))
         counts["entries"] = sum(int(r[2]) for r in dictionaries)
         counts["expression_rows"] = sum(map(int, re.findall(rb"scandal expression_rows=(\d+)", result.stderr)))
@@ -98,7 +77,7 @@ def query(binary, sql, key=None, *, options=(), expected_files=files, expression
                 raise AssertionError(f"unexpected URL dictionary export: {counts}")
         trace = result.stderr.splitlines()
         for expression in expressions:
-            if trace.count(f"scandal {expression}".encode()) != len(paths):
+            if trace.count(f"scandal {expression}".encode()) != 1:
                 raise AssertionError(f"{key}: expected {expression} per scan: {result.stderr!r}")
         if total_rows is None and any(e.startswith("project=") for e in expressions):
             if not 0 < counts["expression_rows"] == counts["exported_rows"]:
@@ -108,7 +87,7 @@ def query(binary, sql, key=None, *, options=(), expected_files=files, expression
         if total_rows is not None and counts["total_rows"] != total_rows:
             raise AssertionError(f"{key}: expected totals over {total_rows} rows: {counts}")
         if total_rows is not None or key in ("C2", "C3", "C29", "mixed totals"):
-            if (sorted(pathlib.Path(os.fsdecode(p)).name for _, p in totals) != sorted(paths)
+            if (len(totals) != 1
                     or (total_rows is None and any(int(n) == 0 for n, _ in totals))
                     or counts["exported_rows"] or counts["batches"]):
                 raise AssertionError(f"expected aggregate pushdown: {result.stderr!r}")
@@ -392,8 +371,7 @@ def check_filtered_totals(directory):
 
 
 def check_boolean_order(directory):
-    # A single worker publishes false after the first file. Later ties
-    # must survive the range so the secondary key can select the winner.
+    # False ties across files must survive until the secondary key selects the winner.
     names = [f"bool_order_{i}.parquet" for i in range(3)]
     for i, name in enumerate(names):
         rows = f"(true, 1), (false, {i}), (NULL, 2)"
@@ -455,8 +433,7 @@ with tempfile.TemporaryDirectory() as directory:
             input_rows = int(expected.splitlines()[-1])
         if key in ("C2", "C3", "C29") and counts["total_rows"] != input_rows:
             raise AssertionError(f"wrong aggregate row count: {counts}")
-        # Distinct leading keys must establish a cross-file cutoff. With
-        # one file per worker there may be no subsequent scan to prune.
+        # Distinct leading keys can establish a cutoff within the scan.
         if key == "C17" and args.full and args.workers < len(files):
             if not 0 < counts["exported_rows"] < input_rows:
                 raise AssertionError(f"missing grouped cutoff: {counts}")
