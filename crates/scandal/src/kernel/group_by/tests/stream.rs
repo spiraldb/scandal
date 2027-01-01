@@ -453,11 +453,27 @@ fn key_only_runs_match_sliced_nullable_tuples() -> VortexResult<()> {
             assert_eq!(out.unmasked_field(col).dtype(), key.dtype());
         }
         for (i, (a, b)) in expected.into_iter().enumerate() {
-            assert_eq!(out.unmasked_field(0).execute_scalar(i, &mut ctx)?, Scalar::from(a));
+            assert_eq!(
+                out.unmasked_field(0).execute_scalar(i, &mut ctx)?,
+                Scalar::from(a)
+            );
             if keys.len() == 2 {
-                assert_eq!(out.unmasked_field(1).execute_scalar(i, &mut ctx)?, Scalar::from(b));
+                assert_eq!(
+                    out.unmasked_field(1).execute_scalar(i, &mut ctx)?,
+                    Scalar::from(b)
+                );
             }
         }
     }
     Ok(())
+}
+
+#[test]
+fn hashing_runs_requires_enough_recurring_keys() {
+    // Each long run occupies one sample stratum.
+    let rows = stream::SAMPLE * 64;
+    let rare = stream::shape(rows, 1, 0, |i| (i / 64) % (stream::SAMPLE - 1));
+    let frequent = stream::shape(rows, 1, 0, |i| (i / 64) % 4);
+    assert!(matches!(rare, stream::Shape::Runs));
+    assert!(matches!(frequent, stream::Shape::RepeatedRuns));
 }

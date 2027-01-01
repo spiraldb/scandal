@@ -39,8 +39,8 @@ pub(super) fn shape<T: Copy + Ord>(
     sample.sort_unstable();
     let duplicates = sample.windows(2).filter(|p| p[0] == p[1]).count();
     if equal * 2 >= len {
-        // Only a recurrence after a different key can save a run.
-        return if duplicates > adjacent {
+        // Compare sampled runs with the distinct keys left after hashing.
+        return if adaptive::pays(len - adjacent, len - duplicates, keys, states) {
             Shape::RepeatedRuns
         } else {
             Shape::Runs
