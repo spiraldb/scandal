@@ -4,6 +4,7 @@ use crate::plan::NullableSum;
 use vortex_array::arrays::{DecimalArray, VarBinArray};
 use vortex_array::dtype::DecimalDType;
 use vortex_array::stats::{Precision, Stat};
+use vortex_buffer::Buffer;
 use vortex_expr::{cast, col, gt, lit};
 
 fn reduce(keys: ArrayRef, scratch: &mut GroupScratch) -> VortexResult<StructArray> {
@@ -530,4 +531,28 @@ fn two_recurrences_of_a_hot_key_do_not_imply_a_small_domain() {
         _ => i / 4,
     });
     assert!(matches!(decision, Shape::Runs));
+}
+
+#[test]
+fn distinct_suffix_releases_nullable_input_storage() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let values = Buffer::from_iter((0..4098i64).map(|i| (i - 4094).max(0)));
+    let valid = BoolArray::from_iter((0..4098).map(|i| i != 0 && i != 4097));
+    let key = PrimitiveArray::new(values, Validity::Array(valid.into_array()))
+        .into_array()
+        .slice(1..4097)?
+        .execute::<PrimitiveArray>(&mut ctx)?
+        .into_array();
+    assert!(matches!(key.validity()?, Validity::Array(_)));
+    let batch = StructArray::from_fields(&[("k", key.clone())])?.into_array();
+    let out = adaptive::distinct_runs(&batch, std::slice::from_ref(&key), &mut ctx)?
+        .unwrap()
+        .execute::<StructArray>(&mut ctx)?;
+    let field = out.unmasked_field(0);
+    assert_eq!(field.dtype(), key.dtype());
+    assert!(matches!(field.validity()?, Validity::AllValid));
+    let result = field.clone().execute::<PrimitiveArray>(&mut ctx)?;
+    assert_eq!(result.as_slice::<i64>(), &[0, 1, 2]);
+    assert!(result.buffer_handle().as_host().backing_capacity() < key.len() * size_of::<i64>());
+    Ok(())
 }

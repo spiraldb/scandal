@@ -309,24 +309,21 @@ pub(super) fn distinct_runs(
     }
     // A contiguous suffix must release the input page too. All selected
     // values are valid, so only the declared nullability needs to survive.
-    let fields = keys
-        .iter()
-        .map(|key| {
-            let prim = key.as_::<Primitive>();
-            let values = filter_records(
-                prim.buffer_handle().as_host().clone(),
-                prim.ptype().byte_width(),
-                mask.selection(),
-                ctx.allocator(),
-            );
-            PrimitiveArray::from_byte_buffer(
-                values,
-                prim.ptype(),
-                Validity::from(key.dtype().nullability()),
-            )
-            .into_array()
-        })
-        .collect();
+    let fields = keys.iter().map(|key| {
+        let prim = key.as_::<Primitive>();
+        let values = filter_records(
+            prim.buffer_handle().as_host().clone(),
+            prim.ptype().byte_width(),
+            mask.selection(),
+            ctx.allocator(),
+        );
+        PrimitiveArray::from_byte_buffer(
+            values,
+            prim.ptype(),
+            Validity::from(key.dtype().nullability()),
+        )
+        .into_array()
+    });
     let out = StructArray::try_new(
         group_by_field_names(keys.len(), 0),
         fields,
