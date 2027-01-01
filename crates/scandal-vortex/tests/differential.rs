@@ -33,7 +33,7 @@ use arrow_array::*;
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use scandal::fields::Path;
-use scandal::plan::FieldOrdinal;
+use scandal::plan::{AggRequest, FieldOrdinal};
 use scandal_vortex::open;
 use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::fns::{
@@ -634,11 +634,6 @@ fn with_statistics(
     session: &VortexSession,
     sum: Option<AggregateFnRef>,
 ) -> Bytes {
-    let schema = Field::new("", DataType::Struct(batch.schema().fields().clone()), false);
-    let array = session
-        .arrow()
-        .from_arrow_array(Arc::new(StructArray::from(batch.clone())), &schema)
-        .unwrap();
     let mut stats = [Stat::Min, Stat::Max, Stat::NullCount]
         .map(|s| s.aggregate_fn().unwrap())
         .to_vec();
@@ -646,6 +641,19 @@ fn with_statistics(
         stats.push(Stat::NaNCount.aggregate_fn().unwrap());
     }
     stats.extend(sum);
+    write_statistics(batch, session, stats)
+}
+
+fn write_statistics(
+    batch: &RecordBatch,
+    session: &VortexSession,
+    stats: Vec<AggregateFnRef>,
+) -> Bytes {
+    let schema = Field::new("", DataType::Struct(batch.schema().fields().clone()), false);
+    let array = session
+        .arrow()
+        .from_arrow_array(Arc::new(StructArray::from(batch.clone())), &schema)
+        .unwrap();
     block_on(|handle| async {
         let session = session.clone().with_handle(handle);
         let options = session
@@ -660,6 +668,71 @@ fn with_statistics(
             .unwrap();
         Bytes::copy_from_slice(out.freeze().as_slice())
     })
+}
+
+#[test]
+fn stored_float_sums_require_reassociation() {
+    let session = session();
+    let batch = RecordBatch::try_from_iter([(
+        "x",
+        Arc::new(Float64Array::from(vec![
+            Some(1.5),
+            None,
+            Some(f64::NAN),
+            Some(2.0),
+        ])) as ArrayRef,
+    )])
+    .unwrap();
+    let skip = NumericalAggregateOpts::skip_nans();
+    let include = NumericalAggregateOpts::include_nans();
+    for (file, options, avoids_decode) in [
+        (
+            write_statistics(&batch, &session, vec![SumV2.bind(skip)]),
+            skip,
+            true,
+        ),
+        (
+            with_statistics(&batch, &session, Some(Sum.bind(skip))),
+            include,
+            true,
+        ),
+        (
+            with_statistics(&batch, &session, Some(SumV2.bind(include))),
+            skip,
+            false,
+        ),
+    ] {
+        let run = |relaxed| {
+            let plan = common::load(&mut Rng(9), open, &file, &session).unwrap();
+            let mut request =
+                AggRequest::top_field(plan.dtype(), FieldOrdinal(0), SumV2.bind(options)).unwrap();
+            if relaxed {
+                request = request.with_float_reassociation();
+            }
+            let (values, stats) = aggregate::reduce(
+                plan,
+                &session,
+                std::slice::from_ref(&file),
+                vec![request],
+                None,
+                None,
+            );
+            (
+                values[0].as_primitive().as_::<f64>().unwrap(),
+                stats.pages_decoded,
+            )
+        };
+        let (strict, pages) = run(false);
+        assert!(pages > 0);
+        let (relaxed, pages) = run(true);
+        assert_eq!(pages == 0, avoids_decode);
+        if options.skip_nans {
+            assert_eq!(strict, 3.5);
+            assert_eq!(relaxed, strict);
+        } else {
+            assert!(strict.is_nan() && relaxed.is_nan());
+        }
+    }
 }
 
 #[test]
