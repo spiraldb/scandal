@@ -85,6 +85,7 @@ pub struct ScandalExec {
     /// Columns of the table.
     projection: Vec<usize>,
     filters: Vec<PushedPredicate>,
+    pub(super) fetch_guarded: bool,
     /// Owned by operators above, which check them again. Their columns are positions in `projection`.
     dynamic: Vec<Arc<dyn PhysicalExpr>>,
     top_n: Option<TopN>,
@@ -140,6 +141,7 @@ impl ScandalExec {
             table,
             projection,
             filters,
+            fetch_guarded: false,
             dynamic: vec![],
             top_n: None,
             emit: ScanEmit::Columns,
@@ -161,6 +163,7 @@ impl ScandalExec {
             table: self.table.clone(),
             projection: self.projection.clone(),
             filters: self.filters.clone(),
+            fetch_guarded: self.fetch_guarded,
             dynamic: self.dynamic.clone(),
             top_n: self.top_n.clone(),
             emit: self.emit.clone(),

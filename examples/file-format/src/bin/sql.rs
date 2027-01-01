@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
 use datafusion::arrow::util::pretty::pretty_format_batches;
+use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::SessionContext;
 use datafusion::scalar::ScalarValue;
 use scandal::format::{FileFormat, Formats};
 use scandal::plan::{Cell, Plan, Span};
-use scandal_datafusion::register_table_functions_with;
+use scandal_datafusion::{register_rules, register_table_functions_with};
 use tutorial_file_format::Layout;
 use vortex_session::VortexSession;
 
@@ -30,7 +31,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = dir.path().join("orders.tiny");
     std::fs::write(&path, Layout::Paged.sample()?)?;
 
-    let ctx = SessionContext::new();
+    let state = register_rules(SessionStateBuilder::new().with_default_features()).build();
+    let ctx = SessionContext::new_with_state(state);
     let formats = Formats::new().file(Tiny);
     register_table_functions_with(&ctx, formats)?;
 

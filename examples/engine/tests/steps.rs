@@ -6,6 +6,7 @@ mod tests {
     fn run_tutorial() -> std::io::Result<()> {
         for program in [
             env!("CARGO_BIN_EXE_serial"),
+            env!("CARGO_BIN_EXE_positions"),
             env!("CARGO_BIN_EXE_filter"),
             env!("CARGO_BIN_EXE_threads"),
             env!("CARGO_BIN_EXE_object-store"),

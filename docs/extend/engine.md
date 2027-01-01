@@ -24,7 +24,7 @@ total: 40000 rows
 In [`src/serial.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/serial.rs):
 
 ```rust
-pub fn open_orders(session: &VortexSession) -> VortexResult<(File, Arc<Plan>)> {
+pub fn open_orders(session: &VortexSession) -> VortexResult<(LocalFile, Arc<Plan>)> {
     let mut file = tempfile::tempfile()?;
     file.write_all(&orders()?)?;
     let formats = Formats::new().file(scandal_parquet::Parquet);
@@ -33,7 +33,11 @@ pub fn open_orders(session: &VortexSession) -> VortexResult<(File, Arc<Plan>)> {
         .ok_or_else(|| vortex_err!("unknown format"))?;
 
     let tail = Span::trailer(0, file.metadata()?.len());
-    let plan = load(&reader.open(tail, session), session, |s| pread(&file, s))?;
+    let file = LocalFile {
+        file,
+        allocator: session.allocator(),
+    };
+    let plan = load(&reader.open(tail, session), session, |s| file.pread(s))?;
     Ok((file, Arc::clone(plan.as_ref())))
 }
 ```
@@ -70,7 +74,7 @@ In [`src/serial.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/e
 ```rust
 pub fn run_serial(
     scan: &Scan,
-    file: &File,
+    file: &LocalFile,
     mut on_batch: impl FnMut(Batch) -> VortexResult<()>,
 ) -> VortexResult<usize> {
     let mut worker = scan.worker();
@@ -85,7 +89,7 @@ pub fn run_serial(
             Progress::Idle => {
                 while let Some(read) = scan.next_read(now()) {
                     let sent = now();
-                    let bytes = pread(file, read.span());
+                    let bytes = file.pread(read.span());
                     read.complete_timed(sent, now, bytes);
                 }
             }
@@ -248,7 +252,7 @@ thread::scope(|scope| -> VortexResult<()> {
                 let seen = read_bell.count();
                 if let Some(read) = scan.next_read(now()) {
                     let sent = now();
-                    let bytes = pread(&file, read.span());
+                    let bytes = file.pread(read.span());
                     read.complete_timed(sent, now, bytes);
                 } else if done.load(Ordering::Acquire) {
                     return;
@@ -383,7 +387,8 @@ In [`object-store.rs`](https://github.com/spiraldb/scandal/blob/develop/examples
 ```rust
 // A memory reservation can become available while every worker is asleep.
 let driver = Arc::clone(&readers);
-let wake_driver = tokio::spawn(async move {
+let mut wake_driver = JoinSet::new(); // Dropping the set aborts the task on every exit.
+wake_driver.spawn(async move {
     loop {
         let notified = reader_wake.notified();
         driver.spawn_readers();
@@ -426,7 +431,6 @@ let mut total = 0;
 while let Some(res) = tasks.join_next().await {
     total += res.map_err(|e| vortex_err!("{e}"))??;
 }
-wake_driver.abort();
 ```
 
 Each worker task loops until `Progress::Done` and returns its row count to the `JoinSet`. Yielding periodically keeps CPU-bound decoding from starving network tasks. Registering `progress.notified()` before `worker.step` closes the same lost-wakeup race as `Bell::count`. Calling `worker.handoff(None)` excludes asynchronous batch consumption from ScanDAL's host-cost estimate.

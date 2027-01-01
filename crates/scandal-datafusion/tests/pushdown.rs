@@ -491,9 +491,12 @@ async fn computed_projection_pushes_with_dynamic_filter_limit_and_residual() {
                     .stats()
                     .unwrap();
                 assert!(
-                    stats.reads < full_stats.reads && stats.bytes_read < full_stats.bytes_read,
+                    stats.reads < full_stats.reads
+                        && stats.bytes_read < full_stats.bytes_read
+                        && stats.pages_decoded < full_stats.pages_decoded,
                     "expected row groups/files skipped for {sql}: {stats:?} vs full {full_stats:?}"
                 );
+                #[cfg(feature = "counts")]
                 assert!(
                     stats.rows_decoded.iter().sum::<u64>() < 32_000,
                     "expected most row groups skipped for {sql}, decoded {:?}",
@@ -572,9 +575,11 @@ async fn computed_projection_pushes_with_dynamic_filter_limit_and_residual() {
                     .unwrap();
                 assert!(
                     stats.reads < full_unnest_stats.reads
-                        && stats.bytes_read < full_unnest_stats.bytes_read,
+                        && stats.bytes_read < full_unnest_stats.bytes_read
+                        && stats.pages_decoded < full_unnest_stats.pages_decoded,
                     "expected row groups/files skipped on unnest join: {stats:?} vs full {full_unnest_stats:?}"
                 );
+                #[cfg(feature = "counts")]
                 assert!(
                     stats.rows_decoded.iter().sum::<u64>() < 32_000,
                     "expected most row groups skipped on unnest join, decoded {:?}",
@@ -613,7 +618,12 @@ mod stats;
 async fn tuple_join_probes_literal_pairs_inside_the_scan() {
     let dir = TempDir::new().unwrap();
     let (paths, _) = write_probe_files(&dir, 1, 4_000);
-    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    let state = register_rules(
+        SessionStateBuilder::new()
+            .with_config(SessionConfig::new().with_target_partitions(1))
+            .with_default_features(),
+    );
+    let ctx = SessionContext::new_with_state(state.build());
     let probe = ScandalTable::open(paths, scandal_formats::defaults())
         .await
         .unwrap();

@@ -11,7 +11,7 @@ use arrow_schema::{DataType, Field, Schema};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use scandal::plan::Span;
-use vortex_buffer::ByteBuffer;
+use vortex_buffer::{BufferAllocatorRef, ByteBuffer, ByteBufferMut};
 use vortex_error::{VortexResult, vortex_err};
 
 pub use filter::{daily_refunds, refunds};
@@ -22,10 +22,17 @@ pub fn now() -> u64 {
     u64::try_from(START.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
-pub fn pread(file: &File, span: Span) -> VortexResult<ByteBuffer> {
-    let mut buf = vec![0; span.len as usize];
-    file.read_exact_at(&mut buf, span.offset)?;
-    Ok(buf.into())
+pub struct LocalFile {
+    file: File,
+    allocator: BufferAllocatorRef,
+}
+
+impl LocalFile {
+    pub fn pread(&self, span: Span) -> VortexResult<ByteBuffer> {
+        let mut buf = ByteBufferMut::zeroed_in(span.len as usize, self.allocator.clone());
+        self.file.read_exact_at(&mut buf, span.offset)?;
+        Ok(buf.freeze())
+    }
 }
 
 pub fn orders() -> VortexResult<Vec<u8>> {

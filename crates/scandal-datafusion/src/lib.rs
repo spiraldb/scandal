@@ -141,12 +141,14 @@ fn physical_rules(mut builder: SessionStateBuilder, enabled: bool) -> SessionSta
     for i in (0..rules.len()).rev() {
         let name = rules[i].name();
         let guarded = matches!(name, "FilterPushdown" | "FilterPushdown(Post)");
-        if name == "FilterPushdown(Post)" && pending {
-            rules.insert(i, Arc::new(exec::topk::PushTopN::Rows));
-            pending = false;
-        }
+        let top_n = name == "FilterPushdown(Post)" && pending;
+        // Keep the guard adjacent to the pass it protects.
         if guarded {
             rules.insert(i, guard());
+        }
+        if top_n {
+            rules.insert(i, Arc::new(exec::topk::PushTopN::Rows));
+            pending = false;
         }
     }
     if pending {

@@ -8,7 +8,7 @@ use scandal::fields::Path;
 use scandal::kernel::RowSet;
 use scandal::plan::Emit;
 use scandal::plan::{Cell, Children, ColumnPlan, Object, Plan};
-use scandal::scan::{LinkEstimate, Query, Wanted};
+use scandal::scan::{LinkEstimate, Query, Stats, Wanted};
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray};
 use vortex_array::dtype::{DType, Nullability, StructFields};
@@ -216,4 +216,26 @@ fn file_bloom_can_exclude_all_groups_before_describing_them() {
     let (rows, reads) = run(Arc::new(nested), emit, Some(filter), Wanted::All);
     assert_eq!(rows, vec![vec![Scalar::from(99i64)]]);
     assert!(reads.is_empty());
+}
+
+#[test]
+fn profile_distinguishes_zero_from_unmeasured_work() {
+    let stats = Stats::default();
+    let metrics = stats
+        .metrics()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(metrics.get("reads"), Some(&0));
+    for name in [
+        "late_rejections",
+        "max_pages_per_column",
+        "rows_decoded_0",
+        "late_tests_0",
+        "aggregate_work_0",
+    ] {
+        assert_eq!(
+            metrics.get(name),
+            cfg!(feature = "counters").then_some(&0),
+            "{name}"
+        );
+    }
 }
