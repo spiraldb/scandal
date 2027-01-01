@@ -18,9 +18,9 @@ Ready tasks sit in one lock-free FIFO queue where each entry pairs an operation 
 
 Inside a file, we decide whether to split a stretch at layout time, and again after filtering for projections and unordered aggregates. Pre-filter splits cut only logical row ranges, so workers share the underlying pages.
 
-Splitting a stretch finishes it sooner only until queued work already keeps every worker busy, or until an extra piece costs more to hand off than it saves. Every extra piece pays a dispatch cost. Dividing the output batches a stretch already spans creates no new batches, so the extra cost of assembling and handing off a batch applies only to pieces beyond that count.
+Splitting a stretch finishes it sooner only until queued work already keeps every worker busy, or until an extra piece costs more to hand off than it saves. Every extra piece pays a dispatch cost. A piece that creates another output batch also pays to assemble and hand it off. After filtering, pieces that only divide the batches a stretch already needs don't pay for that.
 
-We compute the split count from timings measured during the scan. Let *w* be the stretch's estimated work and *f* the floor: all queued work plus *w*, divided across the scan's workers. We stop at the number of workers, or at the first *k* pieces where:
+We compute the split count from timings measured during the scan. Let *w* be the stretch's estimated work and *f* the floor: all queued work plus *w*, divided across the scan's workers. We stop at the number of workers available, or at the first *k* pieces where:
 
 ```text
 w / k - max(w / (k + 1), f) <= handoff cost
@@ -33,7 +33,7 @@ w / k - max(w / (k + 1), f) <= handoff cost
 | Large, busy | 1,200 µs | 650 µs | 4 | 2 |
 | Very large, idle | 3,200 µs | 400 µs | 4 | 7 |
 
-*Table 1. Split counts for 8 workers, 5 µs dispatch cost, and 60 µs per extra batch. In the busy row, 4,000 µs of work is already queued.*
+*Table 1. Split counts after filtering, for 8 workers, 5 µs dispatch cost, and 60 µs per extra batch. In the busy row, 4,000 µs of work is already queued.*
 
 ## Going to sleep
 
@@ -53,7 +53,7 @@ A `LIMIT` without `ORDER BY` uses a second bit on that flag to count surviving r
 
 Ready tasks share one FIFO queue rather than per-worker work-stealing deques, so workers have no cache affinity. Mutexes guard waiter lists and per-stretch state. None spans I/O, though tiny pages at high core counts can contend on them.
 
-Seats are fixed when the scan opens, so concurrency cannot grow mid-scan. Each step also runs to completion without preemption.
+The number of seats is fixed when the scan opens and caps its concurrency. Each step also runs to completion without preemption.
 
 Ordered projections buffer completed batches until earlier stretches catch up. To avoid deadlock under a soft memory budget, the oldest unfinished stretch may exceed the budget so the scan keeps advancing ([Memory](memory.md)).
 

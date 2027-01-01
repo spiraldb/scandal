@@ -47,7 +47,7 @@ A `WHERE` clause drops both false and null, so `out` only rules out true whereas
 
 Floating-point bounds without a zero `NaN` count leave `NaN` possible, which blocks `in` or `out` depending on the host's float order.
 
-Outward-rounded string bounds stay sound for range tests and for `out` on equality. Unless marked exact, a rounded upper bound cannot meet the lower bound to prove `in` on equality or certify `MAX`.
+Outward-rounded string bounds stay sound for range tests and for `out` on equality. They rarely prove `in` on equality, which needs the lower and upper bound to meet, and a rounded bound cannot answer `MAX`.
 
 ## Filters that tighten
 

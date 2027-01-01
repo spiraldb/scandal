@@ -8,7 +8,7 @@ This is Vortex in memory for every file format: a dictionary from a Parquet, Lan
 
 ## Work per entry, lookup per row
 
-On a dictionary or run-encoded column, a filter, function or group key scales with the number of entries or runs rather than rows. Only code lookups and unencoded columns scale with the row count.
+On a dictionary or run-encoded column, the cost of a filter or a function follows the number of entries or runs. Looking up codes and reading unencoded columns still follow the number of rows.
 
 Consider a 1,000,000-row Parquet row group of `orders` with no nulls, read by one DataFusion worker. The `status` column has five dictionary entries, two match across 200,000 rows, and `amount` holds integers:
 
@@ -56,13 +56,13 @@ For a returned column, we keep the transformed entries with the dictionary and s
 
 An integer sum avoids plain values whenever file statistics settle it under the host's overflow rules or the encoding has a direct sum. Vortex multiplies a run's value by its length and a constant by its row count. We expand and add only when no direct path exists or the sum could overflow. `MIN` and `MAX` also run on dictionaries, runs and several other encodings.
 
-Grouping by one dictionary column indexes accumulators by code instead of hashing values. On Parquet without a filter, `SELECT status, count(*) … GROUP BY status` counts codes directly from the compressed page without unpacking them: a run of repeated codes adds its length to one counter. [Aggregates](aggregates.md) covers when to group in the scan.
+Grouping by one dictionary column indexes accumulators by code instead of hashing values. On Parquet without a filter, `SELECT status, count(*) … GROUP BY status` counts codes without writing them out as a column. A run of repeated codes adds its length to one counter. [Aggregates](aggregates.md) covers when to group in the scan.
 
-Order-sensitive aggregates and multi-column groups must expand first. Floating-point sums depend on addition order, so neither a stored total nor run multiplication can replace adding each value.
+Floating-point sums depend on the order of additions, so a total stored in the file can't replace adding the values.
 
 ## Handing over to the host
 
-Because DuckDB has constant, sequence and dictionary vectors, the [DuckDB adapter](../engines/duckdb.md) passes constants and dictionaries unchanged. It turns runs into a dictionary vector of run values, or a constant for a batch inside one run, so DuckDB's operators keep using the encoding.
+Because DuckDB has constant, sequence and dictionary vectors, the [DuckDB adapter](../engines/duckdb.md) can pass on constants and dictionaries. When fewer rows survive than the dictionary has entries, it may copy the values instead. It turns runs into a dictionary vector of run values, or a constant for a batch inside one run, so DuckDB's operators keep using the encoding.
 
 [DataFusion](../engines/datafusion.md) and Polars expect Arrow arrays, so export selects surviving rows, expands dictionaries and widens decimals where Arrow asks. For compatible numbers, dates and decimals without nulls, one pass writes into the final buffer. Strings, nested types and columns with nulls use Vortex's general Arrow conversion.
 
@@ -72,6 +72,6 @@ The Vortex reader keeps file arrays as written. The Parquet, Lance and Arrow rea
 
 An encoded column can pin memory when a few surviving rows keep a large page alive. When fewer than half the rows survive, we check whether copying them frees the rest.
 
-A function runs in the scan only if the [adapter](../reference/glossary.md#adapter "The code that connects ScanDAL to one host, such as the DuckDB adapter.") passes it down. The DuckDB adapter pushes down functions in filters, grouping keys and measures. A function in the final `SELECT` list alone stays in DuckDB, which applies it to the dictionary vector.
+A function runs in the scan only if the [adapter](../reference/glossary.md#adapter "The code that connects ScanDAL to one host, such as the DuckDB adapter.") passes it down. The DuckDB adapter pushes down functions in filters, grouping keys and measures. Most functions that appear only in the final `SELECT` list stay in DuckDB, which applies them to the dictionary vector. String and list lengths are exceptions.
 
 Source: [`dict_filter.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/kernel/dict_filter.rs), [`project.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/kernel/project.rs), [`group_by/`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/kernel/group_by), [`exporter/`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/exporter).

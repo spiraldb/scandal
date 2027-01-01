@@ -14,7 +14,7 @@ In-memory pins last only for one open handle. For saved addresses, we serialize 
 
 ## Sharing pages across batches
 
-Answering one batch at a time repeats page reads and decodes whenever batches hit the same page. Through `Gather`, the host instead announces upcoming batches ahead, can cancel unneeded ones, and collects results in announcement order. We group a prefix of announced batches into one wave, bounded by available [memory](memory.md) and the cost of delaying the oldest batch. Addresses across the wave route together by file, row group, and page so each touched page is read and decoded once. We then scatter values back into each batch in request order with duplicates intact.
+Answering one batch at a time repeats page reads and decodes whenever batches hit the same page. Through `Gather`, the host instead announces upcoming batches ahead, can cancel unneeded ones, and collects results in announcement order. We group a prefix of announced batches into one wave, bounded by available [memory](memory.md) and the cost of delaying the oldest batch. Addresses across the wave route together by file, row group, and page so the batches share the read and the decode of each touched page. We then scatter values back into each batch in request order with duplicates intact.
 
 Reads use the scan's pull-based queue, so demand can change until a transfer starts. Cancelling a batch drops queued pages no remaining batch wants. Nearby byte ranges from different batches can merge within the coalescing and memory budgets.
 

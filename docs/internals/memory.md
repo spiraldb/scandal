@@ -14,7 +14,7 @@ Sharing the budget creates the same deadlock between scans. Two scans can each h
 
 We break both deadlocks by giving each operation one protected path that may exceed the limit. While a scan works through stretches, that path is its oldest unfinished stretch together with every read, decode, and overlapping filter it needs. A metadata load protects its next read when none is in flight, and a random-access lookup protects its first untaken batch. A paused scan holding the budget overdrawn cannot stall a sibling scan, because the sibling still advances its own oldest stretch.
 
-Speculative work stops at the budget, while protected work borrows past it and pays the overdraft back as batches finish. If a later stretch decodes a page into an array larger than the remaining budget, the worker discards the result and defers the decode until that stretch becomes the oldest and can exceed the limit.
+Speculative work stops at the budget, while protected work borrows past it and pays the overdraft back as batches finish. If a later stretch decodes a page into an array larger than the remaining budget, the worker discards the result. It decodes the page again when enough memory is free, or when that stretch has become the oldest and may exceed the limit.
 
 ## Charges follow buffers
 

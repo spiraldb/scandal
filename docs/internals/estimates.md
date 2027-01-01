@@ -26,7 +26,7 @@ We merge [conditions](../reference/glossary.md#condition "One of the parts of a 
 
 Footers hold no joint histograms. Multiplying single-column selectivities assumes independence and severely underestimates correlated columns such as date and fiscal quarter. Taking the smallest single-column estimate assumes full correlation and overestimates independent filters.
 
-For top-level `AND`-ed equality and `IN` conditions with distinct counts, we take the geometric mean of both extremes. Let *I* be the row count from multiplying selectivities independently, and *C* the smallest single-column estimate among them:
+For top-level `AND`-ed equality and `IN` conditions with distinct counts, we take the geometric mean of both extremes. Let *I* be the row count from multiplying selectivities independently, rounded up at each step, and *C* the smallest single-column estimate among them:
 
 ```text
 lookup rows = floor(sqrt(I · C))

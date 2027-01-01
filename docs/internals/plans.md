@@ -6,15 +6,15 @@ In ScanDAL, a format returns a plan rather than batches ([Add a file format](../
 
 ## Separate nodes for separate reads
 
-We split a dictionary column into two subplans: entries and integer codes. Hiding the dictionary inside a page decoder would force the scan to fetch the codes first. With two subplans, ScanDAL can test the entries first, filter on codes, and keep results dictionary-encoded ([Staying encoded](encoded.md)). If no entry in a row-group dictionary matches, the code pages are skipped.
+We split a dictionary column into two subplans: entries and integer codes. Hiding the dictionary inside a page decoder would force the scan to fetch the codes first. With two subplans, ScanDAL can test the entries first, filter on codes, and keep results dictionary-encoded ([Staying encoded](encoded.md)). If no entry in a row-group dictionary matches, the code pages need no decoding and often no read.
 
-Vortex and Lance store null flags apart from values and use the same split. A nullable column wraps non-nullable values with a boolean subplan for the flags, so `COUNT` and `IS NULL` read only the flags, for scalars and structs alike.
+Where a Vortex or Lance layout stores null flags apart from the values, we use the same split. The nullable column wraps non-nullable values with a boolean subplan for the flags, so `COUNT` and `IS NULL` read only the flags, for scalars and structs alike.
 
 A deletion node pairs a file or table plan with a boolean delete mask that carries its own statistics. When a manifest reports zero deletes, that statistic settles the check without opening the mask ([The evidence lattice](evidence.md)).
 
 ## Unread structure and refinements
 
-A format returns a plan before footers and page indexes are read. Parsing them up front would spend round trips and memory on unused metadata. Instead, the plan wraps any structure that can wait in a [cell](../reference/glossary.md#cell "A part of a plan that may still have to be read. Until then it holds the bytes it needs and the function that turns them into a value."), a placeholder for a value that ScanDAL resolves only when the query needs it.
+A plan exists before footers and page indexes are read. Parsing them up front would spend round trips and memory on unused metadata. Instead, the plan wraps any structure that can wait in a [cell](../reference/glossary.md#cell "A part of a plan that may still have to be read. Until then it holds the bytes it needs and the function that turns them into a value."), a placeholder for a value that ScanDAL resolves only when the query needs it.
 
 A cell names the byte ranges or other cells it needs and gives a pure parser to build the value. ScanDAL stores the resolved result in the scan under the cell's identity. Copies of a cell share that identity, so an index used for both statistics and layout is read and parsed once. When the initial read falls short, as with a large Parquet footer, the parser asks for the missing range ([I/O scheduling](io.md)).
 

@@ -6,7 +6,7 @@ ScanDAL prices every scheduling choice in one unit: the time a step is expected 
 
 ## Ordering conditions
 
-We measure four quantities for each condition while a scan runs. Two are rates: `c` is the share of rows the condition removes, and `e` is the share of [stretches](../reference/glossary.md#stretch "A range of rows in a file that is filtered together.") it leaves empty. The other two are times for one stretch: `P` is the time to read and decode the condition's pages, and `R` is the time to test its rows.
+We measure four quantities for each condition while a scan runs. Two are rates: `c` is the share of rows the condition removes, and `e` is the estimated share of [stretches](../reference/glossary.md#stretch "A range of rows in a file that is filtered together.") it leaves empty. The other two are times for one stretch: `P` is the time to read and decode the condition's pages, and `R` is the time to test its rows.
 
 Assuming independence, the expected time per stretch for a sequence of conditions is the sum of each step's page and row work:
 
@@ -14,7 +14,7 @@ Assuming independence, the expected time per stretch for a sequence of condition
 T = Σ ( Pᵢ · (1 − e₁)⋯(1 − eᵢ₋₁)  +  Rᵢ · (1 − c₁)⋯(1 − cᵢ₋₁) )
 ```
 
-The output columns form the final term: their pages are read only for surviving stretches, and their values are assembled only for surviving rows. When two conditions share a column, whichever runs first pays its page cost, and the second sees zero for that column.
+The output columns form the final term: their pages are charged to surviving stretches, and their assembly to surviving rows. When two conditions share a column, whichever runs first pays its page cost, and the second sees zero for that column.
 
 For two conditions on different columns, comparing the two orders cancels every common term and leaves what each saves of the other's cost. Condition 1 goes first when:
 
@@ -68,7 +68,7 @@ debt    =  (tries + 1)² / (successes + 1)
 
 Here `saving` is what remains of a success after paying the fact's price. Once credit covers debt, we price the fact as if it succeeded with probability `credit / (credit + debt)`, and read it if it is then worth its price. Once the measured success rate justifies the price on its own, credit no longer matters.
 
-Because debt grows with the square of the number of tries, the wait after each failure widens quadratically. For a fact that never helps, total tries grow only with the cube root of the stretches scanned. When a success would save three times the price, a useless fact gets five tries in 100 stretches and fewer than sixty in 100,000.
+Because debt grows with the square of the number of tries, the wait after each failure widens quadratically. For a fact that never helps, total tries grow only with the cube root of the stretches scanned. When reading a fact costs a third of what a success would save, a useless fact gets five tries in 100 stretches and fewer than sixty in 100,000.
 
 ## Limits
 

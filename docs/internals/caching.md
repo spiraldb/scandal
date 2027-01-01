@@ -35,7 +35,7 @@ Remote footers outrank both large dictionaries and local footers on first sight,
 
 ## Admitting large by-products
 
-Admitting every value on first sight lets a one-time scan flush the cache with large by-products, such as an embedded dictionary parsed from an already-read column chunk. An entry that issued its own read already paid for a trip to storage, so it enters on first build. A by-product enters on first build only when it stays within its byte range or one round trip of transfer. Larger by-products keep only their key until a second build proves reuse.
+Admitting every value on first sight lets a one-time scan flush the cache with large by-products, such as an embedded dictionary parsed from an already-read column chunk. An entry that issued its own read already paid for a trip to storage, so it enters on first build. A by-product enters on first build only when it's no larger than its byte range, or than the bytes one of the active reads could transfer in a round trip. Larger by-products keep only their key until a second build proves reuse.
 
 ## Effect on planning
 

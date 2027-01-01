@@ -20,13 +20,13 @@ A [fact](../reference/glossary.md#fact "Something known about stored values with
 
 Checked integer sums fail this test even when the stored total is exact. A file of 64-bit signed integers spanning the full range can record a sum of 10, yet summing in physical order can overflow on a prefix before later negative values cancel it back to 10. We fold a stored sum for a checked integer aggregate only when the scan's row count and column bounds prove no prefix can overflow. Floating-point sums never use stored totals, because rounding depends on accumulation order.
 
-Column bounds can answer `MIN` or `MAX` only when a row is known to attain the bound. Parquet often truncates string bounds. A wider bound still prunes safely because it hides no match, yet it cannot answer `MIN` or `MAX` unless both bounds coincide with no nulls. Floating-point extrema also need a known `NaN` count, because a `NaN` can change the result under the host's float order. They reject zero bounds as well, because statistics may not distinguish `-0.0` from `+0.0`.
+Column bounds can answer `MIN` or `MAX` only when a row is known to attain the bound. Parquet often truncates string bounds. A wider bound still prunes safely because it hides no match, yet it cannot answer `MIN` or `MAX` unless both bounds coincide with no nulls. Unless the aggregate ignores `NaN`, floating-point extrema also need a known `NaN` count, because a `NaN` can change the result under the host's float order. They reject zero bounds as well, because statistics may not distinguish `-0.0` from `+0.0`.
 
 ## Optional local grouping
 
 Grouped aggregates, including `DISTINCT`, emit partial batches whose keys may repeat across batches and workers. Because the host merges those partials either way, local grouping in the scan is optional. It saves hash-table work in the host when many rows share a key, such as `status` in `orders`, and does the work twice when keys are nearly unique.
 
-When adjacent rows share a key, we can collapse consecutive runs in a batch without hashing or sorting. We do so only when the host merges saved outweigh the cost of gathering one representative and its states per run. Otherwise we skip local reduction and emit one-row partial states instead.
+When adjacent rows share a key, we can collapse consecutive runs in a batch without hashing or sorting. We normally do so when the host merges saved outweigh the cost of gathering one representative and its states per run. Otherwise we skip local reduction and emit one-row partial states instead.
 
 On a high-cardinality table, trying to group each batch still wastes CPU. Workers share atomic counters of input rows and emitted partial groups across completed batches, including one-row states. Once at least 16,384 rows are observed and the cumulative groups-to-rows ratio exceeds 75%, local grouping turns off for the rest of the scan and workers stream one-row states straight to the host. Waiting for 16,384 rows prevents a short prefix from triggering the switch on medium-cardinality data, such as 4,000 groups across 64,000 rows.
 

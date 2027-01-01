@@ -2,7 +2,7 @@
 
 Most file readers run a fixed sequence. They read the footer, then prune, filter, and fetch the remaining columns for one row group after another. On object storage, each stage can wait for a round trip. Putting those stages in series stalls reads and decoding that could already run.
 
-In ScanDAL, we drop that sequence and keep only the order the work depends on. A footer must be read before the pages it describes. A filter must finish before we know which rows to return, though other columns can be fetched earlier. Files wait for each other only when a `LIMIT` or an ordered result ties them together at the end. We decide the rest when a thread or a read slot is free, from what the scan has measured so far.
+In ScanDAL, we drop that sequence and keep only the order the work depends on. A footer must be read before the pages it describes. A filter must finish before we know which rows to return, though other columns can be fetched earlier. Files can be opened and decoded at the same time, and a `LIMIT` or an ordered result ties them together at the end. We decide the rest when a thread or a read slot is free, from what the scan has measured so far.
 
 ## Separating description from execution
 
@@ -33,7 +33,7 @@ A stretch that finishes early may have to wait for its neighbour before the page
 
 ## Tasks
 
-Parsing a footer, testing a stretch, decoding a page, and assembling a batch are each a [task](../reference/glossary.md#task "One step of work, such as decoding a page or testing a condition on a stretch."). A task depends only on its inputs: byte ranges, decoded pages, and filter results. Tasks of different files don't wait for each other.
+Parsing a footer, testing a stretch, decoding a page, and assembling a batch are each a [task](../reference/glossary.md#task "One step of work, such as decoding a page or testing a condition on a stretch."). A task depends only on its inputs: byte ranges, decoded pages, and filter results. Tasks of different files can run at the same time.
 
 Only correctness dependencies belong in the graph. A read whose byte range is known need not wait for a filter. Fetching early can waste a read if no rows survive, but it is never wrong; whether it pays is a question of [cost](cost.md). Statistics and Bloom filters can settle a stretch without a test, and they may arrive early, late, or never ([The evidence lattice](evidence.md)).
 

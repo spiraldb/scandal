@@ -6,7 +6,7 @@ We start at once and let the filter count from the moment it arrives. It produce
 
 ## Why late rejection is safe
 
-The host tests every surviving row itself: a join probes its hash table, and Top-N sorts its inputs. A runtime filter can therefore arrive late, tighten mid-scan, or never appear. Even when present, we skip row-level tests whenever evaluating them costs more than leaving them to the host ([cost model](cost.md)).
+The host tests every surviving row itself: a join probes its hash table, and Top-N sorts its inputs. A runtime filter can therefore arrive late, tighten mid-scan, or never appear. Even when present, we skip row-level tests that cost more than they save, and retry them now and then in case that changes ([cost model](cost.md)).
 
 Only `out` is final. For a pushed-down static [condition](../reference/glossary.md#condition "One of the parts of a filter that are joined by AND."), proving a page `in` settles it for good. For a runtime filter, `in` holds only for the version that produced it; a tighter version opens those rows again ([Filters that tighten](evidence.md#filters-that-tighten)).
 
@@ -28,7 +28,7 @@ Testing a row group's or page's `[lo, hi]` bounds against the keys finds those g
 
 A pushed-down Top-N (`ORDER BY ... LIMIT n`) builds its own runtime filter, with *K* equal to *n* plus any `OFFSET`. Once a worker has *K* rows, it publishes its *K*-th key as a cutoff that tightens as better rows appear. The cutoff starts empty, so physical file order defeats pruning when values improve from file to file.
 
-When physical output order is unneeded, we visit the most promising files, row groups and stretches first. Across consecutive runs with bounds in memory, we sort by best possible key so early reads set a tight cutoff.
+When physical output order is unneeded, we visit the most promising files, row groups and stretches first. Where bounds are in memory and separate the candidates, we sort by best possible key so early reads set a tight cutoff.
 
 Table 1 compares both orders on four million-row `orders` files with catalog bounds, one worker, and tenth-largest amounts of 195, 440, 780 and 950.
 
@@ -43,7 +43,7 @@ Table 1 compares both orders on four million-row `orders` files with catalog bou
 
 Visiting File 4 first sets `amount >= 950`, which rules out Files 1, 2 and even File 3 despite its overlap with File 4.
 
-Cutoffs stay inclusive (`>=` for descending, `<=` for ascending) because equal keys must survive. A tie on the leading key can win on a trailing key, and when ScanDAL sorts on only a prefix of the sort keys, the host needs all ties to finish sorting. For multi-key sorts we also publish a leading-key bound, so pages that cannot tie it skip trailing sort columns.
+Cutoffs stay inclusive (`>=` for descending, `<=` for ascending) because equal keys must survive. A tie on the leading key can win on a trailing key, and when ScanDAL sorts on only a prefix of the sort keys, the host needs all ties to finish sorting. For multi-key sorts we also publish a leading-key bound, which can spare reads of the trailing sort columns.
 
 Output-only columns are decoded only for winners after the final Top-N merge; evicted stretches are discarded without decoding them.
 
@@ -72,6 +72,6 @@ A late filter drops queued ranges and skips empty pages, while in-flight reads f
 
 Top-N visit ordering uses only bounds already in memory. We never wait for unread footers to pick a better order, so files without prior bounds open in file order.
 
-If any static `WHERE` condition can fail, plain Top-N ranks surviving rows locally without a cutoff, since skipping a losing file could hide an error. Grouped Top-N withholds its cutoff whenever a filter or aggregate input can fail.
+If any static `WHERE` condition can fail, a plain Top-N doesn't share its cutoff between workers or use it to skip files, since a skipped file could hide an error. Grouped Top-N withholds its cutoff whenever a filter or aggregate input can fail.
 
 Source: [`condition.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition.rs), [`advice.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/advice.rs), [`order.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/order.rs), [`topn.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/topn.rs).

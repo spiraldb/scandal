@@ -6,7 +6,7 @@ A list column with separately addressable elements spans two row spaces. Parent 
 
 ## Filtering in two row spaces
 
-Decoding starts in parent space, where parent filters run as in any other scan. For the surviving parents, we decode only the offsets that bound their lists. Queries that ask only for list length or nullability finish here without reading an element page.
+Parent filters run as in any other scan, and a filter on the elements can be ordered among them. For parents still under consideration, we decode only the offsets that bound their lists. Queries that ask only for list length or nullability finish here without reading an element page.
 
 With a filter on the elements, late materialization repeats in element space. Element statistics prune unread pages first. On a list of structs whose fields are stored separately, we decode the filtered field next and read other projected fields only for surviving elements.
 
@@ -31,13 +31,13 @@ Every parent column shares that array of run ends, so a list of thousands of ite
 
 Dividing an `UNNEST` scan by parent rows misjudges the work, because a small stretch of parents can hold millions of elements. We therefore defer splitting output work until expansion, when the surviving elements and run ends give the exact expanded row count. We slice that output into host-sized batches on the output queue, so several workers can deliver one stretch in parallel and a long list can be split across batches.
 
-A `LIMIT` counts expanded rows. For each stretch, we compute each parent's cumulative output count, stop the scan at the parent that reaches the limit, and trim trailing elements from that last list. When surviving elements map one-to-one to output rows in order, such as with ordinary offsets and no parent filter, decoding stops at the element page that fills the limit, even in the middle of a list.
+A `LIMIT` counts expanded rows. For each stretch, we compute each parent's cumulative output count, stop the scan at the parent that reaches the limit, and trim trailing elements from that last list. When surviving elements map one-to-one to output rows in order, such as with ordinary offsets and no parent filter, decoding can stop within an element page that fills the limit, even in the middle of a list.
 
 ## Deriving lists from Parquet levels
 
 Parquet has no offsets; it stores a repetition level and a definition level beside every leaf value. We read each leaf column with our flat page decoders and derive list offsets and enclosing validity from those levels. In a list of structs, the smallest compressed leaf supplies the shared offsets and validity, while sibling leaves decode their own values independently.
 
-A Parquet page cannot always be read on its own, because a list may begin on the previous page. To decode a page independently, the offset index must record each page's first parent row and column-index level histograms must give its element count. With both, each leaf keeps its own page boundaries. Without histograms, we still split at parent row boundaries shared across leaves. Without a page index, or when a list continues onto the next page, we decode the row group in order.
+A Parquet page cannot always be read on its own, because a list may begin on the previous page. To decode a page independently, the offset index must record each page's first parent row and column-index level histograms must give its element count. With both at hand, each leaf keeps its own page boundaries. Without histograms, we still split at parent row boundaries shared across leaves. Without a page index, or when a list continues onto the next page, we decode the row group in order.
 
 ## Limits
 
