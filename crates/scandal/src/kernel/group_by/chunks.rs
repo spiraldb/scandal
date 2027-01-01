@@ -99,15 +99,18 @@ pub(super) fn changes(
     let prim = codes.clone().execute::<PrimitiveArray>(ctx)?;
     let valid = prim.validity()?.execute_mask(prim.len(), ctx)?;
     match_each_integer_ptype!(prim.ptype(), |T| {
-        let pairs = starts[1..].iter_mut().zip(prim.as_slice::<T>().windows(2));
+        let input = prim.as_slice::<T>();
+        let starts = &mut starts[1..];
+        let prev = &input[..starts.len()];
+        let curr = &input[1..=starts.len()];
         if valid.all_true() {
-            for (start, pair) in pairs {
-                *start |= pair[0] != pair[1];
+            for i in 0..starts.len() {
+                starts[i] |= prev[i] != curr[i];
             }
         } else {
-            for (i, (start, pair)) in pairs.enumerate() {
+            for i in 0..starts.len() {
                 let left = valid.value(i);
-                *start |= left != valid.value(i + 1) || left && pair[0] != pair[1];
+                starts[i] |= left != valid.value(i + 1) || left && prev[i] != curr[i];
             }
         }
     });
