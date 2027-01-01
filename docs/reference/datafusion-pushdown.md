@@ -17,7 +17,7 @@ DataFusion's standard hooks push column pruning, scalar projections, table-scan 
 | [`GROUP BY ... ORDER BY key LIMIT k`](#grouped-top-n) | `emit=group_by(...)`, `top_n=...`, `complete=false` | `scandal_group_topn` | `register_rules_with_aggregates(..., false)` or filter |
 | [Retained aggregate with computed inputs](#computed-aggregate-inputs) | `AggregateExec` over `emit=project(...)` | `scandal_scalar_inputs` | `with_projection_pushdown(false)` or filter |
 | [`LEFT JOIN ... GROUP BY a.k` with `COUNT(b.c)`](#left-join-match-counts) | Logical `Aggregate(count)` below `Left Join` | `scandal_preaggregate_join_counts` | `register_rules_with_join_counts(..., false)` |
-| [Single-column `UNNEST(list_col)`](#list-unnesting) | `emit=unnest(...)`, `element_filter`, `post_filter` | `scandal_unnest_pushdown` | `with_projection_pushdown(false)` or filter |
+| [`UNNEST` of one or more lists](#list-unnesting) | `emit=unnest(...)`, `element_filter`, `post_filter` | `scandal_unnest_pushdown` | `with_projection_pushdown(false)` or filter |
 | [Inner join on virtual row position](#joins-on-row-position) | `PositionGather` | `scandal_position_join` | Filter rule by name |
 
 Every rule row in the table above requires `register_rules` or its aggregate and join-count variants unless marked as a hook.
@@ -43,6 +43,10 @@ Column pruning always applies. Moving computed expressions into `emit=project(..
 - Each fixed-width computed expression reads no input columns, reads at least one wider or variable-width input column, or frees at least two input columns that are neither direct outputs nor needed by residual expressions.
 
 When only some expressions qualify, those move into `emit=project(...)` and a smaller `ProjectionExec` stays above `ScandalExec` for the rest.
+
+When DataFusion casts a variable-length integer list to a list of doubles for `list_sum`, ScanDAL converts each element while adding it. It also recognizes sums of `list_transform` over the element's `IS NOT NULL` test or equality with an integer literal. Look for `scandal.list_reduce` in the scan expression. The sum skips nulls and returns null when there are no summands.
+
+A filter that remains in DataFusion can reuse a computed output by name. The `scandal_reuse_filter_outputs` rule requires a deterministic expression that every branch of the filter evaluates. All filter inputs must be available in the output, and moving the projection must preserve any guards on expressions that can fail.
 
 ## Filters
 
@@ -247,6 +251,8 @@ Both aggregate forms require:
 
 On one partition, `ScandalExec(..., emit=aggregate(...))` replaces ordinary `AggregateExec` completely. On multiple partitions, `AggregateExec(Final)` stays above `CoalescePartitionsExec`. Decimal `AVG` and ungrouped `DISTINCT` `COUNT`, `SUM`, and `AVG` always keep `AggregateExec(Final)` even on one partition, whereas `MIN(DISTINCT ...)` and `MAX(DISTINCT ...)` run as ordinary extrema.
 
+For an ungrouped `COUNT(DISTINCT expr)` over an `Int64` expression, including a nested field, ScanDAL can pass lists of distinct non-null keys directly to DataFusion's final merge. Ordinary counts can travel alongside those lists. This requires a plan that delivers partial states to the final aggregate without an intervening operator that needs individual keys.
+
 ## Grouped aggregates
 
 `scandal_aggregate_pushdown` replaces partial `GROUP BY` and `SELECT DISTINCT` operators with `ScandalExec(..., emit=group_by(...))` ([Aggregates](../internals/aggregates.md)). ScanDAL emits mergeable partial rows or keys and may pass through uncombined rows, including duplicate keys within one batch, when adaptive grouping turns off. DataFusion therefore always keeps `AggregateExec(Final...)` above `ScandalExec` to merge duplicate keys within and across batches. Partial `AVG` emits two state columns, a nullable `UInt64` count and a `Float64` or decimal sum, while other aggregates emit one state column.
@@ -349,7 +355,7 @@ This rewrite requires:
 
 ## List unnesting
 
-`scandal_unnest_pushdown` replaces a single-column `UnnestExec` and its surrounding filters and projections with `emit=unnest(...)` on `ScandalExec` ([Lists and UNNEST](../internals/lists.md)).
+`scandal_unnest_pushdown` replaces an `UnnestExec` over one or more lists and its surrounding filters and projections with `emit=unnest(...)` on `ScandalExec` ([Lists and UNNEST](../internals/lists.md)).
 
 ```sql
 SELECT customer, tag
@@ -366,11 +372,13 @@ Pushing `UNNEST` requires:
 - `with_projection_pushdown(true)` and non-hash outer partitioning.
 - A plain `ScandalExec` with no `limit`, `skip`, `position`, `top_n`, or inexact filters.
 - Below `UnnestExec`, non-volatile projections and exact, non-dynamic Vortex filters.
-- Depth-1 expansion of one list column or nested struct list field, keeping the column count unchanged and leaving any enclosing struct intact.
-- Other input expressions disjoint from the expanded list's field path.
+- Depth-1 expansion of list columns or list fields in structs, keeping the column count unchanged and leaving any enclosing struct intact.
+- Other input expressions disjoint from each expanded list's field path.
 - No `fetch` on any `FilterExec` directly above or below `UnnestExec`.
 
-Outer filters above `UnnestExec` land in three places:
+When one expansion produces a list of structs for a second `UNNEST`, DataFusion performs the second expansion. If only named fields of its elements are used, ScanDAL can skip the other fields while reading the first list. Selecting the whole element keeps all fields.
+
+For side-by-side lists, ScanDAL pads each shorter list with nulls before applying pushed predicates in `post_filter`. For one list, outer filters above `UnnestExec` land in three places:
 
 - `element_filter`: infallible pure-element conditions when null lists are dropped, or when a pure-element filter such as `tag = 'rush'` rejects null elements.
 - `post_filter`: mixed, fallible, or null-preserving conditions.

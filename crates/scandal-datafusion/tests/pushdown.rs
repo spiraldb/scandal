@@ -643,3 +643,39 @@ async fn tuple_join_probes_literal_pairs_inside_the_scan() {
     let stats = scan.downcast_ref::<ScandalExec>().unwrap().stats().unwrap();
     assert_eq!(stats.rows_delivered, 2);
 }
+
+#[tokio::test]
+async fn list_reductions_consume_integer_children_before_cast_or_transform() {
+    let dir = TempDir::new().unwrap();
+    let (paths, batches) = write_probe_files(&dir, 1, 64);
+    let mut config = SessionConfig::new().with_target_partitions(1);
+    config.options_mut().sql_parser.dialect = datafusion::common::config::Dialect::DuckDB;
+    let state = register_rules(
+        SessionStateBuilder::new()
+            .with_config(config)
+            .with_default_features(),
+    );
+    let ctx = SessionContext::new_with_state(state.build());
+    ctx.register_batch("reference", batches[0].clone()).unwrap();
+    let table = ScandalTable::open(paths, scandal_formats::defaults())
+        .await
+        .unwrap();
+    ctx.register_table("t", Arc::new(table)).unwrap();
+    let sql = "SELECT list_sum(xs) AS total,
+                      list_sum(list_transform(xs, lambda g: g IS NOT NULL)) AS present,
+                      list_sum(list_transform(xs, lambda g: g = 2)) AS matches
+               FROM t ORDER BY 1,2,3";
+    let plan = ctx
+        .sql(sql)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let text = displayable(plan.as_ref()).indent(false).to_string();
+    assert_eq!(text.matches("scandal.list_reduce").count(), 3, "{text}");
+    assert_eq!(
+        run_formatted(&ctx, sql).await,
+        run_formatted(&ctx, &sql.replace("FROM t", "FROM reference")).await,
+    );
+}

@@ -1,8 +1,9 @@
 //! Expand a decoded list, keeping repeated parent values encoded as runs.
 mod filter;
 mod output;
+mod zip;
 
-use scandal_list::{Kind, Mapping};
+use scandal_list::{Kind, Mapping, Resolved};
 
 use vortex_array::arrays::fixed_size_list::{FixedSizeListArrayExt, FixedSizeListArraySlotsExt};
 use vortex_array::arrays::list::ListArraySlotsExt;
@@ -30,15 +31,24 @@ use crate::plan::{FieldMaskExt, UnnestSpec};
 use crate::scan::Batch;
 use filter::materialize_filter_preserving_encodings;
 use std::sync::Arc;
-use vortex_array::dtype::FieldMask;
+use vortex_array::dtype::{FieldMask, FieldPath};
 use vortex_array::expr::BoundExpression;
 use vortex_functions::list_transform::ListTransform;
+
+/// Siblings need their own field masks but share the same expanded rows.
+#[derive(Clone)]
+pub(crate) struct Sibling {
+    pub column: usize,
+    path: FieldPath,
+    pub masks: Vec<FieldMask>,
+}
 
 /// The predicate and output share the same element coordinates. Only the
 /// parent fields needed to decide a post-filter are required before a limit.
 #[derive(Clone)]
 pub(crate) struct Expansion {
-    pub list_path: vortex_array::dtype::FieldPath,
+    pub list_path: FieldPath,
+    pub siblings: Vec<Sibling>,
     pub null_handling: crate::plan::UnnestNullHandling,
     pub element_filter: Option<BoundExpression>,
     pub post_filter: Option<VortexResult<BoundExpression>>,
@@ -53,9 +63,14 @@ pub(crate) struct Expansion {
 }
 
 impl Expansion {
+    fn paths(&self) -> impl Iterator<Item = &FieldPath> {
+        std::iter::once(&self.list_path).chain(self.siblings.iter().map(|s| &s.path))
+    }
+
     pub fn bind(
         mut spec: UnnestSpec,
         masks: UnnestMaskSplit,
+        references: &[FieldMask],
         row: &DType,
         element: &DType,
         fields: &mut Fields,
@@ -82,13 +97,27 @@ impl Expansion {
             .map(ScanMasks::referenced_field_masks);
         let post_input = post.as_ref().map(|m| m.project_dtype(row));
         let mut paths = post.unwrap_or_default();
-        paths.push(FieldMask::Exact(spec.list_path.clone()));
+        paths.extend(spec.paths().cloned().map(FieldMask::Exact));
         let dependencies = fields.read(paths)?;
         let count = fields.input(
             &dependencies,
             &BoundExpression::new_root(fields.root.dtype.clone()),
         )?;
+        let mut siblings = Vec::with_capacity(spec.zip_paths.len());
+        for path in spec.zip_paths {
+            let field = fields.named(path.parts())?;
+            let masks = path
+                .parts()
+                .iter()
+                .fold(references.to_vec(), |masks, part| masks.step(part));
+            siblings.push(Sibling {
+                column: fields.take_list(&field),
+                path,
+                masks,
+            });
+        }
         Ok(Self {
+            siblings,
             count,
             column: fields.take_list(list),
             element: element.clone(),
@@ -215,11 +244,54 @@ impl Expansion {
         if m == 0 {
             return Ok(None);
         }
-        let (list_arr, ancestor_valid_bits) = extract_list_array_and_ancestor_validity(
-            &decoded.array,
-            self.list_path.parts(),
-            exec_ctx,
-        )?;
+        if !self.siblings.is_empty() {
+            return self.zip(decoded, counts, exec_ctx);
+        }
+        let input = ListInput::read(&decoded.array, &self.list_path, exec_ctx)?;
+        let map = input.resolve(m)?;
+        let elements = &input.elements;
+        let synthetic = self.null_handling.preserves_nulls()
+            && map.spans().any(|l| {
+                l.kind() != Kind::Elements && l.unnest_count(self.null_handling, true) != 0
+            })
+            && self.null_passes(exec_ctx)?;
+        let project = self.input_dtype(counts.is_some()).is_some() && self.masks.project_element;
+        let (map, selected) =
+            if map.rows().is_empty() || (!project && self.predicates()?.is_empty()) {
+                (map, None)
+            } else {
+                let selected = select_elements(elements, map.rows(), exec_ctx.allocator())?;
+                let (rows, filtered) =
+                    self.predicates()?
+                        .select_elements(map.rows().clone(), selected, exec_ctx)?;
+                let selected = if project && !rows.is_empty() {
+                    Some(materialize_filter_preserving_encodings(filtered, exec_ctx)?)
+                } else {
+                    None
+                };
+                let map = if rows.len() == map.rows().len() {
+                    map
+                } else {
+                    map.retain(&rows)
+                };
+                (map, selected)
+            };
+        self.assemble(decoded, &map, synthetic, selected, counts, exec_ctx)
+    }
+}
+
+struct ListInput {
+    offsets: PrimitiveArray,
+    sizes: Option<PrimitiveArray>,
+    valid: Option<Vec<bool>>,
+    elements: ArrayRef,
+}
+
+impl ListInput {
+    fn read(root: &ArrayRef, path: &FieldPath, exec_ctx: &mut ExecutionCtx) -> VortexResult<Self> {
+        let m = root.len();
+        let (list_arr, ancestor_valid_bits) =
+            extract_list_array_and_ancestor_validity(root, path.parts(), exec_ctx)?;
         let list_resolved = if NonLazyListLike::matches(&list_arr) {
             list_arr
         } else {
@@ -258,50 +330,32 @@ impl Expansion {
                     view.elements(),
                 )
             } else {
-                vortex_bail!("expected list at {}", self.list_path)
+                vortex_bail!("expected list at {}", path)
             };
-        let offsets = offsets.as_slice::<u64>();
-        let mapping = match &sizes {
+        Ok(Self {
+            offsets,
+            sizes,
+            valid,
+            elements: elements.clone(),
+        })
+    }
+
+    fn resolve(&self, m: usize) -> VortexResult<Resolved<'_, u64>> {
+        let offsets = self.offsets.as_slice::<u64>();
+        let mapping = match &self.sizes {
             Some(sizes) => Mapping::Views {
                 offsets,
                 sizes: sizes.as_slice::<u64>(),
             },
             None => Mapping::Offsets(offsets),
         };
-        let map = mapping
+        mapping
             .resolve_packed(
                 &RowSet::from_range(0..m as u64),
-                valid.as_deref(),
-                elements.len() as u64,
+                self.valid.as_deref(),
+                self.elements.len() as u64,
             )
-            .map_err(|e| vortex_err!("invalid UNNEST lists: {e:?}"))?;
-        let synthetic = self.null_handling.preserves_nulls()
-            && map.spans().any(|l| {
-                l.kind() != Kind::Elements && l.unnest_count(self.null_handling, true) != 0
-            })
-            && self.null_passes(exec_ctx)?;
-        let project = self.input_dtype(counts.is_some()).is_some() && self.masks.project_element;
-        let (map, selected) =
-            if map.rows().is_empty() || (!project && self.predicates()?.is_empty()) {
-                (map, None)
-            } else {
-                let selected = select_elements(elements, map.rows(), exec_ctx.allocator())?;
-                let (rows, filtered) =
-                    self.predicates()?
-                        .select_elements(map.rows().clone(), selected, exec_ctx)?;
-                let selected = if project && !rows.is_empty() {
-                    Some(materialize_filter_preserving_encodings(filtered, exec_ctx)?)
-                } else {
-                    None
-                };
-                let map = if rows.len() == map.rows().len() {
-                    map
-                } else {
-                    map.retain(&rows)
-                };
-                (map, selected)
-            };
-        self.assemble(decoded, &map, synthetic, selected, counts, exec_ctx)
+            .map_err(|e| vortex_err!("invalid UNNEST lists: {e:?}"))
     }
 }
 

@@ -17,6 +17,7 @@
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_lambda_expression.hpp"
 
 using namespace duckdb;
 
@@ -68,6 +69,14 @@ extern "C" duckdb_logical_type duckdb_vx_expr_get_return_type(duckdb_vx_expr ffi
     D_ASSERT(ffi_expr);
     auto expr = reinterpret_cast<Expression *>(ffi_expr);
     return reinterpret_cast<duckdb_logical_type>(const_cast<LogicalType *>(&expr->GetReturnType()));
+}
+
+extern "C" duckdb_vx_expr duckdb_vx_unary_lambda(duckdb_vx_expr raw) {
+    auto &expr = *reinterpret_cast<Expression *>(raw);
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_LAMBDA) return nullptr;
+    auto &lambda = expr.Cast<BoundLambdaExpression>();
+    if (lambda.ParameterCount() != 1 || !lambda.Captures().empty()) return nullptr;
+    return reinterpret_cast<duckdb_vx_expr>(lambda.LambdaExpr().get());
 }
 
 extern "C" size_t duckdb_vx_struct_index(duckdb_vx_expr expr) {

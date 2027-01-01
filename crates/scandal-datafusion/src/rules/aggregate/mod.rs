@@ -68,7 +68,7 @@ pub trait AggregateSource: ExecutionPlan + Sized {
 /// Rewrites ungrouped `AggregateExec` (`COUNT(*)`, `COUNT(expr)`, `MIN(expr)`, `MAX(expr)`,
 /// `SUM(expr)`, `AVG(expr)`) over [`ScandalExec`] directly onto
 /// `ScanEmit::Aggregate`, and `DISTINCT` / `GROUP BY` onto `ScanEmit::GroupBy`. Ungrouped
-/// `COUNT(DISTINCT i64_column)` sends bounded partial states to DataFusion for the final union,
+/// `COUNT(DISTINCT i64_expr)` sends bounded partial states to DataFusion for the final union,
 /// even on one partition.
 #[derive(Debug, Clone)]
 pub struct AggregatePushdownRule<T = ScandalExec>(PhantomData<T>);

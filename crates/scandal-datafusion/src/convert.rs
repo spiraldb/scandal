@@ -13,6 +13,7 @@ use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, Column, Liter
 use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr_common::physical_expr::is_volatile;
 use scandal::kernel::decimal::{self, DecimalMath, Output};
+use scandal::kernel::list_reduce::ListReduce;
 use vortex_array::VortexSessionExecute;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::scalar::NumericOperator;
@@ -146,6 +147,9 @@ impl ExpressionConverter {
         else {
             return Ok(self.basic(expr, schema));
         };
+        let converted =
+            ListReduce::fuse(&converted, || self.0.arrow().from_arrow_schema(schema).ok())
+                .unwrap_or(converted);
         match Self::integer_math_mode(expr, schema)? {
             // Vortex's built-in `Binary(Add|Sub|Mul)` is checked (errors on integer overflow),
             // matching DataFusion's `fail_on_overflow = true`.

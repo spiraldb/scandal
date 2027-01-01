@@ -13,6 +13,7 @@ void plan_projections(LogicalOperator &plan);
 bool BuiltinsOnly(const Expression &expr);
 
 using LogicalOperatorPtr = unique_ptr<LogicalOperator>;
+void reuse_filter_outputs(LogicalOperatorPtr &plan);
 
 
 struct ColumnRemap {

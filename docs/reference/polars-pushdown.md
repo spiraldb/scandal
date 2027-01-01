@@ -163,7 +163,7 @@ scandal.collect(
 
 Conditions beyond [Opt-in collection](#collection-rewrite-rules):
 
-- `.explode(col)` names a single list or fixed-size list column.
+- `.explode(col)` names a single list or fixed-size list column. Multi-column `.explode(["a", "b"])` stays in Polars because it must raise an error when the lengths differ.
 - `empty_as_null=True` with `keep_nulls=False` stays in Polars. The other three flag combinations push down.
 
 ## Top-N

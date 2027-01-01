@@ -40,16 +40,30 @@ fn fixture() -> scandal_plan {
             .unwrap()
             .into_array(),
     );
+    let other = ColumnPlan::resident(
+        FixedSizeListArray::try_new(
+            PrimitiveArray::from_iter(20i64..25).into_array(),
+            1,
+            Validity::NonNullable,
+            5,
+        )
+        .unwrap()
+        .into_array(),
+    );
     let dtype = DType::Struct(
         StructFields::new(
-            ["id", "items"].into(),
-            vec![ids.dtype().clone(), lists.dtype().clone()],
+            ["id", "items", "other"].into(),
+            vec![
+                ids.dtype().clone(),
+                lists.dtype().clone(),
+                other.dtype().clone(),
+            ],
         ),
         Nullability::NonNullable,
     );
     scandal_plan {
         session: new_scan_session(),
-        plan: Arc::new(Plan::group(5, dtype, Children::resident(vec![ids, lists])).unwrap()),
+        plan: Arc::new(Plan::group(5, dtype, Children::resident(vec![ids, lists, other])).unwrap()),
     }
 }
 
@@ -239,6 +253,47 @@ fn all_emit_kinds_preserve_values_and_positions() {
         scandal_emit {
             kind: SCANDAL_UNNEST,
             unnest: &spec,
+            ..Default::default()
+        },
+    );
+}
+
+#[test]
+fn zipped_unnest_preserves_parent_positions_and_padding() {
+    let plan = fixture();
+    let path = FieldPath::from_name("items");
+    let zip = vec![FieldPath::from_name("other")];
+    let row = UnnestSpec::virtual_row_dtype_zipped(
+        plan.plan.dtype(),
+        &path,
+        &zip,
+        UnnestNullHandling::Drop,
+    )
+    .unwrap();
+    let unnest = UnnestSpec::new(path, col("other").bind(&row).unwrap()).with_zip_paths(zip);
+    let name = "items".into();
+    let sibling = "other".into();
+    let other = encode(col("other"));
+    let additional = scandal_list_path {
+        names: &sibling,
+        len: 1,
+    };
+    let spec = scandal_zipped_unnest {
+        first: scandal_unnest {
+            list_path: &name,
+            list_path_len: 1,
+            projection: other.as_slice().into(),
+            ..Default::default()
+        },
+        zip_paths: &additional,
+        zip_paths_len: 1,
+    };
+    compare(
+        &plan,
+        Emit::unnest(unnest),
+        scandal_emit {
+            kind: SCANDAL_ZIPPED_UNNEST,
+            unnest: std::ptr::from_ref(&spec).cast(),
             ..Default::default()
         },
     );

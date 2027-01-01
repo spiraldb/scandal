@@ -28,7 +28,7 @@ CREATE TEMP TABLE picked_rows AS SELECT 0::UBIGINT AS pos;
 | Aggregates, no `GROUP BY` | `Aggregations:` | `UNGROUPED_AGGREGATE` removed | [Ungrouped aggregates](#ungrouped-aggregates) |
 | `GROUP BY` aggregates | `Grouped Keys:`, `Grouped Measures:` | `HASH_GROUP_BY` stays | [Grouped aggregates](#grouped-aggregates) |
 | `SELECT DISTINCT` | `Grouped Keys:` | `HASH_GROUP_BY` stays | [Distinct](#distinct) |
-| Single-column `UNNEST(list)` | `Unnest:` | `UNNEST` removed | [UNNEST](#unnest) |
+| `UNNEST` of one or more lists | `Unnest:` | `UNNEST` removed | [UNNEST](#unnest) |
 | `INNER JOIN` on `position` | `SCANDAL_TAKE` | Join removed | [Joins on row position](#joins-on-row-position) |
 | `ST_*` on Vortex geometry | `Filters:` | `FILTER` removed, joins stay | [Spatial filters and joins](#spatial-filters-and-joins) |
 
@@ -49,7 +49,7 @@ Natively translated expressions in [Projections](#projections) and [Filters](#fi
 | --- | --- |
 | Comparisons and logic | `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] DISTINCT FROM`, `BETWEEN`, `IN`, `NOT IN`, `IS [NOT] NULL`, `NOT`, `AND`, `OR` |
 | Strings | Case-sensitive `LIKE`/`NOT LIKE`, `contains`, `prefix`, `strlen` |
-| Lists and structs | One-argument `len`, `length`, `array_length` on `LIST` or `ARRAY`, `struct_extract` |
+| Lists and structs | One-argument `len`, `length`, `array_length` on `LIST` or `ARRAY`, `struct_extract`, integer `list_count` and `list_sum` as described below |
 | Casts and spatial | Infallible integer-to-integer casts, native Vortex spatial calls |
 
 `IN` and `NOT IN` require literal lists. `LIKE`, `NOT LIKE`, `contains`, and `prefix` require a constant pattern on `VARCHAR`.
@@ -77,7 +77,11 @@ SCANDAL_PARQUET
 - Whole-projection pushdown requires at least one computed output in a `PROJECTION` directly above a row-emitting `scandal_*` scan. That scan must have no `WITH ORDINALITY`, `UNNEST`, aggregate, or `DISTINCT`.
 - Every whole-projection output must use only [Native operations](#common-rules-and-native-operations) and match ScanDAL's emitted return type.
 
-When any output fails whole-projection pushdown, `SELECT projections:` has no `expr_N` slots and DuckDB evaluates the expressions in `PROJECTION`. Eligible `strlen`, list-length, and integer-cast columns can still push individually under their original names.
+When whole-projection pushdown fails, DuckDB can still push eligible `strlen`, list-length, and integer-cast columns individually under their original names. It can also push list reductions below expressions it evaluates itself.
+
+For variable-length lists of integers up to 64 bits, ScanDAL can return `list_count(v)` or `list_sum(v)` directly. It also sums the results of `list_transform(v, lambda x: x IS NOT NULL)` and comparisons of the form `x = 2` with an integer literal. An empty list has count zero and sum null. On a nonempty list of only nulls, the first predicate sums to zero and the comparison sums to null. DuckDB receives `BIGINT` counts and `HUGEINT` sums, so a surrounding division, cast or aggregate can keep its original semantics.
+
+A filter that remains in DuckDB can reuse a computed output by name. The rewrite requires a deterministic expression that every branch of the filter evaluates. All filter inputs must be available in the output, and moving the projection must preserve any guards on expressions that can fail.
 
 ## Filters
 
@@ -335,7 +339,7 @@ No `Grouped Measures` line appears. Differences from [Shared aggregate and disti
 
 ## UNNEST
 
-Single-column `UNNEST(list_col)` moves into the scan and removes DuckDB's `UNNEST` operator, pruning unread struct-element subfields and placing filters above `UNNEST` by the columns they reference ([Lists and UNNEST](../internals/lists.md)).
+`UNNEST` of one or more lists moves into the scan and removes DuckDB's `UNNEST` operator ([Lists and UNNEST](../internals/lists.md)). For side-by-side lists, predicates on any element run under `Unnest Post Filters:` after the scan pads shorter lists with nulls. For a single list, placement depends on which columns the filter references.
 
 | Columns referenced | Where the filter runs | Plan label |
 | --- | --- | --- |
@@ -361,14 +365,16 @@ SCANDAL_PARQUET
 
 Conditions beyond [Common rules](#common-rules-and-native-operations):
 
-- Expands a single list column directly from a row-emitting scan or through pass-through column-alias projections.
+- Expands one or more list columns directly from a row-emitting scan or through pass-through column-alias projections.
 - The scan has no multi-column table filters, no selected virtual row-number column, and no pushed projection expression on the list column.
 - Only `UNNEST` references the list column and its aliases, and no parent operator consumes child columns by position (such as `UNION` or `POSITIONAL JOIN`).
-- Any table filter on the list column is absent or a plain `IS NOT NULL`.
+- A single list allows a plain `IS NOT NULL` table filter. Side-by-side expansion requires no table filter on any expanded list.
 - Pushed element and post filters use [Native operations](#common-rules-and-native-operations) and reference only columns without pushed projection expressions.
 - Pushed element and post filters contain no subqueries, aggregates, windows, parameters, volatile functions, or throwing expressions.
 
 Unpushed element or post filters stay in a `FILTER` operator above the scan while `UNNEST` still pushes. Struct-element subfield pruning requires accessing the element exclusively through field extracts.
+
+When one expansion produces a list of structs for a second `UNNEST`, DuckDB performs the second expansion. If only named fields of its elements are used, ScanDAL can skip the other fields while reading the first list. Selecting the whole element keeps all fields.
 
 ## Joins on row position
 

@@ -819,7 +819,13 @@ impl File {
         covering(column, span).filter(move |&j| live.overlaps_range(column.2[j].rows.clone()))
     }
 
-    fn page_input(&self, col: usize, j: usize, selected: Option<&RowSet>) -> VortexResult<Inputs> {
+    fn page_input(
+        &self,
+        d: &Scheduler,
+        col: usize,
+        j: usize,
+        selected: Option<&RowSet>,
+    ) -> VortexResult<Inputs> {
         let column = &self.cols[col];
         let page = &column.2[j];
         // One outer slot can stand for a whole chunk in a file of many groups.
@@ -833,7 +839,7 @@ impl File {
                 .intersect(&RowSet::from_range(page.rows.clone()))
                 .shifted_back(base);
         }
-        Inputs::new(node, base, &rows, &self.scope)
+        Inputs::new(d, col, node, base, &rows, &self.scope)
     }
     fn install(&self, d: &Scheduler, i: usize, active: &[ConditionId]) -> VortexResult<usize> {
         let span = &self.strips[i].0;
@@ -859,7 +865,7 @@ impl File {
                 if column.2[j].get().is_some() {
                     continue;
                 }
-                let Some(input) = page.install(|| self.page_input(col, j, None))? else {
+                let Some(input) = page.install(|| self.page_input(d, col, j, None))? else {
                     continue;
                 };
                 let input = input.input.as_ref().unwrap();
@@ -1162,7 +1168,7 @@ impl File {
                                     .next()
                                     .is_some_and(|k| self.strips[k].1.get().is_none())
                             {
-                                slot.input = Some(self.page_input(col, near, None)?);
+                                slot.input = Some(self.page_input(d, col, near, None)?);
                             }
                             if let Some(other) = slot.input.as_mut() {
                                 other.held.extend(edge_cells.iter().cloned());

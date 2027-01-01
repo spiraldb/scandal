@@ -42,7 +42,7 @@ use super::ConvertCtx;
 use super::spatial::try_from_spatial_function;
 use super::try_from_expression_inner;
 
-fn from_bound_str(value: &ExpressionRef) -> Option<String> {
+pub(super) fn from_bound_str(value: &ExpressionRef) -> Option<String> {
     let BoundConstant(constant) = value.as_class()? else {
         return None;
     };
@@ -142,6 +142,9 @@ pub(super) fn try_from_bound_function(
     }
 
     let expr = match func.scalar_function.name() {
+        "list_aggr" | "list_aggregate" if matches!(ctx, ConvertCtx::Output(_)) => {
+            return Ok(super::list::reduction(func, return_type, ctx));
+        }
         "strlen" => {
             let children: Vec<_> = func.children().collect();
             vortex_ensure_eq!(children.len(), 1);

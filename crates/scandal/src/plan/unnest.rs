@@ -7,14 +7,17 @@ use vortex_error::{VortexResult, vortex_bail};
 
 pub use scandal_list::Policy as UnnestNullHandling;
 
-/// Specification for [`super::Emit::Unnest`]: fused `UNNEST` over a single `List` / `FixedSizeList`
-/// column path with two-phase element filtering, subfield pruning, and `RunEnd`-encoded parent
+/// Specification for [`super::Emit::Unnest`]: fused `UNNEST` over `List` / `FixedSizeList`
+/// column paths with two-phase element filtering, subfield pruning, and `RunEnd`-encoded parent
 /// columns.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnnestSpec {
     /// Path from `root_dtype` (`DType::Struct`) to the target `List` / `FixedSizeList` field
     /// (e.g. `FieldPath::from_name("lineitem_data")` or `[Field::Name("outer"), Field::Name("items")]`).
     pub list_path: FieldPath,
+    /// Other lists expanded alongside `list_path`, padded to the longest length per row.
+    /// Apply predicates after padding via `post_filter` when this is nonempty.
+    pub zip_paths: Vec<FieldPath>,
     /// Null and empty-list row expansion policy.
     pub null_handling: UnnestNullHandling,
     /// Optional pure-element predicate bound directly against `elem_dtype` (`root()` = element).
@@ -31,11 +34,23 @@ impl UnnestSpec {
     pub const fn new(list_path: FieldPath, projection: BoundExpression) -> Self {
         Self {
             list_path,
+            zip_paths: Vec::new(),
             null_handling: UnnestNullHandling::Drop,
             element_filter: None,
             post_filter: None,
             projection,
         }
+    }
+
+    /// Expand sibling lists side by side. Each output element can be null due to padding.
+    #[must_use]
+    pub fn with_zip_paths(mut self, paths: Vec<FieldPath>) -> Self {
+        self.zip_paths = paths;
+        self
+    }
+
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &FieldPath> {
+        std::iter::once(&self.list_path).chain(&self.zip_paths)
     }
 
     /// Sets [`Self::null_handling`].
@@ -111,6 +126,28 @@ impl UnnestSpec {
         null_handling: UnnestNullHandling,
     ) -> VortexResult<DType> {
         Self::virtual_row_dtype_parts(root_dtype, list_path.parts(), null_handling)
+    }
+
+    /// Bind all paths against the parent schema, then replace each list by
+    /// a nullable element. A duplicate or descendant would change alignment.
+    pub fn virtual_row_dtype_zipped(
+        root: &DType,
+        first: &FieldPath,
+        others: &[FieldPath],
+        policy: UnnestNullHandling,
+    ) -> VortexResult<DType> {
+        if others.is_empty() {
+            return Self::virtual_row_dtype(root, first, policy);
+        }
+        let mut row = root.clone();
+        for (i, path) in std::iter::once(first).chain(others).enumerate() {
+            if i != 0 && (path == first || others[..i - 1].contains(path)) {
+                vortex_bail!("duplicate UNNEST list path: {path}");
+            }
+            Self::resolve(root, path)?;
+            row = Self::virtual_row_dtype(&row, path, UnnestNullHandling::PreserveNulls)?;
+        }
+        Ok(row)
     }
 
     fn virtual_row_dtype_parts(

@@ -4,12 +4,38 @@
 use std::panic::Location;
 use std::sync::Arc;
 
-use vortex_array::dtype::{DType, Nullability};
+use vortex_array::dtype::{DType, Field, FieldMask, Nullability};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
-use super::{ColumnPlan, Shape};
+use super::{Cell, ColumnPlan, Fact, FieldMaskExt, FieldOrdinal, Shape};
 
 impl ColumnPlan {
+    /// Another way to open the same packed list. Reading this element field
+    /// also supplies the list boundaries and any enclosing validity.
+    pub fn with_list_levels(mut self, field: FieldOrdinal, source: Cell<Arc<Self>>) -> Self {
+        self.facts.push(Fact::ListLevels(field, source));
+        self
+    }
+
+    /// A single requested field can supply both boundaries and values in
+    /// one read. Keep the default source for length-only and wider requests.
+    pub(crate) fn list_levels(&self, masks: &[FieldMask]) -> Option<&Cell<Arc<Self>>> {
+        if self.facts.is_empty() || masks.is_empty() || masks.iter().any(FieldMask::matches_all) {
+            return None;
+        }
+        let element = self.dtype().as_list_element_opt()?;
+        let requested = masks
+            .step(&Field::ElementType)
+            .resolve_struct_indices(element);
+        let [only] = requested.as_slice() else {
+            return None;
+        };
+        self.facts.iter().find_map(|fact| match fact {
+            Fact::ListLevels(field, source) if field.0 == *only => Some(source),
+            _ => None,
+        })
+    }
+
     /// Lists of the type `dtype`, none of them null: lists that can be null are these below
     /// [`ColumnPlan::nullable`].
     ///

@@ -47,6 +47,14 @@ impl ExpressionRef {
         unsafe { LogicalType::borrow(cpp::duckdb_vx_expr_get_return_type(self.as_ptr())) }
     }
 
+    pub(crate) fn unary_lambda(&self) -> Option<&ExpressionRef> {
+        // SAFETY: a non-null body is owned by the borrowed lambda.
+        unsafe {
+            let body = cpp::duckdb_vx_unary_lambda(self.as_ptr());
+            (!body.is_null()).then(|| Expression::borrow(body))
+        }
+    }
+
     pub(crate) fn single_case(&self) -> Option<[&ExpressionRef; 3]> {
         let mut children = [ptr::null_mut(); 3];
         // The three expressions are owned by this CASE and borrowed together.

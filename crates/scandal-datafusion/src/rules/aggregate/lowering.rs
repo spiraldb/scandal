@@ -23,6 +23,7 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion_physical_expr_common::physical_expr::is_volatile;
 use scandal::plan::FieldOrdinal;
+use vortex_array::memory::MemorySessionExt;
 
 use super::super::{downcast_plan, peel_coop, supports_minmax_or_count_col};
 use super::AggregateSource;
@@ -353,21 +354,22 @@ pub(super) fn try_lower_aggs_full(
             {
                 return Ok(None);
             }
-            if keyed && supports_minmax_or_count_col(&dtype) {
-                let Some(expr) =
-                    convert_table_expr(&input, table_schema, scandal_exec.vortex_session())?
-                else {
-                    return Ok(None);
-                };
-                out.push(ScandalAggExpr::DistinctKey { expr });
-            } else if streamed
-                && dtype == DataType::Int64
-                && let Some(col) = direct_table_col(&input, table_schema)
-            {
-                out.push(ScandalAggExpr::DistinctInt64 { col });
-            } else {
+            if !supports_minmax_or_count_col(&dtype) || (streamed && dtype != DataType::Int64) {
                 return Ok(None);
             }
+            let Some(expr) =
+                convert_table_expr(&input, table_schema, scandal_exec.vortex_session())?
+            else {
+                return Ok(None);
+            };
+            out.push(if keyed {
+                ScandalAggExpr::DistinctKey { expr }
+            } else {
+                ScandalAggExpr::DistinctInt64 {
+                    expr,
+                    allocator: scandal_exec.vortex_session().allocator(),
+                }
+            });
             continue;
         }
         let state_or_ret = if is_partial {

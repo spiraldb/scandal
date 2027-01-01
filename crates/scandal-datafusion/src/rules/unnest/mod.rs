@@ -3,6 +3,7 @@
 
 mod context;
 mod expr;
+pub(crate) use expr::match_field_chain_ast;
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -32,8 +33,8 @@ use self::context::{
 };
 use self::expr::{
     build_virtual_list_ref_expr, classify_virtual_expr_refs, expr_disjoint_from_list_path,
-    extract_struct_field_chain, is_supported_arrow_list_type, match_field_chain_ast,
-    proves_null_element_rejected, replace_struct_field_recursive, substitute_columns,
+    extract_struct_field_chain, is_supported_arrow_list_type, proves_null_element_rejected,
+    replace_struct_field_recursive, substitute_columns,
 };
 use super::downcast_plan;
 use crate::convert::{ExpressionConverter, ProcessedProjection};
@@ -86,7 +87,9 @@ impl<T: UnnestSource> PhysicalOptimizerRule for ScandalUnnestRule<T> {
         plan.transform_down(|node| match try_rewrite_unnest_chain::<T>(&node)? {
             Some(rewritten) => Ok(Transformed::yes(rewritten)),
             None => Ok(Transformed::no(node)),
-        })
+        })?
+        .data
+        .transform_up(ScandalExec::project_nested)
         .map(|t| t.data)
     }
 
@@ -142,9 +145,11 @@ fn try_rewrite_unnest_chain<T: UnnestSource>(
         return Ok(None);
     };
     if !unnest.struct_column_indices().is_empty()
-        || unnest.list_column_indices().len() != 1
-        || unnest.list_column_indices()[0].depth != 1
-        || unnest.options().recursions.len() > 1
+        || unnest.list_column_indices().is_empty()
+        || unnest
+            .list_column_indices()
+            .iter()
+            .any(|list| list.depth != 1)
         || unnest.options().recursions.iter().any(|r| r.depth != 1)
         || unnest.schema().fields().len() != unnest.input().schema().fields().len()
     {
@@ -179,63 +184,60 @@ fn try_rewrite_unnest_chain<T: UnnestSource>(
     };
 
     let table_schema = input.schema;
-    let list_unnest = unnest.list_column_indices()[0];
-    let unnest_idx = list_unnest.index_in_input_schema;
-    let Some(list_in_expr) = cur_to_table.get(unnest_idx) else {
-        return Ok(None);
-    };
-    let Some((list_root_idx, list_path_names, list_leaf_field)) =
-        extract_struct_field_chain(list_in_expr, table_schema)
-    else {
-        return Ok(None);
-    };
-    if !is_supported_arrow_list_type(list_leaf_field.data_type()) {
-        return Ok(None);
-    }
-    let list_subpath = &list_path_names[1..];
-    for (i, expr) in cur_to_table.iter().enumerate() {
-        if i != unnest_idx && !expr_disjoint_from_list_path(expr, list_root_idx, list_subpath) {
+    // All sibling lists share the parent row. Bind against the original
+    // schema before replacing each list with its nullable padded element.
+    let mut lists = Vec::new();
+    let mut prelim_fields: Vec<FieldRef> = table_schema.fields().iter().map(Arc::clone).collect();
+    for list in unnest.list_column_indices() {
+        let slot = list.index_in_input_schema;
+        let Some((index, names, leaf)) = cur_to_table
+            .get(slot)
+            .and_then(|expr| extract_struct_field_chain(expr, table_schema))
+        else {
+            return Ok(None);
+        };
+        if !is_supported_arrow_list_type(leaf.data_type())
+            || cur_to_table.iter().enumerate().any(|(i, expr)| {
+                i != slot && !expr_disjoint_from_list_path(expr, index, &names[1..])
+            })
+        {
             return Ok(None);
         }
+        let elem = unnest.schema().field(slot).clone();
+        let nullable = Arc::new(elem.clone().with_name(leaf.name()).with_nullable(true));
+        let Some(replacement) =
+            replace_struct_field_recursive(&prelim_fields[index], &names[1..], &nullable)
+        else {
+            return Ok(None);
+        };
+        prelim_fields[index] = replacement;
+        lists.push((slot, index, names, leaf, elem));
     }
-
-    let list_path = FieldPath::from_iter(
-        list_path_names
-            .iter()
-            .map(|s| VxField::Name(FieldName::from(s.as_str()))),
-    );
-    let leaf_name = list_leaf_field.name().clone();
-    let unnest_elem_arrow_field = unnest.schema().field(unnest_idx).clone();
-
+    let prelim_virtual_schema =
+        Schema::new_with_metadata(prelim_fields, table_schema.metadata().clone());
+    let mut post_unnest_to_virtual = cur_to_table;
+    for (slot, index, names, _, _) in &lists {
+        post_unnest_to_virtual[*slot] =
+            build_virtual_list_ref_expr(*index, names, &prelim_virtual_schema)?;
+    }
+    let (_, list_root_idx, list_path_names, list_leaf_field, unnest_elem_arrow_field) = &lists[0];
+    let list_root_idx = *list_root_idx;
+    let list_subpath = &list_path_names[1..];
+    let mut paths = lists.iter().map(|(_, _, names, _, _)| {
+        FieldPath::from_iter(
+            names
+                .iter()
+                .map(|s| VxField::Name(FieldName::from(s.as_str()))),
+        )
+    });
+    let list_path = paths.next().expect("nonempty UNNEST");
+    let zip_paths: Vec<_> = paths.collect();
+    let zipped = !zip_paths.is_empty();
     let initial_null_handling = match unnest.options().null_handling {
         NullHandling::Drop => UnnestNullHandling::Drop,
         NullHandling::Preserve => UnnestNullHandling::PreserveNulls,
         NullHandling::PreserveAndExpandEmpty => UnnestNullHandling::PreserveNullsAndEmpty,
     };
-
-    let prelim_elem_field = Arc::new(
-        Field::new(
-            leaf_name.clone(),
-            unnest_elem_arrow_field.data_type().clone(),
-            true,
-        )
-        .with_metadata(unnest_elem_arrow_field.metadata().clone()),
-    );
-    let Some(prelim_root_field) = replace_struct_field_recursive(
-        &table_schema.fields()[list_root_idx],
-        list_subpath,
-        &prelim_elem_field,
-    ) else {
-        return Ok(None);
-    };
-    let mut prelim_fields: Vec<FieldRef> = table_schema.fields().iter().map(Arc::clone).collect();
-    prelim_fields[list_root_idx] = prelim_root_field;
-    let prelim_virtual_schema =
-        Schema::new_with_metadata(prelim_fields, table_schema.metadata().clone());
-
-    let mut post_unnest_to_virtual = cur_to_table;
-    post_unnest_to_virtual[unnest_idx] =
-        build_virtual_list_ref_expr(list_root_idx, &list_path_names, &prelim_virtual_schema)?;
 
     if let Some(mp) = mid_proj {
         let Some(mapped) = inline_proj_list(mp.expr(), &post_unnest_to_virtual)? else {
@@ -263,48 +265,55 @@ fn try_rewrite_unnest_chain<T: UnnestSource>(
         None
     };
 
-    let effective_null_handling = resolve_effective_null_handling(
-        initial_null_handling,
-        inlined_outer_filter.as_ref(),
-        list_root_idx,
-        list_subpath,
-        &unnest_elem_arrow_field,
-    );
-
-    let elem_nullable = match effective_null_handling {
-        UnnestNullHandling::Drop => match list_leaf_field.data_type() {
-            DataType::List(f)
-            | DataType::LargeList(f)
-            | DataType::ListView(f)
-            | DataType::LargeListView(f)
-            | DataType::FixedSizeList(f, _) => f.is_nullable(),
-            _ => unnest_elem_arrow_field.is_nullable(),
-        },
-        UnnestNullHandling::PreserveNulls | UnnestNullHandling::PreserveNullsAndEmpty => true,
-    };
-    let virtual_elem_field = Arc::new(
-        Field::new(
-            leaf_name,
-            unnest_elem_arrow_field.data_type().clone(),
-            elem_nullable,
+    let effective_null_handling = if zipped {
+        initial_null_handling
+    } else {
+        resolve_effective_null_handling(
+            initial_null_handling,
+            inlined_outer_filter.as_ref(),
+            list_root_idx,
+            list_subpath,
+            unnest_elem_arrow_field,
         )
-        .with_metadata(unnest_elem_arrow_field.metadata().clone()),
-    );
-    let Some(virtual_root_field) = replace_struct_field_recursive(
-        &table_schema.fields()[list_root_idx],
-        list_subpath,
-        &virtual_elem_field,
-    ) else {
-        return Ok(None);
     };
-    let mut virtual_fields: Vec<FieldRef> = table_schema.fields().iter().map(Arc::clone).collect();
-    virtual_fields[list_root_idx] = virtual_root_field;
-    let virtual_table_schema =
-        Schema::new_with_metadata(virtual_fields, table_schema.metadata().clone());
+
+    let elem_nullable = zipped
+        || match effective_null_handling {
+            UnnestNullHandling::Drop => match list_leaf_field.data_type() {
+                DataType::List(f)
+                | DataType::LargeList(f)
+                | DataType::ListView(f)
+                | DataType::LargeListView(f)
+                | DataType::FixedSizeList(f, _) => f.is_nullable(),
+                _ => unnest_elem_arrow_field.is_nullable(),
+            },
+            UnnestNullHandling::PreserveNulls | UnnestNullHandling::PreserveNullsAndEmpty => true,
+        };
+    let virtual_table_schema = if elem_nullable {
+        prelim_virtual_schema
+    } else {
+        let virtual_elem_field = Arc::new(
+            unnest_elem_arrow_field
+                .clone()
+                .with_name(list_leaf_field.name())
+                .with_nullable(false),
+        );
+        let Some(virtual_root_field) = replace_struct_field_recursive(
+            &table_schema.fields()[list_root_idx],
+            list_subpath,
+            &virtual_elem_field,
+        ) else {
+            return Ok(None);
+        };
+        let mut virtual_fields: Vec<FieldRef> =
+            table_schema.fields().iter().map(Arc::clone).collect();
+        virtual_fields[list_root_idx] = virtual_root_field;
+        Schema::new_with_metadata(virtual_fields, table_schema.metadata().clone())
+    };
 
     if list_path_names.len() > 1 && !elem_nullable {
         let exact_ref =
-            build_virtual_list_ref_expr(list_root_idx, &list_path_names, &virtual_table_schema)?;
+            build_virtual_list_ref_expr(list_root_idx, list_path_names, &virtual_table_schema)?;
         for expr in &mut post_unnest_to_virtual {
             *expr = refresh_nested_list_ref(expr, list_root_idx, list_subpath, &exact_ref)?;
         }
@@ -321,8 +330,9 @@ fn try_rewrite_unnest_chain<T: UnnestSource>(
             table_schema,
             &virtual_table_schema,
             list_root_idx,
-            &list_path_names,
+            list_path_names,
             effective_null_handling,
+            zipped,
             &mut parent_predicates,
             &mut element_filter_exprs,
             &mut post_filter_exprs,
@@ -369,9 +379,10 @@ fn try_rewrite_unnest_chain<T: UnnestSource>(
     let mut output_col_to_parent_table_expr = vec![None; scan_reference_schema.fields().len()];
     for (pe, leftover) in final_proj_exprs.iter().zip(leftover_projection.iter()) {
         if let Some(col) = leftover.expr.downcast_ref::<Column>()
-            && !classify_virtual_expr_refs(&pe.expr, list_root_idx, list_subpath).0
+            && lists.iter().all(|(_, index, names, _, _)| {
+                expr_disjoint_from_list_path(&pe.expr, *index, &names[1..])
+            })
             && !is_volatile(&pe.expr)
-            && expr_disjoint_from_list_path(&pe.expr, list_root_idx, list_subpath)
         {
             output_col_to_parent_table_expr[col.index()] = Some(Arc::clone(&pe.expr));
         }
@@ -389,6 +400,7 @@ fn try_rewrite_unnest_chain<T: UnnestSource>(
         dynamic_parent_filters,
         UnnestEmit {
             list_path,
+            zip_paths,
             null_handling: effective_null_handling,
             element_filter_exprs,
             post_filter_exprs,

@@ -29,6 +29,7 @@ use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_arrow::ExecuteArrowExt;
+use vortex_buffer::BufferAllocatorRef;
 use vortex_expr::Expression;
 
 use self::distinct::DistinctCount;
@@ -44,10 +45,10 @@ pub enum ScandalAggExpr {
         /// Unprojected table column index.
         col: FieldOrdinal,
     },
-    /// Distinct Int64 values for a list-state accumulator in partial mode.
+    /// One set of non-null Int64 expression values per scalar partial.
     DistinctInt64 {
-        /// Unprojected table column index.
-        col: FieldOrdinal,
+        expr: Expression,
+        allocator: BufferAllocatorRef,
     },
     /// Local key whose values feed the host's final DISTINCT union.
     DistinctKey { expr: Expression },
@@ -142,7 +143,10 @@ impl ScandalAggExpr {
                     "a DISTINCT key must be bound with the grouping keys".into(),
                 ));
             }
-            Self::DistinctInt64 { col } => field(col, DistinctCount.bind(AggregateEmptyOptions))?,
+            Self::DistinctInt64 { expr, allocator } => AggRequest::expr(
+                bind(expr)?,
+                DistinctCount(allocator.clone()).bind(AggregateEmptyOptions),
+            ),
             Self::CountCol { col } => field(col, VxCount.bind(opts))?,
             Self::CountExpr { expr } => AggRequest::expr(bind(expr)?, VxCount.bind(opts)),
             Self::Min { col, data_type } | Self::Max { col, data_type } => field(
@@ -329,7 +333,10 @@ impl ScandalAggExpr {
     /// state. Wrapping SUM already emits DataFusion's nullable integer state.
     pub(crate) fn supports_streaming_partial(&self) -> bool {
         match self {
-            Self::DistinctInt64 { .. } | Self::CountStar | Self::CountCol { .. } => true,
+            Self::DistinctInt64 { .. }
+            | Self::CountStar
+            | Self::CountCol { .. }
+            | Self::CountExpr { .. } => true,
             Self::Min { data_type, .. } | Self::Max { data_type, .. } => data_type.is_integer(),
             Self::Sum { data_type, .. } => matches!(data_type, DataType::Int64 | DataType::UInt64),
             _ => false,
@@ -387,7 +394,7 @@ pub fn output_agg_batch(
             Output::DistinctInt64 => {
                 let state = value
                     .ok_or_else(|| DataFusionError::Internal("Missing DISTINCT state".into()))?;
-                columns.push(DistinctCount::arrow_state(&state, target)?);
+                columns.push(DistinctCount::arrow_state(&state, target, ctx.allocator())?);
             }
             Output::Count => {
                 let count = i64::try_from(count_value(value.as_ref())?)

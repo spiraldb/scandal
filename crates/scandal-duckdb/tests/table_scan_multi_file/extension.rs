@@ -1202,3 +1202,58 @@ fn scan_progress_during_a_filtered_reduction() -> VortexResult<()> {
         Ok(())
     })
 }
+
+#[test]
+fn nested_field_demand_and_shared_filter_outputs() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET debug_verify_serializer=true")?;
+    conn.query(
+        "CREATE TABLE native AS SELECT i, xs::INTEGER[] AS xs, locations FROM (VALUES
+        (1, [1,2], [{'address': 4, 'lines': [{'n': 9, 'label': 'abc'}, NULL]}]),
+        (2, NULL, [{'address': 5, 'lines': []}]),
+        (3, [3,NULL], [NULL, {'address': 6, 'lines': [{'n': NULL, 'label':'def'}]}]),
+        (4, [], NULL)) t(i,xs,locations)",
+    )?;
+    let path = dir.path().display();
+    conn.query(&format!(
+        "COPY native TO '{path}/data.parquet' (FORMAT parquet)"
+    ))?;
+    let scan = format!("scandal_parquet('{path}/data.parquet')");
+    for fields in [
+        "frame.n",
+        "frame.n, frame::VARCHAR",
+        "frame.n, lines::VARCHAR",
+    ] {
+        let lines = if fields.contains("lines") {
+            "loc.lines AS lines,"
+        } else {
+            ""
+        };
+        let query = format!("SELECT address, {fields} FROM (SELECT loc.address AS address, {lines}
+            unnest(loc.lines) AS frame FROM (SELECT unnest(locations) AS loc FROM {{t}})) ORDER BY ALL");
+        assert_same(&conn, &scan, &query)?;
+    }
+    let query = "SELECT * FROM (SELECT i, list_sum(xs)::DOUBLE / 2 AS rate FROM {t})
+                 WHERE rate < 2 OR rate > 10 ORDER BY i";
+    let plan = rows(
+        &conn,
+        &format!("EXPLAIN (FORMAT JSON) {}", query.replace("{t}", &scan)),
+    )?;
+    assert_eq!(
+        format!("{plan:?}").matches("scandal.list_reduce").count(),
+        1,
+        "{plan:?}"
+    );
+    assert_same(&conn, &scan, query)?;
+    assert_same(
+        &conn,
+        &scan,
+        "SELECT i, CAST(CASE WHEN i=1 THEN 'bad' ELSE i::VARCHAR END AS INTEGER)
+         FROM {t} WHERE i<>1 AND
+         CAST(CASE WHEN i=1 THEN 'bad' ELSE i::VARCHAR END AS INTEGER) > 1 ORDER BY i",
+    )?;
+    Ok(())
+}

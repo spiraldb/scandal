@@ -170,7 +170,8 @@ fn build_unnest_elem_projection_expr(
 ) -> Option<Expression> {
     let projected = unnest.projected_subfields.as_ref()?;
     let struct_fields = elem_dtype.as_struct_fields_opt()?;
-    if projected.len() >= struct_fields.nfields()
+    if unnest.nested_subfields.is_empty()
+        && projected.len() >= struct_fields.nfields()
         && struct_fields
             .names()
             .iter()
@@ -180,10 +181,22 @@ fn build_unnest_elem_projection_expr(
     }
     let list_col_expr = get_item(unnest.list_col.as_str(), root());
     let mut packed_fields = Vec::with_capacity(struct_fields.nfields());
-    for (fname, fdtype) in struct_fields.names().iter().zip(struct_fields.fields()) {
+    for (i, (fname, fdtype)) in struct_fields
+        .names()
+        .iter()
+        .zip(struct_fields.fields())
+        .enumerate()
+    {
         let is_used = projected.iter().any(|u| u == fname.as_ref());
         let expr = if is_used {
-            get_item(fname.clone(), list_col_expr.clone())
+            let field = get_item(fname.clone(), list_col_expr.clone());
+            let children: Vec<_> = unnest
+                .nested_subfields
+                .chunks_exact(2)
+                .filter(|pair| pair[0] == i as u64)
+                .map(|pair| pair[1] as usize)
+                .collect();
+            UnnestSpec::project_list_fields(field.clone(), &fdtype, &children).unwrap_or(field)
         } else {
             lit(Scalar::null(fdtype.as_nullable()))
         };
@@ -296,7 +309,7 @@ pub(crate) fn bind_output(
         &predicates,
         use_scandal,
         &bind_data.dtype,
-        expansion.as_ref().map(|(u, _, elem)| (u.storage_idx, elem)),
+        expansion.as_ref().map(|(u, _, elem)| (*u, elem)),
     )?;
     let Projection {
         projection,
@@ -329,21 +342,29 @@ pub(crate) fn bind_output(
     );
 
     let emit = if let Some((unnest, list_path, elem_dtype)) = expansion {
-        let virtual_dtype =
-            UnnestSpec::virtual_row_dtype(&bind_data.dtype, &list_path, UnnestNullHandling::Drop)?;
+        let zip_paths = unnest.zip_paths(bind_data);
+        let virtual_dtype = UnnestSpec::virtual_row_dtype_zipped(
+            &bind_data.dtype,
+            &list_path,
+            &zip_paths,
+            UnnestNullHandling::Drop,
+        )?;
         let projection = optimize_and_bind(projection, &virtual_dtype)?;
-        let elements = unnest
-            .element_filters
-            .iter()
-            .cloned()
-            .chain(dynamic_elem_filters);
+        let mut elements = unnest.element_filters.clone();
+        let mut post = unnest.post_filters.clone();
+        if zip_paths.is_empty() {
+            elements.extend(dynamic_elem_filters);
+        } else {
+            post.extend(dynamic_elem_filters);
+        }
         let elem_filter = and_collect(elements)
             .map(|expr| optimize_and_bind(expr, &elem_dtype))
             .transpose()?;
-        let post_filter = and_collect(unnest.post_filters.clone())
+        let post_filter = and_collect(post)
             .map(|expr| optimize_and_bind(expr, &virtual_dtype))
             .transpose()?;
         let spec = UnnestSpec::new(list_path, projection)
+            .with_zip_paths(zip_paths)
             .with_element_filter(elem_filter)
             .with_post_filter(post_filter);
         Emit::unnest(spec)

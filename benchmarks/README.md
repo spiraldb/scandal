@@ -121,6 +121,83 @@ Compare unordered rows with multiplicity, preserving list order and null
 positions. U1 and U5 each return 415,100,000 rows. The DuckDB checker used by
 `run.py` rejects list cells, so use a consumer that handles nested results.
 
+### Short lists, unequal lengths and nested events
+
+[nested.sql](sql/nested.sql) is a standalone development suite. Build the
+inputs with [nested.py](nested.py) and Python DuckDB. The example uses the
+flat SF10 Parquet shards from above and four hours of public
+[GH Archive](https://www.gharchive.org/) events.
+
+```sh
+mkdir -p data/nested/raw
+for hour in 0 1 2 3; do
+  file="2024-10-01-$hour.json.gz"
+  curl -fsSL "https://data.gharchive.org/$file" -o "data/nested/raw/$file"
+done
+python3 benchmarks/nested.py data/nested --tpch data/tpch/parquet \
+  --events data/nested/raw/2024-10-01-[0-3].json.gz
+```
+
+Register each file in `data/nested/parquet` under its stem in each reader.
+Compare all rows, including nulls, in any order. Omit either input option
+to skip its table. The generator always writes `ragged`.
+
+| Queries | Table | Question |
+| --- | --- | --- |
+| N1–N3 | `order_lines` | How much does reading lengths, one leaf, or several leaves of the same repeated struct cost? |
+| N4–N5 | `ragged` | Do reductions distinguish null, empty and all-null lists? Does side-by-side expansion pad the shorter list with nulls? |
+| N6–N7 | `events` | Can a filter on a nested field or an expansion of pull request labels skip the sibling commit records? |
+
+Each order contains its one to seven lines in line number order. The default
+`--max-orderkey 3750000` selects a prefix by key regardless of shard boundaries.
+Check N1 and N2
+against the count and total quantity in flat `lineitem` with the same key
+bound. N3 derives from [TPC-H](https://www.tpc.org/tpch/) Q12. These are
+development measurements on a subset of the data.
+
+In `ragged`, one parent in 1,024 has 4,096 samples. The others have at most
+three. N4 has separate rows for null lengths and zero lengths, each with
+262,144 parents. N5 emits six groups covering 5,765,120 positions. Its
+weighted sum checks the pairing of values around a null element.
+
+The four archives contain 748,701 events. N6 counts 258,817 pushes to
+`main`. N7 counts 38,458 label occurrences on pull request events, including
+repeated observations of the same pull request. Neither query needs commit hashes.
+Check both formats against the archive totals. Agreement between readers
+of the same file can miss a conversion error.
+
+| Query | Group | Expected result in SELECT order |
+| --- | --- | --- |
+| N6 | All | 258817, 90850, 43299 |
+| N7 | Unmerged | false, 28385, 10724 |
+| N7 | Merged | true, 10073, 6252 |
+
+For a smaller conversion check, use a nullable Boolean column with no true
+values. Run this in DuckDB from the repository root.
+
+```sql
+COPY (
+    SELECT CASE WHEN i % 3 = 0 THEN NULL ELSE false END AS b
+    FROM range(8209) AS t(i)
+) TO 'flags.parquet' (FORMAT PARQUET, COMPRESSION ZSTD);
+```
+
+To check the upstream writer, build `upstream` and run the following command.
+Use a fresh destination for each attempt. The upstream conversion can
+intermittently turn false values into true values.
+
+```sh
+MODES=read VORTEX_SCAN_V2=0 target/release/examples/vortex_native_suites copy 1 0 flags
+```
+
+For comparison, convert the same Parquet input with `duckdb_native_suites`
+as below. With each file registered as `flags`, the following query must
+return `8209, 5472, 0`.
+
+```sql
+SELECT count(*), count(b), count(*) FILTER (WHERE b) FROM flags;
+```
+
 ### Convert the same files
 
 For Vortex, keep the Parquet and Vortex files side by side under the same
