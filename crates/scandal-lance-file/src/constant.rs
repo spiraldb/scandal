@@ -216,15 +216,12 @@ fn scalar(
         None if away => {
             let of = pages.clone();
             let span = pages.buffer(page, 0)?;
-            Some(
-                Cell::read(span, move |data| {
-                    let value = stored(&of, of.resident(data))?;
-                    let weight = usize::try_from(value.nbytes())
-                        .vortex_expect("buffer fits the address space");
-                    Ok(Step::Ready(value, weight))
-                })
-                .keyed_range::<ConstantLayout>(span, usize::from(pages.dtype.is_nullable())),
-            )
+            Some(Cell::read(Cell::bytes(span), move |data| {
+                let value = stored(&of, of.resident(&data))?;
+                let weight =
+                    usize::try_from(value.nbytes()).vortex_expect("buffer fits the address space");
+                Ok(Step::Ready(value, weight))
+            }))
         }
         None => None,
     };

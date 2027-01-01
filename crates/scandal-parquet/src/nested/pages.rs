@@ -9,7 +9,6 @@ use vortex_error::{VortexResult, vortex_err};
 
 use super::{Columns, Pack, Reader, Window};
 use vortex_array::dtype::DType;
-use vortex_array::memory::MemorySessionExt;
 
 impl Pack {
     pub(super) fn refine(self: &Arc<Self>) -> VortexResult<Columns> {
@@ -109,14 +108,7 @@ impl Pack {
                 );
             } else if !prefix.is_empty() {
                 let span = self.footer.need(&prefix)?;
-                let allocator = self.footer.session.allocator();
-                let dictionary = Cell::read(span, move |bytes| {
-                    Ok(Step::Ready(
-                        allocator.copy_from(bytes.as_slice()).freeze().into_bytes(),
-                        bytes.len(),
-                    ))
-                })
-                .keyed_range::<bytes::Bytes>(span, self.footer.ordinal(self.group, self.leaves[i]));
+                let dictionary = Window::chunk_bytes(span);
                 dictionaries.push((prefix, dictionary));
             }
         }

@@ -115,8 +115,8 @@ fn multi_page_required_and_optional_selections() -> VortexResult<()> {
             .map_err(|e| vortex_err!("{e}"))?,
     );
     let session = new_scan_session();
-    let schema_map = ParquetSchemaMap::try_new(&meta, ArrowReaderOptions::new(), &session)?;
-    let DType::Struct(sf, _) = schema_map.vortex_dtype() else {
+    let schema_map = ParquetSchemaMap::try_new(&meta, ArrowReaderOptions::new())?;
+    let DType::Struct(sf, _) = schema_map.vortex_dtype(&session)? else {
         return Err(vortex_err!("expected struct dtype"));
     };
     let mut ctx = session.create_execution_ctx();

@@ -144,10 +144,7 @@ pub(crate) fn array<T: Send + Sync + 'static>(
         .iter()
         .map(|block| {
             let span = file.segment(block.as_::<Flat>().segment_id())?;
-            Ok(
-                Cell::read(span, |bytes| Ok(Step::Ready(bytes.clone(), bytes.len())))
-                    .keyed_range::<Flat>(span, 0),
-            )
+            Ok(Cell::bytes(span))
         })
         .collect::<VortexResult<Vec<_>>>()?;
     let (file, dtype) = (Arc::clone(file), layout.dtype().clone());

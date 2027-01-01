@@ -3,6 +3,7 @@ use arrow_array::{ArrayRef, Int32Array, StringArray, StructArray};
 use arrow_schema::Field;
 use vortex_arrow::ArrowSessionExt;
 use vortex_buffer::ByteBufferMut;
+use vortex_file::DeserializeStep;
 use vortex_file::{WriteOptionsSessionExt, register_default_encodings};
 use vortex_io::runtime::single::block_on;
 use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
@@ -72,9 +73,10 @@ fn projected_stats_match_the_file_reader() -> VortexResult<()> {
         else {
             vortex_error::vortex_bail!("incomplete footer for complete fixture")
         };
-        let (DeserializeStep::Done(projected), Some(columns), _) =
-            read(&bytes, len, session.clone())?
-        else {
+        let Step::Ready(parsed, _) = read(bytes, len)? else {
+            vortex_error::vortex_bail!("incomplete footer for complete fixture")
+        };
+        let (projected, Some(columns)) = parsed.bind(&session)? else {
             vortex_error::vortex_bail!("incomplete footer for complete fixture")
         };
         assert!(columns.fields.iter().all(|f| f.get().is_none()));

@@ -183,7 +183,7 @@ impl File {
         let projection = selected.map(|s| Projection::new(&footer, s)).transpose()?;
         let dtype = match &projection {
             Some(p) => arrow_schema_to_vortex_dtype(&p.schema, &footer.session)?,
-            None => footer.schema.vortex_dtype().clone(),
+            None => footer.dtype.clone(),
         };
         let row_ends: Arc<[u64]> = row_ends.into();
         let groups: Arc<[usize]> = groups.into();
@@ -303,7 +303,7 @@ impl File {
                     let ends = Arc::clone(&self.row_ends);
                     let ordinals = Arc::clone(&self.groups);
                     let footer = Arc::clone(&self.footer);
-                    Cell::derived(Arc::clone(&footer.zones), field.0, move || {
+                    Cell::derived(move || {
                         stats::groups(&footer, field, Arc::clone(&ends), &ordinals)?
                             .ok_or_else(|| vortex_err!("missing column statistics"))
                     })
@@ -520,12 +520,8 @@ pub(crate) fn bloom(
     let owner = Arc::clone(footer);
     let physical = dtype.clone();
     let session = footer.session.clone();
-    let parsed = Cell::read(span, move |bytes| {
-        let filter = ParquetBloom::decode(bytes, owner.column(group, leaf)?)?;
-        Ok(Step::Ready(filter, bytes.len()))
-    })
-    .keyed_range::<ParquetBloom>(span, footer.ordinal(group, leaf));
-    let cell = Cell::read(parsed, move |filter| {
+    let cell = Cell::read(Cell::bytes(span), move |bytes| {
+        let filter = Arc::new(ParquetBloom::decode(&bytes, owner.column(group, leaf)?)?);
         let table = ZoneTable::try_new(
             physical.clone(),
             [rows].into(),

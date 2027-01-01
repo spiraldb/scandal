@@ -69,11 +69,6 @@ pub(crate) struct Pages {
 }
 
 impl Chunk {
-    // The descriptor for this chunk is fixed by the same pinned footer.
-    pub(crate) fn ordinal(&self) -> usize {
-        self.footer.ordinal(self.group, self.leaf)
-    }
-
     pub fn try_new(
         footer: &Arc<Footer>,
         group: usize,
@@ -184,7 +179,6 @@ impl Chunk {
             let dictionary = Dictionary::new(
                 span,
                 None,
-                self.ordinal(),
                 self.meta(),
                 &self.dtype,
                 &self.output,
@@ -270,8 +264,7 @@ impl Chunk {
                 vortex_ensure!(dict.is_none() && rows == 0, "unexpected dictionary page");
                 dict = Some(Dictionary::new(
                     self.footer.need(&(start..start + raw.len() as u64))?,
-                    Some(Cell::ready((head, raw))),
-                    self.ordinal(),
+                    Some(raw),
                     self.meta(),
                     &self.dtype,
                     &self.output,

@@ -163,7 +163,7 @@ Cell::indexed(plan.clone(), plan, move |plan, arrays| {
 })
 ```
 
-`formats.named` returns an error if the reader is unregistered. Pass the opened file cell as `file` and either `plan.clone()` or a derived index cell as `index`. On the first call, `arrays` is empty and the closure returns `Step::More` with the `ColumnPlan::array_value()?` cells to read while `Cell::indexed` retains the file's bytes. On the next call, `arrays` delivers the decoded arrays and the closure returns `Step::Ready`. See [`scandal-lance-table/src/deletes.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-lance-table/src/deletes.rs), [`scandal-delta/src/checkpoint.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-delta/src/checkpoint.rs), and [`scandal-iceberg/src/deletes.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-iceberg/src/deletes.rs).
+`formats.named` returns an error if the reader is unregistered. Pass the opened file cell as `file` and either `plan.clone()` or a derived index cell as `index`. On the first call, `arrays` is empty and the closure returns `Step::More` with the `ColumnPlan::array_value()?` cells to read while `Cell::indexed` retains the file's bytes. On the next call, `arrays` delivers the decoded arrays and the closure returns `Step::Ready`. The store can reuse the pinned input bytes across scans. Each scan runs the bound reader. See [`scandal-lance-table/src/deletes.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-lance-table/src/deletes.rs), [`scandal-delta/src/checkpoint.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-delta/src/checkpoint.rs), and [`scandal-iceberg/src/deletes.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-iceberg/src/deletes.rs).
 
 ## Bind schemas, defaults and partitions
 
@@ -237,10 +237,10 @@ Call `count.deleting(min, max)` for each delete mask on a file before `with_coun
 
 ## Cache metadata and hold shared cells
 
-For `Plan::holding`, `Cell::keyed`, `Cell::keyed_range`, `Cell::derived`, and key-uniqueness rules, see [Share parsed metadata across files and scans](file-format-api.md#share-parsed-metadata-across-files-and-scans) and [Metadata cache](../internals/caching.md). Table formats supply the object identity that enables cross-scan reuse:
+For `Plan::holding`, `Cell::keyed`, `Cell::keyed_range`, `Cell::derived`, and cache keys, see [Share parsed metadata across files and scans](file-format-api.md#share-parsed-metadata-across-files-and-scans) and [Metadata cache](../internals/caching.md). Table formats supply the object identity that enables cross-scan reuse:
 
 - **Snapshot objects.** Populate [`Object::revision`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/objects.rs) with a nonempty validator whenever `(name, revision)` guarantees immutable bytes, as in [`scandal-iceberg/src/lib.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-iceberg/src/lib.rs). Leave `Object::revision` empty for mutable paths without a validator.
 - **Immutable lookups.** Use [`Lookup::read_immutable`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/lookup.rs) when metadata or delete paths are write-once so the host publishes an immutable revision during lookup.
-- **Manifest keying.** Key only cells whose output depends solely on pinned bytes, never query predicates or snapshot options. In [`scandal-iceberg/src/open.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-iceberg/src/open.rs), Iceberg keys the cell that parses the manifest list's raw bytes (`Cell::keyed::<Listing>(0, size, 0)`), not the outer cell that filters manifests against the query predicate.
+- **Manifest keying.** [Iceberg](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-iceberg/src/open.rs) shares the manifest list bytes with `Cell::bytes(span(0, size)?)`. Each scan filters the manifests with its own predicate.
 
 Verify a table format against ScanDAL's test harnesses in [Test a format or an engine](../extend/testing.md).

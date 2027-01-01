@@ -46,14 +46,13 @@ pub fn latest(paths: impl IntoIterator<Item = String>, hint: Option<u64>) -> Vor
 }
 
 pub fn hint(size: u64) -> VortexResult<Cell<u64>> {
-    Ok(Cell::read(span(0, size)?, |bytes| {
+    Ok(Cell::keyed_range(span(0, size)?, (), |bytes, _| {
         let value = std::str::from_utf8(bytes)
             .ok()
             .and_then(|s| s.trim().trim_start_matches('v').parse().ok())
             .ok_or_else(|| vortex_err!("invalid Iceberg version-hint.text"))?;
         Ok(Step::Ready(value, 0))
-    })
-    .keyed::<Selector>(0, size, 0))
+    }))
 }
 
 #[derive(Clone, Default)]
@@ -112,10 +111,9 @@ pub fn metadata(
         .to_owned();
     let session = session.clone();
     // Selector and session belong to the binding, only the decoded JSON is shared.
-    let json = Cell::read(span(0, size)?, |bytes| {
+    let json = Cell::keyed_range(span(0, size)?, (), |bytes, _| {
         Ok(Step::Ready(TableMetadata::parse(bytes)?, bytes.len()))
-    })
-    .keyed::<TableMetadata>(0, size, 0);
+    });
     Ok(Cell::read(json, move |meta| {
         let selected = match &selector {
             Selector::Current if !meta.has_current_snapshot() => None,
@@ -175,8 +173,7 @@ impl Table {
         let session = session.clone();
         // The list is filtered per scan. A manifest can inherit defaults from
         // its listing, so only its physical bytes are independent of the snapshot.
-        let list = Cell::read(span(0, size)?, |b| Ok(Step::Ready(b.clone(), b.len())))
-            .keyed::<Listing>(0, size, 0);
+        let list = Cell::bytes(span(0, size)?);
         Ok(Cell::read(list, move |bytes| {
             let mut selected = snapshot.clone();
             let mut ctx = ExecutionCtx::new(session.clone());
@@ -192,8 +189,7 @@ impl Table {
                 .enumerate()
                 .map(|(i, m)| {
                     let range = span(i, m.manifest_length as u64)?;
-                    Ok(Cell::read(range, |b| Ok(Step::Ready(b.clone(), b.len())))
-                        .keyed_range::<Manifest>(range, 0))
+                    Ok(Cell::bytes(range))
                 })
                 .collect::<VortexResult<Vec<_>>>()?;
             let session = session.clone();

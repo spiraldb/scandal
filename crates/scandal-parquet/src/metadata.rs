@@ -6,7 +6,7 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::{SchemaDescPtr, Type as SchemaType};
 use scandal::plan::FieldOrdinal;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use vortex_array::dtype::{DType, FieldName, MapDType, Nullability, StructFields};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_ensure, vortex_err};
@@ -140,9 +140,9 @@ pub fn arrow_schema_to_vortex_dtype(
 #[derive(Clone, Debug)]
 pub struct ParquetSchemaMap {
     pub(crate) signed_decimal_bytes: bool,
-    parquet_schema: SchemaDescPtr,
+    pub(crate) parquet_schema: SchemaDescPtr,
     arrow_schema: SchemaRef,
-    vortex_dtype: DType,
+    plain_dtype: Option<OnceLock<VortexResult<DType>>>,
     root_leaf_ranges: Arc<[Range<usize>]>,
 }
 
@@ -163,17 +163,15 @@ impl ParquetSchemaMap {
             && matches!(parts.next(), Some(Ok(_)))
     }
 
-    /// Builds an $O(1)$ root-to-leaf column map from `ParquetMetaData` and `VortexSession`.
+    /// Builds an $O(1)$ root-to-leaf column map from `ParquetMetaData`.
     pub fn try_new(
         metadata: &Arc<ParquetMetaData>,
         options: ArrowReaderOptions,
-        session: &VortexSession,
     ) -> VortexResult<Self> {
         let arrow_meta =
             ArrowReaderMetadata::try_new(Arc::clone(metadata), options).map_err(pq_err)?;
         let arrow_schema = Arc::clone(arrow_meta.schema());
 
-        let vortex_dtype = arrow_schema_to_vortex_dtype(arrow_schema.as_ref(), session)?;
         let parquet_schema = metadata.file_metadata().schema_descr();
         let root_fields = parquet_schema.root_schema().get_fields();
         let mut root_leaf_ranges = Vec::with_capacity(root_fields.len());
@@ -193,11 +191,19 @@ impl ParquetSchemaMap {
             );
         }
 
+        let plain = arrow_schema.fields().iter().all(|field| {
+            field.extension_type_name().is_none()
+                && !field.data_type().is_nested()
+                && !matches!(
+                    field.data_type(),
+                    DataType::Dictionary(..) | DataType::RunEndEncoded(..)
+                )
+        });
         Ok(Self {
             signed_decimal_bytes: Self::writer_compares_signed_bytes(metadata),
             parquet_schema: metadata.file_metadata().schema_descr_ptr(),
             arrow_schema,
-            vortex_dtype,
+            plain_dtype: plain.then(OnceLock::new),
             root_leaf_ranges: Arc::from(root_leaf_ranges),
         })
     }
@@ -207,11 +213,7 @@ impl ParquetSchemaMap {
     }
 
     pub(crate) fn plain(&self) -> bool {
-        self.arrow_schema.fields().iter().all(|field| {
-            field.extension_type_name().is_none()
-                && !field.data_type().is_nested()
-                && !matches!(field.data_type(), DataType::Dictionary(..))
-        })
+        self.plain_dtype.is_some()
     }
 
     pub(crate) fn for_writer(&self, metadata: &ParquetMetaData) -> Self {
@@ -235,10 +237,15 @@ impl ParquetSchemaMap {
         &self.arrow_schema
     }
 
-    /// Returns the full file-level Vortex `DType::Struct`.
-    #[must_use]
-    pub fn vortex_dtype(&self) -> &DType {
-        &self.vortex_dtype
+    /// Extension importers belong to the binding. Only plain schemas have
+    /// the same interpretation in every session.
+    pub fn vortex_dtype(&self, session: &VortexSession) -> VortexResult<DType> {
+        let convert = || arrow_schema_to_vortex_dtype(&self.arrow_schema, session);
+        if let Some(dtype) = &self.plain_dtype {
+            dtype.get_or_init(convert).clone()
+        } else {
+            convert()
+        }
     }
 
     /// Returns the contiguous Parquet leaf column indices `[start..end)` for top-level `field`.

@@ -44,7 +44,7 @@ pub fn open(object: u32, table: &str, session: &VortexSession) -> Cell<Arc<Plan>
         offset: 0,
         len: DuckDbFileHeader::PREFIX_BYTES as u32,
     };
-    let catalog = Cell::read((prefix, Vec::<Span>::new()), move |(bytes, inputs)| {
+    let catalog = Cell::keyed(prefix, (), |(bytes, inputs), _| {
         let header = DuckDbFileHeader::parse_prefix(bytes)?;
         let store = MetadataBlockStore::with_header(header.clone());
         let mut inputs = inputs.map(Buffer::Read);
@@ -59,7 +59,7 @@ pub fn open(object: u32, table: &str, session: &VortexSession) -> Cell<Arc<Plan>
         };
         let (registry, entries) = match parse() {
             Err(MetaReadError::NeedBlock(id)) => {
-                return Ok(Step::More(vec![span(object, &store, id)?]));
+                return Ok(Step::More(vec![span(0, &store, id)?]));
             }
             Err(MetaReadError::Corrupt(error)) => return Err(error),
             Ok(data) => data,
@@ -76,8 +76,7 @@ pub fn open(object: u32, table: &str, session: &VortexSession) -> Cell<Arc<Plan>
             },
             weight,
         ))
-    })
-    .keyed_range::<Catalog>(prefix, 0);
+    });
     Cell::read(
         (catalog, Vec::<Cell<ByteBuffer>>::new()),
         move |(catalog, inputs)| {

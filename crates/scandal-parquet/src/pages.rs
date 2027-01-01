@@ -116,8 +116,10 @@ impl Footer {
         let repeated = column.column_descr().max_rep_level() != 0;
         let (start, len) = column.byte_range();
         let rows = u64::try_from(metadata.num_rows())?;
-        Ok(Some(
-            Cell::read(span, move |bytes| {
+        Ok(Some(Cell::keyed_range(
+            span,
+            (start, len, rows, repeated),
+            |bytes, &(start, len, rows, repeated)| {
                 let offsets = decode_offset_index(bytes).map_err(|e| vortex_err!("{e}"))?;
                 let pages = offsets.page_locations();
                 vortex_ensure!(
@@ -133,9 +135,8 @@ impl Footer {
                 let row_ends = ends.chain([rows]).collect();
                 let weight = pages.len() * size_of::<u64>() + bytes.len();
                 Ok(Step::Ready(PageIndex { offsets, row_ends }, weight))
-            })
-            .keyed_range::<PageIndex>(span, self.ordinal(group, leaf)),
-        ))
+            },
+        )))
     }
 }
 

@@ -9,8 +9,9 @@ use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
 use scandal::plan::{Plan, Span};
-use scandal::seam::load;
+use scandal::seam::{Load, Object, load};
 use scandal::session::new_scan_session;
+use scandal::values::Store;
 use vortex_buffer::ByteBuffer;
 use vortex_session::{SessionExt, VortexSession};
 
@@ -74,38 +75,38 @@ fn live_peers_share_only_matching_schema_layers() {
         &session.get::<Peer>().borrow().unwrap()
     ));
     assert!(!Arc::ptr_eq(&first.metadata, &second.metadata));
-    assert!(first.schema.signed_decimal_bytes);
-    assert!(!second.schema.signed_decimal_bytes);
+    assert!(first.schema().signed_decimal_bytes);
+    assert!(!second.schema().signed_decimal_bytes);
     assert!(Arc::ptr_eq(
-        first.schema.arrow_schema(),
-        second.schema.arrow_schema()
+        first.schema().arrow_schema(),
+        second.schema().arrow_schema()
     ));
 
     let annotated = read(&session, "x", "b", "other");
     assert!(Arc::ptr_eq(
-        second.schema.parquet_schema(),
-        annotated.schema.parquet_schema()
+        second.schema().parquet_schema(),
+        annotated.schema().parquet_schema()
     ));
     assert!(!Arc::ptr_eq(
-        second.schema.arrow_schema(),
-        annotated.schema.arrow_schema()
+        second.schema().arrow_schema(),
+        annotated.schema().arrow_schema()
     ));
-    assert_eq!(annotated.schema.arrow_schema().metadata()["tag"], "b");
+    assert_eq!(annotated.schema().arrow_schema().metadata()["tag"], "b");
 
     let renamed = read(&session, "y", "b", "other");
     assert!(!Arc::ptr_eq(
-        annotated.schema.parquet_schema(),
-        renamed.schema.parquet_schema()
+        annotated.schema().parquet_schema(),
+        renamed.schema().parquet_schema()
     ));
-    assert_eq!(renamed.schema.arrow_schema().field(0).name(), "y");
+    assert_eq!(renamed.schema().arrow_schema().field(0).name(), "y");
 }
 
 #[test]
 fn a_session_does_not_keep_a_footer_or_its_schema_alive() {
     let session = new_scan_session();
     let parsed = read(&session, "x", "a", "other");
-    let physical = Arc::downgrade(parsed.schema.parquet_schema());
-    let logical = Arc::downgrade(parsed.schema.arrow_schema());
+    let physical = Arc::downgrade(parsed.schema().parquet_schema());
+    let logical = Arc::downgrade(parsed.schema().arrow_schema());
     assert!(new_scan_session().get::<Peer>().borrow().is_none());
     drop(parsed);
     assert!(session.get::<Peer>().borrow().is_none());
@@ -185,7 +186,7 @@ fn repeated_footer_lists_defer_to_parquet_rs() {
             repeated.push(0);
             let bytes = ByteBuffer::from(repeated);
             for full in [false, true] {
-                assert!(groups::decode(&bytes, full, None).is_none());
+                assert!(groups::decode(&bytes, full).is_none());
             }
             assert_eq!(groups::legacy(&bytes).unwrap().num_row_groups(), count);
         }
@@ -208,7 +209,48 @@ fn indexed_extension_fields_are_mapped_on_each_open() {
     assert!(session.get::<Peer>().borrow().is_none());
     let (_, second) = load_file(&session, &file);
     assert!(!Arc::ptr_eq(
-        first.schema.arrow_schema(),
-        second.schema.arrow_schema()
+        first.schema().arrow_schema(),
+        second.schema().arrow_schema()
     ));
+}
+
+#[test]
+fn cached_footer_respects_the_current_extension_registry() {
+    let field = Field::new("day", DataType::Int32, false).with_metadata([
+        ("ARROW:extension:name", "vortex.date"),
+        ("ARROW:extension:metadata", "\u{4}"),
+    ]);
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![field])),
+        vec![Arc::new(Int32Array::from(vec![1]))],
+    )
+    .unwrap();
+    let file = write(&batch, "a", "other");
+    let store = Store::new(1 << 20);
+    let read = |session: &VortexSession, store| {
+        let root = super::open(0, file.len() as u64, session);
+        Load::new(
+            &root,
+            session,
+            &[Object {
+                name: vec![1],
+                revision: vec![1],
+            }],
+        )
+        .with_store(
+            store,
+            scandal::scan::LinkEstimate::LOCAL_DISK,
+            Arc::new(|| 0),
+            Default::default(),
+        )
+        .run(|_| Ok(ByteBuffer::from(file.clone())), || unreachable!())
+        .unwrap()
+        .dtype()
+        .clone()
+    };
+    let date = read(&new_scan_session(), Some(Arc::clone(&store)));
+    let bare = VortexSession::empty();
+    let cold = read(&bare, None);
+    assert_ne!(cold, date);
+    assert_eq!(read(&bare, Some(store)), cold);
 }

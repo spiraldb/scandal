@@ -200,17 +200,21 @@ ScanDAL folds a published float sum only when the host permits reassociation and
 
 Clone a `Cell` held with `Plan::holding` to share its resolved value across sibling columns or pages. Include `bytes` passed to `Plan::holding_bytes` in the opening cell's cache weight. Passing wrong bytes corrupts every later read served from that slice.
 
+[`Cell::derived(make)`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs) computes a resident value on demand. Clone the cell to share its slot. Concurrent callers may both run `make`. The slot publishes one result.
+
 **Cross-scan reuse.**
 
-| Call | Key or slot | Effect | Existing reader |
-| --- | --- | --- | --- |
-| [`Cell::keyed`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs)`::<C>(self, object, len, part)` | `(Object, 0, len, TypeId::<C>, TypeId::<T>, part)` | Interns result in [`values::Store`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/values.rs) | [`scandal-vortex/src/file.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-vortex/src/file.rs) |
-| [`Cell::keyed_range`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs)`::<C>(self, span, part)` | `(Object, span.offset, span.len, TypeId::<C>, TypeId::<T>, part)` | Interns subrange in [`values::Store`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/values.rs) | [`scandal-parquet/src/pages.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-parquet/src/pages.rs) |
-| [`Cell::derived`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs)`(slots, field, make)` | `Arc<[OnceLock<Arc<T>>]>` indexed by `field` | Publishes one `Arc<T>` into a cached object's slot | [`scandal-parquet/src/file.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-parquet/src/file.rs) |
+| Call | Parser inputs | Existing reader |
+| --- | --- | --- |
+| [`Cell::keyed_range`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs)`(span, options, parse)` | `bytes, &options` | [`scandal-parquet/src/pages.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-parquet/src/pages.rs) |
+| [`Cell::keyed`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs)`(span, options, parse)` | `(bytes, further_ranges), &options` | [`scandal-vortex/src/file.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-vortex/src/file.rs) |
+| [`Cell::keyed_range_in`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs)`(span, resident, options, parse)` | `bytes, &options, &allocator` | [`scandal-parquet/src/dictionary.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-parquet/src/dictionary.rs) |
 
-Call `Cell::keyed` or `Cell::keyed_range` on a `Cell::read` before cloning it, or it panics (`key before sharing`). `Cell::ready` ignores both. Reuse occurs only when a `values::Store` is configured and `Object::revision` is nonempty, and cached blocks keep their allocators alive.
+Pass a function item or a closure without captures. Options must implement `Ord + Hash + Send + Sync + 'static`. Use `()` for no options. For `Cell::keyed`, return `Step::More(Vec<Span>)` to request more bytes. ScanDAL reads every range from the initial object. `Cell::keyed_range_in` supplies the session allocator. Pass the exact bytes of `span` in `Some(bytes)` if already available, or `None` to read them.
 
-The parse for a keyed cell must be a deterministic function of those pinned bytes, and marker `C` and `part` must distinguish every option or schema interpretation affecting the result. Colliding keys silently return another scan's cached value. For `Cell::derived`, `slots` belongs to a cached object, `make` must be independent of query bind state, and concurrent callers may both run `make` before `OnceLock` publishes one result.
+[`values::Store`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/values.rs) shares results across scans when `Object::revision` is nonempty. It compares the object, revision, initial byte range, parser and result types, and the type and value of the options. Cached buffers keep their allocators alive.
+
+If parsing needs a session or a bound schema, share the bytes with `Cell::bytes(span)` and interpret them in `Cell::read`. A reader can also share a physical parse and bind its result in `Cell::read`.
 
 For multi-file object numbering (`Plan::with_objects`), `Lookup::read_immutable`, and `Cell::indexed`, see [Table format reference](table-format-api.md).
 

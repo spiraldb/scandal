@@ -44,10 +44,9 @@ fn manifest(size: u64, version: u64) -> VortexResult<Cell<Manifest>> {
         offset: 0,
         len: size.try_into()?,
     };
-    Ok(Cell::read(span, move |bytes| {
+    Ok(Cell::keyed_range(span, version, |bytes, &version| {
         Ok(Step::Ready(Table::manifest(bytes, version)?, bytes.len()))
-    })
-    .keyed_range::<Lance>(span, 0))
+    }))
 }
 
 #[derive(Debug)]

@@ -10,7 +10,7 @@ use roaring::RoaringTreemap;
 use scandal::condition::{Zone, ZoneTable};
 use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
-use scandal::plan::{Cell, ColumnPlan, Need, Plan, Shape, Span, Step};
+use scandal::plan::{Cell, ColumnPlan, Plan, Shape, Span, Step};
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::{PrimitiveArray, VarBinViewArray};
 use vortex_array::dtype::{DType, PType};
@@ -103,23 +103,7 @@ fn values(
     names: bool,
     session: VortexSession,
 ) -> VortexResult<Cell<Values>> {
-    // The page's data (or codes) locate its physical values in this
-    // immutable file. The dictionary is fixed by the same footer.
-    fn data(plan: &ColumnPlan) -> Option<Span> {
-        let direct = |inputs: &[Need]| {
-            inputs.iter().find_map(|n| match n {
-                Need::Bytes(span) => Some(*span),
-                Need::Value(_) => None,
-            })
-        };
-        match plan.shape() {
-            Shape::Leaf(leaf) => direct(leaf.inputs()),
-            Shape::Packed(cell) => direct(cell.erase().inputs()),
-            Shape::Dict { codes, .. } => data(codes),
-            _ => None,
-        }
-    }
-    let cell = Cell::read(page.array_value()?, move |array| {
+    Ok(Cell::read(page.array_value()?, move |array| {
         let mut ctx = ExecutionCtx::new(session.clone());
         vortex_ensure!(array.all_valid(&mut ctx)?, "null position delete");
         if !names {
@@ -152,11 +136,7 @@ fn values(
         // Stable so repeated runs of one path retain delete-file order.
         runs.sort_by(|a, b| a.1.cmp(&b.1));
         Ok(Step::Ready(Values::Paths(runs), weight))
-    });
-    Ok(match data(page) {
-        Some(span) => cell.keyed_range::<Values>(span, usize::from(names)),
-        None => cell,
-    })
+    }))
 }
 
 pub fn positions(
@@ -380,12 +360,11 @@ pub fn for_file(
             len: u32::try_from(dv.length)?,
         };
         let deleted = dv.row_count;
-        let parsed = Cell::read(span, move |bytes| {
+        let parsed = Cell::keyed_range(span, (), |bytes, _| {
             let set = PuffinDv::parse(bytes)?;
             let weight = set.memory_bytes();
             Ok(Step::Ready(set, weight))
-        })
-        .keyed_range::<PuffinDv>(span, 0);
+        });
         return ColumnPlan::checked_flags(rows, parsed, Some(deleted), session).map(Arc::new);
     }
     if positions.is_empty() {

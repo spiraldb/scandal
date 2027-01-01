@@ -91,8 +91,7 @@ pub(crate) fn read(
             .fold(0usize, usize::saturating_add)
             .saturating_add(size_of_val(actions.as_slice()));
         Ok(Step::Ready(actions, weight))
-    })
-    .keyed::<Checkpoint>(object, size, projection as usize))
+    }))
 }
 
 #[derive(Default)]

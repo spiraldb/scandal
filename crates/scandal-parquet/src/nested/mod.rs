@@ -203,6 +203,15 @@ struct Window {
 }
 
 impl Window {
+    fn chunk_bytes(span: scandal::plan::Span) -> Cell<Bytes> {
+        Cell::keyed_range_in(span, None, (), |bytes, _, allocator| {
+            Ok(Step::Ready(
+                allocator.copy_from(bytes.as_slice()).freeze().into_bytes(),
+                bytes.len(),
+            ))
+        })
+    }
+
     fn plan(
         self,
         inputs: Vec<Buffer<Cell<Bytes>>>,
@@ -218,7 +227,14 @@ impl Window {
                 .collect();
             return (plan, flags);
         }
-        let whole = self.indexes.is_empty();
+        let mut inputs = inputs;
+        if self.indexes.is_empty()
+            && let [Buffer::Read(span)] = inputs.as_slice()
+        {
+            inputs[0] = Buffer::Shared(Cell::keyed_range(*span, (), |b, _| {
+                Ok(Step::Ready(b.clone().into_bytes(), b.len()))
+            }));
+        }
         let batch = Cell::read(inputs, move |inputs| {
             let bytes = inputs.map(|input| match input {
                 Buffer::Read(bytes) => bytes.clone().into_bytes(),
@@ -228,14 +244,6 @@ impl Window {
             let weight = batch.get_array_memory_size();
             Ok(Step::Ready(batch, weight))
         });
-        let batch = match pack.leaves.as_slice() {
-            &[leaf] if whole => batch.keyed::<RecordBatch>(
-                pack.footer.object,
-                pack.footer.len,
-                pack.footer.ordinal(pack.group, leaf),
-            ),
-            _ => batch,
-        };
         let flags = (0..pack.flags)
             .map(|depth| {
                 let allocator = pack.footer.session.allocator();

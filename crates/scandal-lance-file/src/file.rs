@@ -225,10 +225,7 @@ fn footer<T: Send + Sync + 'static>(
     let session = session.clone();
     let object = tail.object;
     let len = tail.offset + u64::from(tail.len);
-    let parsed = Cell::read((tail, Vec::<Span>::new()), move |inputs| {
-        parse(object, len, inputs)
-    })
-    .keyed::<Parsed>(object, len, 0);
+    let parsed = Cell::keyed(tail, len, |inputs, &len| parse(0, len, inputs));
     Cell::read(parsed, move |parsed| {
         let file = Arc::new(File {
             object,
@@ -404,13 +401,12 @@ impl File {
             .ok_or_else(|| vortex_err!("missing Lance column {column}"))?;
         let span = span(self.object, range.clone())?;
         let file = Arc::clone(self);
-        Ok(Cell::read(span, move |input| {
+        Ok(Cell::read(Cell::bytes(span), move |input| {
             Ok(Step::Ready(
-                file.column(field, column, input.clone().into_bytes())?,
+                file.column(field, column, input.as_ref().clone().into_bytes())?,
                 4 * input.len(),
             ))
-        })
-        .keyed_range::<ColumnInfo>(span, column))
+        }))
     }
 
     /// Lance's parser of column metadata only takes whole files, so this wraps one message in a file

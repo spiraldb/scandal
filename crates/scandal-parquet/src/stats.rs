@@ -60,8 +60,7 @@ impl<'a> Column<'a> {
             return Ok(None);
         }
         let dtype = footer
-            .schema
-            .vortex_dtype()
+            .dtype
             .as_struct_fields()
             .field_by_index(ordinal.0)
             .ok_or_else(|| vortex_err!("no such field"))?;
@@ -262,13 +261,14 @@ impl Footer {
         };
         let physical = meta.column_type();
         let span = self.need(&range)?;
-        Ok(Some(
-            Cell::read(span, move |bytes| {
+        Ok(Some(Cell::keyed_range(
+            span,
+            physical,
+            |bytes, &physical| {
                 let zones = decode_column_index(bytes, physical).map_err(|e| vortex_err!("{e}"))?;
                 Ok(Step::Ready(zones, bytes.len()))
-            })
-            .keyed_range::<ColumnIndexMetaData>(span, self.ordinal(group, leaf)),
-        ))
+            },
+        )))
     }
 }
 
