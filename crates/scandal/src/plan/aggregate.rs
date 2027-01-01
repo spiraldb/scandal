@@ -354,3 +354,65 @@ pub(crate) enum SumKind {
         skip_count_nans: bool,
     },
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::condition::Zone;
+    use crate::plan::NullableSum;
+    use vortex_array::ExecutionCtx;
+    use vortex_array::aggregate_fn::EmptyOptions;
+    use vortex_array::aggregate_fn::combined::PairOptions;
+    use vortex_array::aggregate_fn::fns::first::First;
+    use vortex_array::dtype::{DecimalDType, Nullability::Nullable};
+    use vortex_expr::{gt, lit, root};
+    use vortex_functions::expr::case_when;
+
+    #[test]
+    fn reassociation_survives_case_removal_but_cannot_prove_zone_sums() -> VortexResult<()> {
+        let dtype = DType::Primitive(PType::F64, Nullable);
+        let input = case_when(gt(root(), lit(0f64)), root(), lit(None::<f64>)).bind(&dtype)?;
+        let opts = NumericalAggregateOpts::default();
+        let zone = Zone {
+            sum: Some(1f64.into()),
+            null_count: Some(0),
+            ..Default::default()
+        };
+        let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+        for func in [
+            Sum.bind(opts),
+            SumV2.bind(opts),
+            NullableSum.bind(opts),
+            Mean::combined().bind(PairOptions(opts, opts)),
+        ] {
+            let strict = AggRequest::expr(input.clone(), func);
+            assert!(!strict.permits_reordered_partials());
+            assert!(!strict.permits_concatenated_partials());
+            assert!(strict.conditional().is_none());
+            let relaxed = strict.with_float_reassociation();
+            let (_, value, _) = relaxed.conditional().unwrap();
+            let plain = relaxed.with_input(value.clone());
+            assert!(plain.allows_float_reassociation());
+            assert!(plain.permits_reordered_partials());
+            assert!(plain.permits_concatenated_partials());
+            assert!(zone.partial(&plain, 2, 2, &mut ctx).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn float_reassociation_leaves_other_reductions_unchanged() {
+        let float = DType::Primitive(PType::F32, Nullable);
+        let decimal = DType::Decimal(DecimalDType::new(38, 2), Nullable);
+        let opts = NumericalAggregateOpts::default();
+        for req in [
+            AggRequest::root(DType::Primitive(PType::I64, Nullable), SumV2.bind(opts)),
+            AggRequest::root(decimal, NullableSum.bind(opts)),
+            AggRequest::root(float.clone(), First.bind(EmptyOptions)),
+            AggRequest::root(float, Max.bind(opts)),
+            AggRequest::row_count(),
+        ] {
+            assert_eq!(req.clone().with_float_reassociation(), req);
+        }
+    }
+}
