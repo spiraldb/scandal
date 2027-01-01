@@ -181,18 +181,19 @@ def check_distinct_tuples(directory):
     path = pathlib.Path(directory) / "tuples.parquet"
     rows = "(1, 7), (1, 7), (1, 8), (2, 7), (2, 7), (2, NULL), (3, NULL), (3, NULL)"
     query(args.native, f"COPY (SELECT * FROM (VALUES {rows}) t(g, uid)) TO '{path}' (FORMAT PARQUET)")
-    for extra in ("", ", COUNT(*)"):
-        sql = f'SELECT g, COUNT(DISTINCT uid){extra} FROM "{path}" WHERE g > 0 GROUP BY g ORDER BY g'
-        expected = query(args.native, sql)
-        actual, counts = query(args.patched, sql, sql, expected_files=[path.name])
-        # Each partial group can emit the same key again.
-        exported = counts["exported_rows"]
-        if extra:
-            valid = exported == 8 and counts["distinct_rows"] is None
-        else:
-            valid = 5 <= exported <= 8 and counts["distinct_rows"] == exported
-        if actual != expected or not valid or counts["weighted_rows"]:
-            raise AssertionError(f"{sql}: {actual!r} != {expected!r}, {counts}")
+    for predicate in ("", " WHERE g > 0"):
+        for extra in ("", ", COUNT(*)"):
+            sql = f'SELECT g, COUNT(DISTINCT uid){extra} FROM "{path}"{predicate} GROUP BY g ORDER BY g'
+            expected = query(args.native, sql)
+            actual, counts = query(args.patched, sql, sql, expected_files=[path.name])
+            # Each partial group can emit the same key again.
+            exported = counts["exported_rows"]
+            if extra:
+                valid = exported == 8 and counts["distinct_rows"] is None
+            else:
+                valid = 5 <= exported <= 8 and counts["distinct_rows"] == exported
+            if actual != expected or not valid or counts["weighted_rows"]:
+                raise AssertionError(f"{sql}: {actual!r} != {expected!r}, {counts}")
 
 
 def check_expressions(directory):
