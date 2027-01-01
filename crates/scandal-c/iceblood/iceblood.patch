@@ -1,6 +1,6 @@
 --- a/pkg/objstore/machine.blood
 +++ b/pkg/objstore/machine.blood
-@@ -5,2 +5,41 @@
+@@ -5,2 +5,39 @@
  // All may be called from several threads at once.
 +pub shareable extern service ScanDAL {
 +    fn sc_session(budget: u64) -> u64 = "ibsc_session"
@@ -9,8 +9,6 @@
 +    fn sc_stats(h: u64, mut counts: [u64]) = "ibsc_stats"
 +    fn sc_open(session: u64, path: [u8]) -> u64 = "ibsc_open"
 +    fn sc_field(h: u64, index: u64, mut name: [u8]) -> i32 = "ibsc_field"
-+    fn sc_file_rows(h: u64) -> i64 = "ibsc_file_rows"
-+    fn sc_file_size(h: u64) -> i64 = "ibsc_file_size"
 +    fn sc_project(h: u64, name: [u8], expr: [u8]) -> i32 = "ibsc_project"
 +    fn sc_place(h: u64) -> i32 = "ibsc_place"
 +    fn sc_first(h: u64, rows: u64) -> i32 = "ibsc_first"
@@ -628,28 +626,22 @@
 @@ -183,3 +183,7 @@
      }
 -    out
-+    [ps.clone() for ps in out if !scandal_objects(ps)]
++    [ps.clone() for ps in out if !scandal_vortex(ps)]
 +}
 +
-+priv fn scandal_objects(paths: Vec<str>) -> bool {
-+    paths.any(|p: str| -> bool { p.starts_with("s3://") || p.ends_with(".vortex") })
++priv fn scandal_vortex(paths: Vec<str>) -> bool {
++    paths.any(|p: str| -> bool { p.ends_with(".vortex") })
  }
-@@ -421,2 +425,21 @@
+@@ -421,2 +425,15 @@
      }
-+    if scandal_objects(patterns) {
++    if scandal_vortex(patterns) {
 +        if o != (FileOptions {}) || asked.number || asked.group { fail wrong("ScanDAL explicit objects require default file options") }
 +        let files: Vec<scan.PlainFile> = [scan.PlainFile { name: p.clone(), url: "", size: 0, end: [] } for p in patterns]
 +        scan.pin_files(mut files)
 +        check_plain_files_exec(ld, files)?
-+        let rows: Vec<u64> = []
-+        let fields: Vec<tabular.Field> = scan.scandal_schema(mut files, mut rows) catch { e => fail file_error(e) }
-+        let entries: Vec<tabular.Entry> = []
-+        for i in 0..files.len() {
-+            let entry: tabular.Entry = files[i].entry([])
-+            entry.rows = rows[i]
-+            entry.one_group = false
-+            entries.push(move entry)
-+        }
++        let fields: Vec<tabular.Field> = scan.scandal_schema(files[0].name) catch { e => fail file_error(e) }
++        let entries: Vec<tabular.Entry> = [f.entry([]) for f in files]
++        for entry in mut entries { entry.one_group = false }
 +        let t: tabular.Table = scan.plain_table(std.text.join(patterns, ", "), fields, [], [], true)
 +        sets.push(FileSet { patterns: patterns.clone(), options: o.clone(), table: out.len() })
 +        out.push(TableInfo { path: path.clone(), table: move t, files: move entries, origin: .AdminOnly { what: "reading files or URLs" } })
