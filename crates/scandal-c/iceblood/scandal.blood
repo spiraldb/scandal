@@ -284,10 +284,7 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
         if first_slice {
             let borrowing: bool = if ceded is .Some(c) { w.tables[c].ceded } else { false }
             drop_outgrown(mut w, shared)
-            if aggregate && !totals && !once && !weighted && w.sink.drops_repeats(shared) && scandal_can_distinct(spec) {
-        if objstore.ScanDAL.sc_group(h, 1) != 0 { fail bad_table(f.url, "ScanDAL distinct request failed") }
-    }
-    if ceded is .Some(c) { w.tables[c].ceded = borrowing }
+            if ceded is .Some(c) { w.tables[c].ceded = borrowing }
         }
         let last: bool = objstore.ScanDAL.sc_last(h) != 0
         first_slice = last
