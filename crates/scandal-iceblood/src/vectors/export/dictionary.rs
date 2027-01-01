@@ -4,11 +4,10 @@ use scandal_c::ffi::*;
 use std::mem::MaybeUninit;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::{Dict, PrimitiveArray, VarBinViewArray};
-use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::PType;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex_buffer::Buffer;
-use vortex_error::{VortexResult, vortex_bail};
+use vortex_array::{ArrayRef, ExecutionCtx, match_each_integer_ptype};
+use vortex_buffer::{Buffer, BufferMut};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 pub(crate) struct Codes(pub(crate) Buffer<u32>);
 
@@ -52,12 +51,18 @@ impl Values {
         let indices = if codes.ptype() == PType::U32 {
             codes.to_buffer::<u32>()
         } else {
-            let converted = codes
-                .into_array()
-                .cast(PType::U32.into())?
-                .execute::<PrimitiveArray>(ctx)?;
-            // Vortex widens into scratch storage. The exported buffer belongs to the session.
-            Buffer::copy_from_in(converted.as_slice::<u32>(), ctx.allocator().clone())
+            let mut out = BufferMut::<u32>::with_capacity_in(codes.len(), ctx.allocator().clone());
+            let slots = &mut out.spare_capacity_mut()[..codes.len()];
+            match_each_integer_ptype!(codes.ptype(), |I| {
+                for (slot, &code) in slots.iter_mut().zip(codes.as_slice::<I>()) {
+                    slot.write(
+                        u32::try_from(code).map_err(|_| vortex_err!("invalid dictionary code"))?,
+                    );
+                }
+            });
+            // SAFETY: both slices have codes.len() elements and every conversion succeeded.
+            unsafe { out.set_len(codes.len()) };
+            out.freeze()
         };
         let Self::Bytes(bytes, offsets) = Self::pack(entries, ctx)? else {
             unreachable!()
