@@ -102,7 +102,6 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     // ScanDAL batches within this file may arrive in any order.
     if spec.in_order && spec.line() is .None { fail unsupported(f.url, "ScanDAL: spec.in_order") }
     if !plan.src[i].local && !objstore.plain_url(f.url).starts_with("s3://") { fail unsupported(f.url, "ScanDAL storage") }
-    if f.format != .Parquet { fail unsupported(f.url, "ScanDAL: f.format") }
     if f.inline.len() > 0 { fail unsupported(f.url, "ScanDAL: f.inline") }
     if f.encryption_key.len() > 0 { fail unsupported(f.url, "ScanDAL: f.encryption_key") }
     if !f.deleted.is_empty() { fail unsupported(f.url, "ScanDAL: !f.deleted.is_empty()") }
@@ -441,7 +440,7 @@ pub fn scandal_files(patterns: Vec<str>, pool: objstore.Pool) -> Vec<PlainFile>
 
 /// Bind the first file as a plain table. File sizes, row counts and
 /// bounds stay unknown until ScanDAL opens each object for execution.
-pub fn scandal_schema(path: str) -> Vec<tabular.Field> needs { objstore.Host } fails { ScanError }
+pub fn scandal_schema(path: str) -> (Vec<tabular.Field>, u64) needs { objstore.Host } fails { ScanError }
 {
     let session: u64 = objstore.ScanDAL.sc_session(0)
     if session == 0 { fail bad_table("", "ScanDAL session allocation failed") }
@@ -466,5 +465,5 @@ pub fn scandal_schema(path: str) -> Vec<tabular.Field> needs { objstore.Host } f
         fields.push(tabular.Field { id: tabular.PLAIN_ID - c.to_i32(), name: move name, typ: typ, required: false, initial: .Null, label: type_name(typ) })
         c += 1
     }
-    fields
+    (move fields, objstore.ScanDAL.sc_whole(h))
 }

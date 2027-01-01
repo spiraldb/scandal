@@ -74,7 +74,7 @@
 @@ -1018,3 +1022,7 @@
          .File(i) => {
 -            try { start_file(mut w, shared, mut io, mut net, lock, plan, pool, i)? } catch { e => abort_scan(lock, pool.crew, e) }
-+            if plan.files[i].live is .Some(_) {
++            if plan.files[i].format != .Scandal {
 +                try { start_file(mut w, shared, mut io, mut net, lock, plan, pool, i)? } catch { e => abort_scan(lock, pool.crew, e) }
 +            } else {
 +                try { scandal_file(mut w, shared, lock, plan, pool, i, net.scandal_session)? } catch { e => abort_scan(lock, pool.crew, e) }
@@ -650,17 +650,41 @@
 -    let place: str = std.text.join(patterns, ", ")
 -    let table_at: u64 = open_set_files(path, place, files, o, asked, mentioned, pool, mut out, .None)?
 -    sets.push(FileSet { patterns: patterns.clone(), options: o.clone(), table: table_at })
-+    let fields: Vec<tabular.Field> = scan.scandal_schema(files[0].name) catch { e => fail file_error(e) }
-+    let entries: Vec<tabular.Entry> = [f.entry([]) for f in files]
-+    for entry in mut entries { entry.one_group = false }
++    let (fields, sample): (Vec<tabular.Field>, u64) = scan.scandal_schema(files[0].name) catch { e => fail file_error(e) }
++    let entries: Vec<tabular.Entry> = [f.entry_as("scandal", []) for f in files]
++    for entry in mut entries { entry.one_group = false; entry.scandal_estimate = sample }
 +    let t: tabular.Table = scan.plain_table(std.text.join(patterns, ", "), fields, [], [], true)
 +    sets.push(FileSet { patterns: patterns.clone(), options: o.clone(), table: out.len() })
 +    out.push(TableInfo { path: path.clone(), table: move t, files: move entries, origin: .AdminOnly { what: "reading files or URLs" } })
  }
---- a/pkg/scan/sched.blood
-+++ b/pkg/scan/sched.blood
-@@ -429,3 +429,3 @@
-     p.lent = true
--    for i in 0..p.files.len() { if !p.src[i].local && p.files[i].inline.len() == 0 && p.files[i].encryption_key.len() == 0 && p.files[i].live is .None && p.files[i].format == .Parquet { other.ahead.push(Coming { url: p.files[i].url.clone(), size: p.files[i].size, beside: p.files.len() + other.files.len(), likely: p.files[i].likely.clone(), foot: p.files[i].foot }) } }
-+    for i in 0..p.files.len() { if !p.src[i].local && !objstore.plain_url(p.files[i].url).starts_with("s3://") && p.files[i].inline.len() == 0 && p.files[i].encryption_key.len() == 0 && p.files[i].live is .None && p.files[i].format == .Parquet { other.ahead.push(Coming { url: p.files[i].url.clone(), size: p.files[i].size, beside: p.files.len() + other.files.len(), likely: p.files[i].likely.clone(), foot: p.files[i].foot }) } }
- }
+--- a/pkg/scan/spec.blood
++++ b/pkg/scan/spec.blood
+@@ -489,2 +489,3 @@
+ pub enum Format {
++    Scandal
+     Parquet
+--- a/pkg/scan/table.blood
++++ b/pkg/scan/table.blood
+@@ -2106,2 +2106,3 @@
+ pub fn format_of(name: str) -> Option<Format> {
++    if name == "scandal" { return .Some(.Scandal) }
+     if name == "parquet" { return .Some(.Parquet) }
+--- a/pkg/tabular/files.blood
++++ b/pkg/tabular/files.blood
+@@ -66,2 +66,4 @@
+ pub struct Entry {
++    /// First file sample for costing only. Never sets counted or rows.
++    pub scandal_estimate: u64 = 0,
+     pub content: Content,
+--- a/pkg/engine/stats.blood
++++ b/pkg/engine/stats.blood
+@@ -500,2 +500,6 @@
+ priv fn file_stats(t: tabular.Table, move files: Vec<tabular.Entry>, w: Wants, told: Telling, pool: objstore.Pool) -> TableStats needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
++    if files.len() > 0 && files[0].format == "scandal" {
++        let rows: f64 = files.len().to_f64() * std.num.max(files[0].scandal_estimate, 1).to_f64()
++        return TableStats { rows: rows, files: move files }
++    }
+     // Row offsets take the row counts of every file.
+@@ -525 +529 @@
+-priv fn rows_in(st: TableStats, f: tabular.Entry) -> f64 { if !f.counted { if scan.rows_guessed(f) is .Some(n) { n.to_f64() } else { f.size.to_f64() * st.density } } else { f.rows.to_f64() } }
++priv fn rows_in(st: TableStats, f: tabular.Entry) -> f64 { if f.format == "scandal" { return std.num.max(f.scandal_estimate, 1).to_f64() }; if !f.counted { if scan.rows_guessed(f) is .Some(n) { n.to_f64() } else { f.size.to_f64() * st.density } } else { f.rows.to_f64() } }
