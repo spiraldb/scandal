@@ -24,6 +24,7 @@ mod counts;
 mod custom;
 mod deleted_lists;
 mod deletes;
+mod grouping;
 mod guards;
 #[path = "../support/image.rs"]
 mod image;

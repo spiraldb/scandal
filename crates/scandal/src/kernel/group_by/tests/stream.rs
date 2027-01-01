@@ -1,6 +1,6 @@
 use super::super::stream::{SAMPLE, Shape, shape};
 use super::*;
-use crate::plan::NullableSum;
+use crate::plan::{IntegerSum, NullableSum, SumWidth};
 use vortex_array::arrays::{DecimalArray, VarBinArray};
 use vortex_array::dtype::DecimalDType;
 use vortex_array::stats::{Precision, Stat};
@@ -330,7 +330,7 @@ fn repeated_integer_runs_share_one_slot_per_key() -> VortexResult<()> {
 }
 
 #[test]
-fn scattered_runs_return_the_views_used_to_compare_keys() -> VortexResult<()> {
+fn scattered_strings_reuse_views_for_indexing() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(VortexSession::empty());
     let values = VarBinViewArray::from_iter_str(["first", "second"]).into_array();
     let labels = VarBinArray::from_iter_nonnull(
@@ -338,20 +338,24 @@ fn scattered_runs_return_the_views_used_to_compare_keys() -> VortexResult<()> {
         DType::Utf8(Nullability::NonNullable),
     )
     .into_array();
-    let batch = StructArray::from_fields(&[("s", labels.clone())])?.into_array();
-    let out = adaptive::runs(
+    let batch = StructArray::from_fields(&[("s", labels)])?.into_array();
+    let key = col("s").bind(batch.dtype())?;
+    let out = eval_grouped_partials(
         &batch,
-        &mut [labels],
+        &[key],
         &[AggRequest::row_count()],
         &mut GroupScratch::default(),
         &mut ctx,
     )?
-    .unwrap()
     .execute::<StructArray>(&mut ctx)?;
-    assert_eq!(out.len(), 128);
+    assert_eq!(out.len(), 2);
     let key = out.unmasked_field(0);
     assert!(key.is_canonical());
-    for i in 0..128 {
+    for i in 0..2 {
+        assert_eq!(
+            out.unmasked_field(1).execute_scalar(i, &mut ctx)?,
+            64u64.into()
+        );
         assert_eq!(
             key.execute_scalar(i, &mut ctx)?,
             values.execute_scalar(i % 2, &mut ctx)?
@@ -513,18 +517,18 @@ fn hashing_runs_requires_enough_recurring_keys() {
     // Each long run occupies one sample stratum.
     let rows = SAMPLE * 64;
     let rare = |i: usize| (i / 64) % (SAMPLE - 1);
-    let frequent = shape(rows, 1, 0, |i| (i / 64) % 4);
-    assert!(matches!(shape(rows, 1, 0, rare), Shape::Runs));
-    assert!(matches!(shape(rows, 1, 1, rare), Shape::Runs));
+    let frequent = shape(rows, 1, 0, true, |i| (i / 64) % 4);
+    assert!(matches!(shape(rows, 1, 0, true, rare), Shape::Runs));
+    assert!(matches!(shape(rows, 1, 1, true, rare), Shape::Runs));
     assert!(matches!(
-        shape(rows, 1, 1, |i| (i / 64) % 4),
-        Shape::RepeatedRuns
+        shape(rows, 1, 1, true, |i| (i / 64) % 4),
+        Shape::Indexed { by_run: true }
     ));
-    assert!(matches!(frequent, Shape::RepeatedRuns));
+    assert!(matches!(frequent, Shape::Indexed { by_run: true }));
 
     // The sample sees few repeats, but the batch has 16,384 runs of 500 keys.
-    let scattered = shape(65_536, 1, 0, |i| (i / 4) % 500);
-    assert!(matches!(scattered, Shape::RepeatedRuns));
+    let scattered = shape(65_536, 1, 0, true, |i| (i / 4) % 500);
+    assert!(matches!(scattered, Shape::Indexed { by_run: true }));
 }
 
 #[test]
@@ -567,7 +571,7 @@ fn distinct_tuple_run_ends_cross_a_bitmap_word() -> VortexResult<()> {
 fn two_recurrences_of_a_hot_key_do_not_imply_a_small_domain() {
     // Three separated strata share one key. All other four-row runs are unique.
     let width = 480;
-    let decision = shape(SAMPLE * width, 1, 0, |i| match i / width {
+    let decision = shape(SAMPLE * width, 1, 0, true, |i| match i / width {
         0 | 64 | 128 => 0,
         _ => i / 4,
     });
@@ -616,15 +620,9 @@ fn bitmap_counts_match_recurring_sliced_tuple_runs() -> VortexResult<()> {
         .into_array();
     let batch = StructArray::from_fields(&[("a", a.clone()), ("b", b.clone())])?.into_array();
     let counts = [AggRequest::row_count(), AggRequest::row_count()];
-    let out = adaptive::runs(
-        &batch,
-        &mut [a.clone(), b],
-        &counts,
-        &mut GroupScratch::default(),
-        &mut ctx,
-    )?
-    .unwrap()
-    .execute::<StructArray>(&mut ctx)?;
+    let out = adaptive::bitmap_runs(&batch, &[a.clone(), b], &counts, &mut ctx)?
+        .unwrap()
+        .execute::<StructArray>(&mut ctx)?;
     assert_eq!(out.unmasked_field(0).dtype(), a.dtype());
     let first = out
         .unmasked_field(2)
@@ -710,9 +708,12 @@ fn unsorted_short_runs_pay_below_half_adjacent_matches() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(VortexSession::empty());
     let counts = [AggRequest::row_count()];
     for aggs in [&counts[..0], &counts[..]] {
-        assert!(matches!(shape(1, 1, aggs.len(), |_| 0), Shape::Singles));
         assert!(matches!(
-            shape(rows.len(), 1, aggs.len(), |i| rows[i]),
+            shape(1, 1, aggs.len(), true, |_| 0),
+            Shape::Singles
+        ));
+        assert!(matches!(
+            shape(rows.len(), 1, aggs.len(), true, |i| rows[i]),
             Shape::Runs
         ));
         let out = adaptive::runs(
@@ -745,11 +746,11 @@ fn unsorted_short_runs_pay_below_half_adjacent_matches() -> VortexResult<()> {
 fn scattered_pair_prefix_keeps_the_full_sample_decision() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(VortexSession::empty());
     for recurring in [false, true] {
-        let rows = (0..4096i64)
+        let rows = (0..4096i32)
             .map(|i| {
                 let id = if i <= 256 { i } else { 257 + i / 8 };
                 if recurring {
-                    (id % 3, id % 2)
+                    (id % 3 - 1, id % 2)
                 } else {
                     (-id, id % 7)
                 }
@@ -757,28 +758,37 @@ fn scattered_pair_prefix_keeps_the_full_sample_decision() -> VortexResult<()> {
             .collect::<Vec<_>>();
         let a = PrimitiveArray::from_iter(rows.iter().map(|r| r.0)).into_array();
         let b = PrimitiveArray::from_iter(rows.iter().map(|r| r.1)).into_array();
-        let batch = StructArray::from_fields(&[("a", a), ("b", b)])?.into_array();
+        let v = PrimitiveArray::from_iter(0..rows.len() as u64).into_array();
+        let batch = StructArray::from_fields(&[("a", a), ("b", b), ("v", v)])?.into_array();
+        let sum = AggRequest::expr(
+            col("v").bind(batch.dtype())?,
+            IntegerSum.bind(SumWidth::Wrapping),
+        );
         let keys = ["a", "b"].map(|name| get_item(name, root()).bind(batch.dtype()).unwrap());
         let out = eval_grouped_partials(
             &batch,
             &keys,
-            &[AggRequest::row_count()],
+            &[AggRequest::row_count(), sum],
             &mut GroupScratch::default(),
             &mut ctx,
         )?
         .execute::<StructArray>(&mut ctx)?;
         let mut expected = std::collections::BTreeMap::new();
-        for pair in rows {
-            *expected.entry(pair).or_insert(0u64) += 1;
+        for (row, pair) in rows.into_iter().enumerate() {
+            let (count, total) = expected.entry(pair).or_insert((0u64, 0u64));
+            *count += 1;
+            *total += row as u64;
         }
         assert_eq!(out.len(), expected.len());
         for i in 0..out.len() {
             let mut value = |j| out.unmasked_field(j).execute_scalar(i, &mut ctx);
             let pair = (
-                value(0)?.as_primitive().as_::<i64>().unwrap(),
-                value(1)?.as_primitive().as_::<i64>().unwrap(),
+                value(0)?.as_primitive().as_::<i32>().unwrap(),
+                value(1)?.as_primitive().as_::<i32>().unwrap(),
             );
-            assert_eq!(value(2)?, Scalar::from(expected.remove(&pair).unwrap()));
+            let (count, total) = expected.remove(&pair).unwrap();
+            assert_eq!(value(2)?, Scalar::from(count));
+            assert_eq!(value(3)?.as_primitive().as_::<u64>(), Some(total));
         }
     }
     Ok(())

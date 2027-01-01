@@ -417,15 +417,15 @@ fn eval_group_by_key_arrays(
     }
 
     if matches!(policy, PolicyHandle::Adaptive)
-        && let Some(out) = adaptive::string_slots(batch, &key_arrays, aggs, scratch, ctx)?
-    {
-        return adaptive::compact(out, key_arrays.len(), ctx);
-    }
-
-    if matches!(policy, PolicyHandle::Adaptive)
         && let Some(out) = adaptive::runs(batch, &mut key_arrays, aggs, scratch, ctx)?
     {
         return Ok(out);
+    }
+
+    if matches!(policy, PolicyHandle::Adaptive)
+        && let Some(out) = adaptive::string_slots(batch, &key_arrays, aggs, scratch, ctx)?
+    {
+        return adaptive::compact(out, key_arrays.len(), ctx);
     }
 
     if policy.should_group()

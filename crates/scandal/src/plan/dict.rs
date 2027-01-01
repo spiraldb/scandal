@@ -333,6 +333,10 @@ impl Dictionary {
 
     fn bind_checked(&self, codes: ArrayRef) -> VortexResult<ArrayRef> {
         if self.array.is_empty() {
+            // With no nullable codes the checked selection must itself be empty.
+            if !codes.dtype().is_nullable() {
+                return Ok(self.array.as_ref().clone());
+            }
             return Ok(ConstantArray::new(
                 Scalar::null(self.array.dtype().as_nullable()),
                 codes.len(),
@@ -364,6 +368,41 @@ mod tests {
 
     use super::*;
     use crate::condition::{BITMAP_EVALS, Conditions};
+
+    #[test]
+    fn empty_dictionary_preserves_the_combined_nullability() -> VortexResult<()> {
+        let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+        let empty = PrimitiveArray::from_iter(0..0i32).into_array();
+        for values in [
+            empty.clone(),
+            empty.clone().cast(empty.dtype().as_nullable())?,
+        ] {
+            let dictionary = Dictionary::new(Arc::new(values.clone()));
+            for codes in [
+                PrimitiveArray::from_iter(0..0u32).into_array(),
+                PrimitiveArray::from_option_iter(std::iter::empty::<Option<u32>>()).into_array(),
+                PrimitiveArray::from_option_iter([None::<u32>]).into_array(),
+            ] {
+                let bound = dictionary.bind(codes.clone(), &mut ctx)?;
+                assert_eq!(
+                    bound.dtype(),
+                    &values
+                        .dtype()
+                        .union_nullability(codes.dtype().nullability())
+                );
+                assert_eq!(bound.len(), codes.len());
+                if !codes.is_empty() {
+                    assert!(bound.execute_scalar(0, &mut ctx)?.is_null());
+                }
+            }
+            assert!(
+                dictionary
+                    .bind(PrimitiveArray::from_iter([0u32]).into_array(), &mut ctx)
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn unary_codes_preserve_nulls_and_reject_overflow() -> VortexResult<()> {

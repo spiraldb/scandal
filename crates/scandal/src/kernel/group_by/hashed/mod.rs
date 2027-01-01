@@ -47,7 +47,8 @@ impl Groups {
         table: &mut Vec<Entry>,
         n: usize,
         track: bool,
-        fingerprint: impl Fn(usize) -> (u64, bool),
+        rows: impl Iterator<Item = (usize, u32)>,
+        fingerprint: impl Fn(usize, usize) -> (u64, bool),
         equal: impl Fn(usize, usize) -> bool,
     ) {
         self.reset();
@@ -58,7 +59,7 @@ impl Groups {
         table.clear();
         table.resize_with(size, || EMPTY);
         let mut shift = 64 - table.len().ilog2();
-        for row in 0..n {
+        for (index, (row, weight)) in rows.enumerate() {
             if self.first.len() * 2 >= table.len() {
                 // Grow faster while every key is new, still bounded by
                 // observed cardinality on a repeating distinct prefix.
@@ -84,7 +85,7 @@ impl Groups {
                 }
                 *table = larger;
             }
-            let (hash, exact) = fingerprint(row);
+            let (hash, exact) = fingerprint(index, row);
             let mut b = (hash >> shift) as usize;
             let slot = loop {
                 let entry = &mut table[b];
@@ -93,7 +94,7 @@ impl Groups {
                     self.first.push(row as u32);
                     *entry = Entry {
                         hash,
-                        count: 1,
+                        count: weight,
                         slot,
                     };
                     break slot;
@@ -101,13 +102,17 @@ impl Groups {
                 if entry.hash == hash
                     && (exact || equal(self.first[entry.slot as usize] as usize, row))
                 {
-                    entry.count += 1;
+                    entry.count += weight;
                     break entry.slot;
                 }
                 b = (b + 1) & (table.len() - 1);
             };
             if track {
-                self.rows.push(slot);
+                if weight == 1 {
+                    self.rows.push(slot);
+                } else {
+                    self.rows.resize(row + weight as usize, slot);
+                }
             }
         }
         if self.first.len() != n {
@@ -250,6 +255,114 @@ fn same_bytes(views: &[BinaryView], array: &VarBinViewArray, a: usize, b: usize)
             && key::vbv_bytes(array, a) == key::vbv_bytes(array, b))
 }
 
+/// Sample complete keys without expanding dictionaries. Fingerprints
+/// choose a strategy only. The index verifies equality on every hit.
+pub(super) struct Tuple(Vec<HashedKey>);
+
+impl Tuple {
+    pub(super) fn sample(keys: &[ArrayRef], ctx: &mut ExecutionCtx) -> VortexResult<Option<Self>> {
+        let mut columns = Vec::with_capacity(keys.len());
+        for key in keys {
+            if key.is::<Chunked>() {
+                return Ok(None);
+            }
+            let dict = key.as_opt::<Dict>();
+            let values = dict.as_ref().map_or(key, |d| d.codes());
+            let Some(column) = HashedKey::try_from_array(values, ctx)? else {
+                return Ok(None);
+            };
+            columns.push(column);
+        }
+        Ok(Some(Self(columns)))
+    }
+
+    fn hash(&self, row: usize) -> u64 {
+        self.0.iter().fold(0, |h, c| mix_hash(h, c.hash_row(row)))
+    }
+
+    pub(super) fn shape(&self, n: usize, aggs: &[AggRequest]) -> stream::Shape {
+        let can_index_runs = n <= u32::MAX as usize
+            // Different codes for one value can interleave across runs.
+            && aggs.iter().all(AggRequest::permits_reordered_partials)
+            && self.0.iter().all(|c| {
+                matches!(
+                    c,
+                    HashedKey::Primitive {
+                        all_valid: true,
+                        ..
+                    }
+                )
+            });
+        stream::shape(n, self.0.len(), aggs.len(), can_index_runs, |row| {
+            self.hash(row)
+        })
+    }
+
+    /// Probe once per run. Only measures need a slot for every input row.
+    pub(super) fn index_runs(
+        &self,
+        n: usize,
+        track: bool,
+        scratch: &mut GroupScratch,
+        ctx: &ExecutionCtx,
+    ) {
+        let ends = self
+            .0
+            .iter()
+            .map(|column| {
+                let HashedKey::Primitive { values, .. } = column else {
+                    unreachable!()
+                };
+                match_each_integer_ptype!(values.ptype(), |T| {
+                    adaptive::run_ends(values.as_slice::<T>(), n, ctx)
+                })
+            })
+            .reduce(|a, b| a | b)
+            .expect("at least one key");
+        // When the tuple fits in a word, pack the run keys column by
+        // column. The mixer is bijective, so a hit needs no second lookup.
+        let words = &mut scratch.codes;
+        words.clear();
+        let mut shift = 0;
+        for column in &self.0 {
+            let HashedKey::Primitive { values, .. } = column else {
+                unreachable!()
+            };
+            let width = values.ptype().bit_width();
+            if shift + width > usize::BITS as usize {
+                words.clear();
+                break;
+            }
+            words.resize(ends.true_count(), 0);
+            let mask = usize::MAX >> (usize::BITS as usize - width);
+            match_each_integer_ptype!(values.ptype(), |T| {
+                let column = values.as_slice::<T>();
+                for (word, end) in words.iter_mut().zip(ends.set_indices()) {
+                    *word |= (column[end] as usize & mask) << shift;
+                }
+            });
+            shift += width;
+        }
+        let mut start = 0;
+        let runs = ends.set_indices().map(|end| {
+            let head = start;
+            start = end + 1;
+            (head, (start - head) as u32)
+        });
+        scratch.groups.hashed(
+            &mut scratch.table,
+            n,
+            track,
+            runs,
+            |index, i| match words.get(index) {
+                Some(&word) => (scramble(word as u64), true),
+                None => (scramble(self.hash(i)), false),
+            },
+            |a, b| self.0.iter().all(|c| c.eq_rows(a, b)),
+        );
+    }
+}
+
 pub(super) fn try_hash_groups(
     batch: &ArrayRef,
     keys: &[ArrayRef],
@@ -293,7 +406,8 @@ pub(super) fn try_hash_groups(
             &mut scratch.table,
             n,
             track,
-            |i| {
+            (0..n).map(|i| (i, 1)),
+            |_, i| {
                 let bits = v[i].as_u128();
                 let len = bits as u32;
                 if len <= 7 {
@@ -312,7 +426,8 @@ pub(super) fn try_hash_groups(
             &mut scratch.table,
             n,
             track,
-            |i| {
+            (0..n).map(|i| (i, 1)),
+            |_, i| {
                 (
                     scramble(columns.iter().fold(0, |h, c| mix_hash(h, c.hash_row(i)))),
                     false,
@@ -337,7 +452,8 @@ pub(super) fn unify(
         &mut scratch.table,
         reps.len(),
         true,
-        |i| (scramble(column.hash_row(i)), false),
+        (0..reps.len()).map(|i| (i, 1)),
+        |_, i| (scramble(column.hash_row(i)), false),
         |a, b| column.eq_rows(a, b),
     );
     Ok(Some(scratch.groups.first.len()))
