@@ -62,6 +62,8 @@ For C23 the check counts each file once and includes both passes in the work tot
 
 ## ClickBench
 
+The [C0 and C2 experiment](listing-experiment.md) measures suffix reads and multi-file listings on simulated S3.
+
 Use Python 3.11 or newer. Set `HITS` to the full partitioned dataset. Alongside the Parquet files, provide `vortex-file-compressed/hits_0.vortex` through `hits_99.vortex` with the same rows. For simulated S3, create a fresh mirror on the same filesystem using hard links. Regular copies also work. The simulator rejects symlinks out of the bucket.
 
 ```sh
