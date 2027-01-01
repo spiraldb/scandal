@@ -107,6 +107,7 @@ pub struct Answer {
     pub count: Option<Cardinality>,
     reads: BTreeMap<String, (usize, u64)>,
     pub rows: Vec<String>,
+    pub positions: Vec<u64>,
 }
 
 pub fn scan(dir: &Path, filter: Option<Expression>) -> VortexResult<Answer> {
@@ -144,6 +145,7 @@ pub fn scan(dir: &Path, filter: Option<Expression>) -> VortexResult<Answer> {
     let mut worker = scan.worker();
     let mut ctx = ExecutionCtx::new(session);
     let mut rows = Vec::new();
+    let mut positions = Vec::new();
     loop {
         match worker.step(|| 0)? {
             Progress::Idle => {
@@ -158,6 +160,7 @@ pub fn scan(dir: &Path, filter: Option<Expression>) -> VortexResult<Answer> {
                 }
             }
             Progress::Output(batch) => {
+                positions.extend(batch.positions());
                 let array = batch.array.execute::<StructArray>(&mut ctx)?;
                 for r in 0..array.len() {
                     let mut cols = Vec::with_capacity(nfields);
@@ -177,6 +180,7 @@ pub fn scan(dir: &Path, filter: Option<Expression>) -> VortexResult<Answer> {
         count: table.count(),
         reads: host.reads.into_inner(),
         rows,
+        positions,
     })
 }
 
