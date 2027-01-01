@@ -354,12 +354,43 @@ impl Dictionary {
 #[cfg(test)]
 mod tests {
 
-    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::{ChunkedArray, Dict, PrimitiveArray, dict::DictArraySlotsExt};
     use vortex_array::dtype::{Nullability, StructFields};
     use vortex_expr::{col, eq, lit};
 
     use super::*;
     use crate::condition::{BITMAP_EVALS, Conditions};
+
+    #[test]
+    fn unary_codes_preserve_nulls_and_reject_overflow() -> VortexResult<()> {
+        let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+        let codes = |index: u32| -> VortexResult<ArrayRef> {
+            let part = PrimitiveArray::from_option_iter([Some(index), None]).into_array();
+            Ok(ChunkedArray::try_new([part.clone(), part.clone()], part.dtype().clone())?
+                .into_array())
+        };
+        for (len, width) in [
+            (256u32, PType::U8),
+            (257, PType::U16),
+            (65536, PType::U16),
+            (65537, PType::U32),
+        ] {
+            let entries = PrimitiveArray::from_iter(0..len).into_array();
+            let dictionary = Dictionary::new(Arc::new(entries));
+            let bound = dictionary.bind_for_page(codes(len - 1)?, None, true, &mut ctx)?;
+            assert_eq!(
+                bound.as_::<Dict>().codes().dtype(),
+                &DType::Primitive(width, Nullability::Nullable)
+            );
+            assert!(bound.execute_scalar(1, &mut ctx)?.is_null());
+            assert!(
+                dictionary
+                    .bind_for_page(codes(len)?, None, true, &mut ctx)
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn declining_histogram_cannot_hide_an_invalid_code() {
