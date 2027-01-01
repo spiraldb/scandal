@@ -1,34 +1,34 @@
 # The evidence lattice
 
-Most query engines prune in fixed passes: partition values, then row-group statistics, then page indexes, then Bloom filters. Each pass waits for its metadata whether or not it will help. On object storage, an unhelpful index adds a round trip to the critical path.
+Evaluating metadata in fixed passes forces scans to wait for indexes that may not help, adding round trips on object storage. In ScanDAL, metadata counts whenever it arrives, in any order, or never. We split `WHERE` into [conditions](../reference/glossary.md#condition "One of the parts of a filter that are joined by AND.") joined by `AND`. Statistics, dictionaries, Bloom filters, and sort order are query-independent [facts](../reference/glossary.md#fact "Something known about stored values without reading them, such as statistics, a dictionary or a Bloom filter.") about stored values, and a [zone](../reference/glossary.md#zone "A run of rows that one statistic summarizes, such as a Parquet page or row group, or a Vortex zone spanning several pages.") is the run of rows one statistic summarizes.
 
-In ScanDAL, we drop those passes so metadata counts whenever it arrives, in any order, or never. We split a `WHERE` filter into [conditions](../reference/glossary.md#condition "One of the parts of a filter that are joined by AND.") joined by `AND`. Statistics, dictionaries, Bloom filters and sort order are [facts](../reference/glossary.md#fact "Something known about stored values without reading them, such as statistics, a dictionary or a Bloom filter.") about stored data, independent of any query.
-
-Judging a condition against a fact gives [evidence](../reference/glossary.md#evidence "What we know about a row and a condition: it passes (in), it fails (out), or it has to be tested (maybe)."): a verdict of `in`, `out` or `maybe` on rows for that condition. An `in` row passes, an `out` row fails, and a `maybe` row must still be tested.
-
-We combine those verdicts into one monotone lattice across asynchronous sources. Moerkotte [1] classified small materialized aggregates into qualifying, disqualifying and ambivalent to skip predicates and fold aggregates.
+Judging a condition against a fact yields [evidence](../reference/glossary.md#evidence "What we know about a row and a condition: it passes (in), it fails (out), or it has to be tested (maybe)."): `in` passes, `out` fails, and `maybe` still requires testing. Moerkotte [1] classified small materialized aggregates into qualifying, disqualifying, and ambivalent to skip predicates and fold aggregates.
 
 ## One-way verdicts
 
-Every row starts at `maybe` for each condition and moves only one way, to `in` or `out`. Whatever stays `maybe` is tested against its stored values.
+For one condition version, verdicts form an information order with `maybe` below the incomparable settled states `in` and `out`. Rows start at `maybe` and move only to `in` or `out`. A tightening cutoff starts a new version.
 
-One-way verdicts make optional facts safe to delay or omit. A late page index or Bloom filter still prunes work that has not started, and a fact we never fetch costs time at most, never the result. We fetch an optional fact only when our [cost model](cost.md) expects it to pay.
+Multiple sources for one condition union their `in` sets and union their `out` sets. Sound facts never put a row in both, so a conflict breaks the format's soundness contract, and an empty intersected domain yields no proof at `WHERE`. Across `AND`-ed conditions, a row is `out` if any condition proves `out`, `in` only if every condition proves `in`, and `maybe` otherwise.
 
-Sources that can only say `out` fit without a special rule. For equality or `IN` with non-null literals, a Parquet Bloom filter marks a row group `out` when every literal misses. A hit may be a false positive and leaves the verdict unchanged.
+One-way verdicts make optional facts safe to delay or omit. A late index or Bloom filter still prunes unstarted work, and an unfetched fact costs time at most, never correctness. We fetch optional facts only when our [cost model](cost.md) expects a saving.
+
+Sources that only prove `out` need no special rule. For equality or `IN` on non-null literals, a Parquet Bloom filter marks a row group `out` when every literal misses, while a hit leaves the verdict unchanged.
 
 ## Row sets and intersecting facts
 
-Verdicts are stored per condition as two disjoint sets of rows: those proved `in` and those proved `out`. A row is `out` as soon as any condition rejects it, and `in` once every condition accepts it. Because verdicts are row sets, a partition constant, a row-group Bloom filter and a misaligned page index all narrow the same rows without lining up.
+Verdicts are stored per condition as disjoint `in` and `out` row sets, so a partition constant, a Bloom filter, and a misaligned page index narrow the same rows without lining up.
 
-When several facts describe the same rows at once, we intersect them into one domain per column before judging a condition. A domain holds lower and upper bounds, any dictionary, and whether ordinary values, `NULL` or `NaN` remain possible. Intersecting first lets incomplete summaries decide rows neither could settle alone. Row-group statistics with zero nulls and wide bounds combine with a page index carrying tight bounds and no null counts, in either order.
+Facts resident together at open intersect into one domain per column holding bounds, any dictionary, and whether ordinary values, `NULL`, or `NaN` remain possible. Row-group statistics with zero nulls and wide bounds then combine with a resident page index carrying tight bounds and no null counts to prove rows `in` that neither settles alone.
 
-Sort order is a layout fact and produces no evidence on its own. Knowing that rows are sorted by `day` says nothing about which days a file holds, so every row stays `maybe`.
+Late single-column zone tables fetched after open are judged alone rather than re-intersected with earlier statistics for that column, while multi-column conditions pull earlier tables for their other columns. A late tight page index still unions its verdicts into the stretch and can still prove excluded pages `out`, though what is proved without testing can depend on arrival timing.
+
+Sort order is a layout fact and yields no evidence alone: knowing rows are sorted by `day` leaves every row `maybe`.
 
 ## Proving rows `in`
 
-Proving a condition `in` skips reading and decoding that filter column. When every condition is `in` across a file and every physical row belongs to the result, stored statistics can answer [aggregates](aggregates.md) such as `COUNT`, `MIN`, `MAX`, `SUM` and `AVG` without decoding a page.
+Proving a condition `in` skips reading and decoding its column. When every condition is `in` across a file and every physical row survives, stored statistics can answer [aggregates](aggregates.md) such as `COUNT`, `MIN`, `MAX`, `SUM`, and `AVG` without decoding a page.
 
-Table 1 shows page-index verdicts for `WHERE day = DATE '2026-03-14' AND status = 'refunded'` on a 50-page row group of `orders` sorted by non-null `day`. Every row in pages 16–32 has that date, pages 15 and 33 mix dates, and the `status` index rules out `'refunded'` on pages 16–27.
+Table 1 assumes aligned pages across a 50-page row group of `orders` sorted by non-null `day`, evaluated for `WHERE day = DATE '2026-03-14' AND status = 'refunded'`.
 
 | Pages | `day` | `status` | Combined | Remaining work |
 | --- | --- | --- | --- | --- |
@@ -39,34 +39,30 @@ Table 1 shows page-index verdicts for `WHERE day = DATE '2026-03-14' AND status 
 
 *Table 1. Page-index verdicts for one 50-page row group of `orders`.*
 
-On pages 28–32, `in` on `day` saves reading `day`, so we test only `status`. Together the indexes mark 43 pages `out`; only boundary pages 15 and 33 test both conditions.
+Together the indexes mark 43 pages `out` and skip reading `day` on pages 28–32. Only boundary pages 15 and 33 test both conditions.
 
 ## Why `in` asks for more proof
 
-A `WHERE` clause drops both false and null, so `out` only rules out true whereas `in` must rule out both false and null. For `amount >= 100` without a null count, a maximum of 80 proves `out` because nulls would still be dropped. A minimum of 120 stays `maybe` until a zero null count or a non-nullable type excludes nulls. Inside compound expressions we keep true, false and null distinct, because `NOT (x = 5)` on a null stays null.
+Because `WHERE` drops false and null, `out` only rules out true while `in` must rule out both. For `amount >= 100` without a null count, a max of 80 proves `out`, while a min of 120 stays `maybe` until a zero null count or non-nullable type excludes nulls. Inside compound expressions we keep true, false, and null distinct because `NOT (x = 5)` on null stays null.
 
-Floating-point bounds without a zero `NaN` count leave `NaN` possible, which blocks `in` or `out` depending on the host's float order.
+Floating-point bounds without a zero `NaN` count leave `NaN` possible, so proof depends on operator and float order. Under IEEE 754, non-null values all above 5 prove `x != 5` `in` because `NaN != 5` is true, while `x > 5` stays `maybe`.
 
-Outward-rounded string bounds stay sound for range tests and for `out` on equality. They rarely prove `in` on equality, which needs the lower and upper bound to meet, and a rounded bound cannot answer `MAX`.
+Outward-rounded string bounds stay sound for ranges and `out` on equality, rarely prove `in` on equality, and cannot answer `MAX`.
 
 ## Filters that tighten
 
-A [runtime filter](../reference/glossary.md#runtime-filter "A filter that a join or a Top-N produces while the scan is running.") from a join or Top-N changes while the scan runs, and each update may only tighten it ([Runtime filters](runtime-filters.md)). A row rejected by one version fails every stricter version, so `out` is final. An `in` verdict holds only for the version that produced it: under `amount >= 440`, a row of 600 is `in`, and once the cutoff reaches 950 it is `out`.
+A [runtime filter](../reference/glossary.md#runtime-filter "A filter that a join or a Top-N produces while the scan is running.") from a join or Top-N may only tighten during a scan ([Runtime filters](runtime-filters.md)). Because a row rejected by one version fails every stricter version, `out` is final. An `in` verdict holds only for its version: under `amount >= 440`, 600 is `in`, and at 950 it is `out`.
 
 ![Five pages judged against a cutoff of 440 and then of 950](../assets/tightening-cutoff-light.svg#only-light)
 ![Five pages judged against a cutoff of 440 and then of 950](../assets/tightening-cutoff-dark.svg#only-dark)
 
-*Figure 1. Page verdicts from statistics before and after a cutoff tightens.*
+*Figure 1. When a cutoff tightens, prior `out` verdicts stay final, undecided pages remain `maybe`, and prior `in` verdicts expire for re-evaluation.*
 
-We number versions and tag each `in` with its version, whether from statistics or row tests. A fixed condition has one version, so its `in` holds for good.
-
-When the cutoff tightens, only rows marked `in` under an older version reopen. We judge them against statistics already on hand, which can move whole pages to `out` or back to `in`. Remaining `maybe` rows may be retested before we decode output columns, or left untested because the host checks every surviving row itself.
+We tag each `in` verdict with its version, whether from facts or row tests. Fixed conditions have one version, so their `in` holds for good. When a cutoff tightens, only rows marked `in` under an older version reopen and are rejudged against resident statistics, moving whole pages to `out` or back to `in`. Remaining `maybe` rows may be retested before output decode or left to the host's recheck.
 
 ## Limits
 
-Facts summarize one column at a time. Disjoint bounds can still decide a two-column comparison such as `a < b`, even across misaligned pages. Row-wise correlations are invisible: if `ship_date >= order_date` everywhere while both span one month, `ship_date < order_date` stays `maybe`. Arithmetic such as `a + b > 100` is unbounded.
-
-Optional page-index or zone statistics fetched after a file opens are judged on arrival rather than re-intersected with earlier statistics for that column.
+Facts summarize one column at a time. Disjoint bounds can decide `a < b` across misaligned zones, while row-wise correlations such as `ship_date >= order_date` and arithmetic such as `a + b > 100` stay `maybe`.
 
 ---
 

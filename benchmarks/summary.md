@@ -2,31 +2,29 @@
 
 {measurement}
 
-The date above is the ScanDAL measurement date, because some baselines are from 29 December. Simulated Polars used four workers.
+ScanDAL and the DataFusion and DuckDB Parquet baselines ran on 31 December 2026 with eight workers. All other baselines ran on 29 December on the same machine and files, and simulated Polars used four workers.
 
-Each comparison runs the same queries in the same [host](glossary.md#host "The program that ScanDAL runs inside: a query engine such as DuckDB, or an application such as a training loop.") on the same files, comparing ScanDAL with the format's existing reader. We time the whole query.
+Each comparison runs the same SQL or DataFrame queries on the same files and times the whole query. Parquet and Vortex run in the same [host](glossary.md#host "The program that ScanDAL runs inside: a query engine such as DuckDB, or an application such as a training loop.") version as ScanDAL, while Lance DataFusion, Apache Iceberg Rust, and `delta-rs` run on older DataFusion releases than ScanDAL's 56.0.0, so those speedups include engine differences.
 
-Speedup is baseline time divided by ScanDAL time, so values above `1.00×` favour ScanDAL. Each cell in the speedup tables is the geometric mean of the per-query speedups for one suite and layout. A dash in those tables marks a combination that was not measured.
+Speedup is baseline time divided by ScanDAL time, so values above `1.00×` favour ScanDAL. Each cell is the geometric mean of per-query speedups for one suite, host, format, and layout, with `—` marking unmeasured combinations. Of the 19 local cells across 15 file-format combinations, three Iceberg layouts including TPC-H SF10 partitioned by month, and one Delta layout, 18 favour ScanDAL and local Polars Parquet on TPC-H is `0.90×`.
 
 ## Wall time speedup
 
-Iceberg, Lance and `delta-rs` baselines run on older DataFusion versions than ScanDAL's 56.0.0, listed under [Baselines](#baselines).
+See [Baselines](#baselines) for each baseline's engine version, measurement date, and worker count.
 
 {wall}
 
 ## Where ScanDAL loses
 
-**Ten lowest wall-time speedups.** Other losses appear in the per-query pages. A dash in `Reason` means no diagnosis is recorded.
+**Ten lowest wall-time speedups.** Other losses appear in the per-query pages, and `—` means no diagnosis is recorded.
 
 {slow}
 
-On the four diagnosed TPC-DS Parquet queries, DuckDB picks a slower join order even when it plans with measured counts. Compare plans against `read_parquet` as described in [When a query gets slower](../engines/duckdb.md#when-a-query-gets-slower).
-
-Against Polars on local TPC-H, ScanDAL's wall-time speedup is `0.90×`. Against Polars on simulated object storage, ScanDAL reaches `1.10×` in wall time at `0.88×` CPU speedup.
+On the four diagnosed TPC-DS Parquet queries, DuckDB picks a slower join order even with measured counts. Compare plans against `read_parquet` in [When a query gets slower](../engines/duckdb.md#when-a-query-gets-slower).
 
 ## Query counts
 
-Each count tallies individual query comparisons across engines, formats and layouts, so the same query contributes once per combination. Wall-time speedups from `0.97×` through `1.03×` count as within 3%. Classification uses unrounded ratios rather than the two-decimal figures shown in the tables.
+Each count tallies individual query comparisons across engines, formats, and layouts. Speedups from `0.97×` through `1.03×` count as within 3% by convention from unrounded ratios, while baselines measured on both 29 and 31 December drifted by 2% to 5% per suite. Of the 51 slower queries, 18 ran against same-day Parquet baselines and 33 against 29 December baselines, comprising 24 on Polars and 9 on Vortex.
 
 {counts}
 
@@ -38,53 +36,50 @@ CPU time is process CPU time summed across all threads.
 
 ## Method
 
-### Machine and data
+### Timing and answer checks
 
-Times are medians of three runs per query and reader. Files were resident in the page cache. Each query ran in a fresh process, except local Polars queries, which shared a process per round.
+Times are medians of three runs per query and reader with files in page cache. Each SQL query ran in a fresh process. DataFusion times table registration through collection, and DuckDB creates views before timing. Both exclude serialization, write answers to `SCANDAL_ANSWER` with 10 significant digits for doubles and 6 for DuckDB floats, sort unordered rows while keeping duplicates, and compare SHA-256 digests across readers and runs in [`benchmarks/README.md`](https://github.com/spiraldb/scandal/blob/develop/benchmarks/README.md#timing-and-answer-checks).
 
-DataFusion times table registration through collection. DuckDB creates views before timing. Both exclude answer serialization. Every answer was compared with its baseline, and all reported answers matched.
+Local Polars queries shared one process per round and timed `LazyFrame` construction through collection. Outside timing, [`benchmarks/polars/compare.py`](https://github.com/spiraldb/scandal/blob/develop/benchmarks/polars/compare.py) checks frames with `assert_frame_equal`, preserving duplicates and ignoring row order on TPC-H with `1e-9` float tolerances. All reported answers matched.
 
 ### Baselines
 
-ScanDAL ran on DataFusion 56.0.0, DuckDB 2.0.0 and Polars.
+ScanDAL ran on DataFusion 56.0.0, DuckDB 2.0.0, and Polars.
 
-| Baseline | Reader | Engine |
-| --- | --- | --- |
-| DataFusion Parquet | built-in | DataFusion 56.0.0 |
-| DuckDB Parquet | built-in | DuckDB 2.0.0 |
-| Polars Parquet | built-in | Polars |
-| Vortex DataFusion | V2, rev `f76cabae` | DataFusion 56.0.0 |
-| Vortex DuckDB | V2, rev `f76cabae` | DuckDB 2.0.0 |
-| Lance DataFusion | Lance 15.0.0 | DataFusion 55.3.0 |
-| Lance DuckDB | DuckDB extension | DuckDB 2.0.0 |
-| Apache Iceberg Rust | 0.11.0 | DataFusion 54.2.0 |
-| `delta-rs` | `delta-rs` | DataFusion 55.3 |
+| Baseline | Reader | Engine | Measured | Workers |
+| --- | --- | --- | --- | --- |
+| DataFusion Parquet | built-in | DataFusion 56.0.0 | 2026-12-31 | 8 |
+| DuckDB Parquet | built-in | DuckDB 2.0.0 | 2026-12-31 | 8 |
+| Polars Parquet | built-in (unrecorded) | Polars (unrecorded), streaming | 2026-12-29 | 8 local, 4 sim. |
+| Vortex DataFusion | V2, rev `f76cabae` | DataFusion 56.0.0 | 2026-12-29 | 8 |
+| Vortex DuckDB | V2, rev `f76cabae` | DuckDB 2.0.0 | 2026-12-29 | 8 |
+| Lance DataFusion | Lance 15.0.0 | DataFusion 55.3.0 | 2026-12-29 | 8 |
+| Lance DuckDB | DuckDB extension (unrecorded) | DuckDB 2.0.0 | 2026-12-29 | 8 |
+| Apache Iceberg Rust | 0.11.0 | DataFusion 54.2.0 | 2026-12-29 | 8 |
+| `delta-rs` | `delta-rs` (unrecorded) | DataFusion 55.3 | 2026-12-29 | 8 |
 
-The run did not record release numbers for `delta-rs`, the DuckDB Lance extension or Polars.
+### Object storage and exclusions
 
-ScanDAL and the DataFusion and DuckDB Parquet baselines were measured on 31 December 2026. The other baselines were measured on 29 December on the same machine and files. Baselines measured on both days differed by 2 to 5% per suite.
+Simulated object storage served local files over loopback with 30 ms to the first byte and 100 MiB/s per request.
 
-### Object storage
+Three exclusions apply to the published tables, whereas `benchmarks/run.py` runs them unless filtered with `--queries`:
 
-Object storage was simulated locally with 30 ms to the first byte and 100 MiB/s per request. Polars used its streaming engine on both local and simulated runs, with four workers on simulated storage.
-
-### Queries left out
-
-The exclusions below apply to the published tables. By default, `benchmarks/run.py` includes ClickBench C17 with an added `ORDER BY`, Iceberg C0 and DuckDB Lance Q1, so pass `--queries` to select the published subset. Any answer mismatch stops the run.
-
-DuckDB's Lance extension truncates decimal averages, so TPC-H Q1 is omitted for that reader.
-
-ClickBench queries with a `LIMIT` add sort keys to break ties for answer comparison. C17 has no order of its own and adding one turns it into a different, much easier query, so it is omitted.
-
-Iceberg omits ClickBench C0 because ScanDAL counts rows from manifests while the baseline scans the table.
+- DuckDB Lance omits TPC-H Q1 because its extension truncates decimal averages.
+- ClickBench omits C17 because adding an `ORDER BY` to break `LIMIT` ties changes the query.
+- Iceberg omits ClickBench C0 because ScanDAL counts rows from manifests while the baseline scans the table.
 
 ## Reproducing a comparison
 
-Building and running the suite requires Linux, Python 3.11 or newer, Rust, Git, a C++20 compiler, `libclang`, CMake, Ninja and `protoc`.
+Follow [`benchmarks/README.md`](https://github.com/spiraldb/scandal/blob/develop/benchmarks/README.md) for prerequisites, sharded dataset generation, format conversion, and simulated S3 mirroring.
 
-Follow [`benchmarks/README.md`](https://github.com/spiraldb/scandal/blob/develop/benchmarks/README.md) to generate datasets, convert formats, build optional baselines and set up simulated S3. For TPC-H Parquet, place shards one directory down under the data root, such as `data/tpch/parquet/00/lineitem.parquet`.
+| Result family | Driver and invocation |
+| --- | --- |
+| Local DataFusion and DuckDB | `benchmarks/build.py` plus optional `upstream lance`, then `benchmarks/run.py` |
+| Local and simulated Iceberg | `benchmarks/build.py iceberg`, then `benchmarks/run.py --suite iceberg --host datafusion --format parquet` with `--simulated` for S3 |
+| Local Polars TPC-H Parquet | [`benchmarks/polars/compare.py`](https://github.com/spiraldb/scandal/blob/develop/benchmarks/polars/compare.py) with `POLARS_MAX_THREADS=8` |
+| Delta and simulated Polars | No checked-in driver. Recorded with one-off harnesses and not replayable through `run.py` |
 
-`benchmarks/build.py` builds the base DataFusion and DuckDB executables only. The commands below run a three-query smoke test from the repository root with one repetition and four workers:
+Smoke test on three queries with one repetition and four workers:
 
 ```sh
 python3 benchmarks/build.py
@@ -94,13 +89,7 @@ python3 benchmarks/run.py --suite tpch --host datafusion --format parquet \
 python3 benchmarks/bench.py validate --data comparison.json
 ```
 
-By default, `benchmarks/run.py` runs all queries for three repetitions with one worker on the process's current CPU affinity. Pass `--cores` to pin available CPUs, because the runner rejects unavailable IDs. To match the published settings, use three repetitions and `--workers 8` on eight allowed CPUs. Omit `--queries` for full suites, or pass `--queries` to select the published subset.
-
-`benchmarks/run.py` checks answers against the baseline and stops on any mismatch. `benchmarks/bench.py validate` checks the schema and values of the results file.
-
-Passing an existing `--output` log resumes completed samples under the same configuration. Use a fresh `--output` file after rebuilding so you measure the new code. To reuse earlier baseline timings while still checking answers, pass the earlier `samples.jsonl` log to `--baselines` with a matching configuration, not `comparison.json`.
-
-`benchmarks/run.py` runs DataFusion and DuckDB on TPC-H, TPC-DS and ClickBench. For `--suite iceberg`, it requires `--host datafusion --format parquet`. Only `--suite iceberg` accepts `--simulated`. Local Polars comparisons use [`benchmarks/polars/compare.py`](https://github.com/spiraldb/scandal/blob/develop/benchmarks/polars/compare.py).
+Pass `--workers 8` and `--cores` for eight CPUs to match published runs. Start a fresh `--output` log after rebuilding, or pass an earlier `samples.jsonl` to `--baselines` to reuse baseline timings while rechecking answers.
 
 ## Per-query results
 

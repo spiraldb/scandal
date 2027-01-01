@@ -1,32 +1,39 @@
 # Cost model
 
-Row selectivity alone cannot order the conditions of a filter. Testing a condition and assembling output cost time per surviving row. Reading and decoding a column cost time per page, and a page is read in full whether one row survives or twenty thousand.
+Row selectivity alone cannot order filter conditions. Testing rows and assembling output scale with surviving rows, whereas reading and decoding a column scale with pages whether one row survives or twenty thousand.
 
-ScanDAL prices every scheduling choice in one unit: the time a step is expected to add or save.
+ScanDAL prices every scheduling choice in expected nanoseconds added or saved. A wrong price costs time and never changes the result: required conditions are still tested where no fact settled them, while advisory [runtime filters](runtime-filters.md) may be skipped because the host rechecks surviving rows.
 
 ## Ordering conditions
 
-We measure four quantities for each condition while a scan runs. Two are rates: `c` is the share of rows the condition removes, and `e` is the estimated share of [stretches](../reference/glossary.md#stretch "A range of rows in a file that is filtered together.") it leaves empty. The other two are times for one stretch: `P` is the time to read and decode the condition's pages, and `R` is the time to test its rows.
+For each condition we track four per-stretch quantities: `c` is the share of tested rows removed, `e` is the share of [stretches](../reference/glossary.md#stretch "A range of rows in a file that is filtered together.") left empty, `P` is page read and decode time, and `R` is row test time.
 
-Assuming independence, the expected time per stretch for a sequence of conditions is the sum of each step's page and row work:
+For required tests and ranked advice, a Laplace prior starts both rates at `0.5`:
 
 ```text
-T = Σ ( Pᵢ · (1 − e₁)⋯(1 − eᵢ₋₁)  +  Rᵢ · (1 − c₁)⋯(1 − cᵢ₋₁) )
+c  =  (rejected + 0.5) / (tested + 1)
+e  =  min(c, (cleared + 0.5) / (cleared + nonempty + 1))
 ```
 
-The output columns form the final term: their pages are charged to surviving stretches, and their assembly to surviving rows. When two conditions share a column, whichever runs first pays its page cost, and the second sees zero for that column.
+Here `tested` and `rejected` are cumulative row counts, `nonempty` counts trials leaving at least one row, and each empty residual adds `tested / full` to `cleared`, weighting it by its share of the full stretch so clearing one row in a thousand barely shifts `e`. For priced unranked advice, once a trial has run and host cost is known or observed `c` is zero, we drop the prior to `rejected / tested` and `min(c, cleared / (cleared + nonempty))` because probes fund exploration. History is keyed by condition version, so tightening to a new version resets all counters.
 
-For two conditions on different columns, comparing the two orders cancels every common term and leaves what each saves of the other's cost. Condition 1 goes first when:
+Assuming independence, expected time per stretch is:
+
+```text
+T  =  Σ ( Pᵢ · (1 − e₁)⋯(1 − eᵢ₋₁)  +  Rᵢ · (1 − c₁)⋯(1 − cᵢ₋₁) )
+```
+
+Output delivery forms the final term, paying output pages on surviving stretches and assembly on surviving rows. On a shared column, the first condition pays its page cost and the second sees zero.
+
+For two freely reorderable conditions on disjoint columns, condition 1 goes first when:
 
 ```text
 e₁·P₂ + c₁·R₂  >  e₂·P₁ + c₂·R₁
 ```
 
-If `e = c` for every condition, dividing through reduces this test to the classical rule of [Hellerstein and Stonebraker](https://doi.org/10.1145/170035.170078): lowest cost per removed row first. In a column store, `e` is often far below `c`.
+When all remaining conditions are unguarded, disjoint, and have `e = c`, this reduces to [Hellerstein and Stonebraker](https://doi.org/10.1145/170035.170078) and we sort by `(P + R) / c`. Otherwise, pairwise swaps can cycle when `e ≠ c`, inputs can overlap, and fallible conditions such as division or checked casts must follow their earlier guards. In general, we insert each condition before delivery at the legal position minimizing `T`, keeping guarded conditions behind their guards.
 
-What separates `e` from `c` is how passing rows are arranged in the file. Values that arrive together, such as dates, tenants, or bulk loads, cluster into a few stretches and push `e` toward `c`. Values scattered across the table keep `e` near zero, however rare they are.
-
-Table 1 evaluates the two-condition rule for a cheap condition (`P = 3 ms`, `R = 0`, `c = 0.9`) paired with a slower one (`P = 5 ms`, `R = 1 ms`, `c = e = 0.8`).
+Clustered values, such as dates or bulk loads, push `e` toward `c`, while scattered values keep `e` near zero. Table 1 evaluates the two-condition rule for a cheap condition with `P = 3 ms`, `R = 0`, `c = 0.9` and a slower one with `P = 5 ms`, `R = 1 ms`, `c = e = 0.8`.
 
 | Passing rows of cheap condition | Cheap `e` | Saved by cheap | Saved by expensive | Runs first |
 | --- | ---: | ---: | ---: | --- |
@@ -35,49 +42,41 @@ Table 1 evaluates the two-condition rule for a cheap condition (`P = 3 ms`, `R =
 
 *Table 1. How data layout reverses condition order with the same selectivities and costs.*
 
-We choose the order again for every stretch. Before a condition has been observed, both `c` and `e` start at one half.
+We compute the order again for every stretch.
 
 ## The price of a read
 
-We price a new read as its transfer time, the share of its round trip that concurrent work cannot hide, and its CPU time divided across workers:
+We price a read as transfer time, unhidden round-trip latency, and CPU time divided across effective workers:
 
 ```text
 bytes / throughput
-  +  latency × max(1 / stretches left, new reads / reads served at once)
-  +  CPU time / workers
+  +  latency × max(1 / spans, new_reads / D)
+  +  CPU_time / W
 ```
 
-The first argument to `max` spreads the round trip across the remaining stretches. With many stretches left, each bears a small fraction of the wait; the last stretch has nothing behind it and pays the entire round trip. The second argument reflects storage concurrency, because each new read occupies one of the requests the storage layer can serve at once.
+Here `spans = max(1, remaining stretches)` counts open stretches plus those expected in unopened files, and `new_reads` counts fresh physical requests not in memory or in flight. Effective workers are `W = min(workers, spans)`. Effective read depth is `D = max(1, min(depth, parallel))`, bounded by current read depth and useful storage concurrency from [I/O scheduling](io.md). Until the first read drains, `D = ∞`, so `new_reads / D` is zero.
 
-Latency, throughput, and concurrency are measured from [completed reads](io.md), and CPU time comes from earlier stretches. A read already in flight pays only the remainder of its wait, and bytes already in memory cost nothing.
+The `1 / spans` term spreads a round trip across remaining stretches, while `new_reads / D` charges each fresh request for one concurrent storage slot. With one stretch left, `spans = 1` and `W = 1`, so it pays the full round trip and full CPU time even on eight workers. Latency, throughput, and concurrency come from [completed reads](io.md), and CPU time from earlier stretches. Subscribing to an in-flight read adds zero to `new_reads` and pays only its remaining wait, while bytes in memory cost nothing.
 
 ## Optional facts
 
-A Bloom filter, a page index, or a separate dictionary is an optional [fact](../reference/glossary.md#fact "Something known about stored values without reading them, such as statistics, a dictionary or a Bloom filter."): stored information that can settle a condition for a range of rows without reading the column itself. Because the query can always be answered without it, we fetch an optional fact only when its expected saving exceeds its price.
+A Bloom filter, page index, or separate dictionary is an optional [fact](../reference/glossary.md#fact "Something known about stored values without reading them, such as statistics, a dictionary or a Bloom filter.") fetched only when expected saving exceeds its `price` per covered stretch. Rejecting a stretch skips this condition and earlier steps, saving `reject`, while later steps would have been skipped anyway. Accepting skips only this condition, and a miss still saves prepaid shared inputs. A stretch joining an in-flight shared fact pays only extra exposed latency over the next test.
 
-When we weigh a fact ahead of the filter order, three outcomes determine what it saves. Proving that no row can match skips this condition and every step before it. Steps after it do not count, because the condition would have removed those rows anyway. Proving that every row matches skips only this condition. Settling nothing can still save a little if the fact's bytes are needed for the test as well.
-
-We weight each outcome by its probability and divide the price of a multi-stretch fact among the stretches it covers. Those probabilities have to be learned while the scan runs. Using past results alone stalls after an early miss, because an observed rate of zero prevents any further try. Retrying at a fixed interval avoids stalling, yet makes useless tries grow with the table.
-
-Every time the condition comes up and we do without the fact, it earns credit; each try raises its debt:
+A cold fact starts with a `0.5` rejection prior, after which observed rejection, acceptance, and miss rates weight those three outcomes. When observed rates do not cover `price`, credit and debt schedule probes:
 
 ```text
-credit  =  1  +  stretches since the last try × saving / (saving + price)
+credit  =  1  +  age × saving / (saving + price)
 debt    =  (tries + 1)² / (successes + 1)
 ```
 
-Here `saving` is what remains of a success after paying the fact's price. Once credit covers debt, we price the fact as if it succeeded with probability `credit / (credit + debt)`, and read it if it is then worth its price. Once the measured success rate justifies the price on its own, credit no longer matters.
+Here `saving = reject − price`, `age` is stretches since the last try, `tries` is completed tries, and `successes` sums settled row shares across prior tries, with a full stretch counting as 1. Once `credit >= debt`, we fetch the fact if `p · reject > price` at `p = credit / (credit + debt)`.
 
-Because debt grows with the square of the number of tries, the wait after each failure widens quadratically. For a fact that never helps, total tries grow only with the cube root of the stretches scanned. When reading a fact costs a third of what a success would save, a useless fact gets five tries in 100 stretches and fewer than sixty in 100,000.
+Suppose `price = 1 ms` and `reject = 4 ms`, so `saving = 3 ms`. After `tries = 2` failed tries with `successes = 0`, `debt = 9`. At `age = 10`, `credit = 1 + 10 × 3 / 4 = 8.5 < 9`, so we skip it. At `age = 11`, `credit = 9.25 >= 9`, giving `p = 9.25 / 18.25 ≈ 0.507` and `p · reject = 2.03 ms > 1 ms`, so we try it again.
+
+Because `debt` grows quadratically in `tries`, tries for a useless fact grow with the cube root of stretches scanned: at `price = saving / 3`, five tries in 100 stretches and under sixty in 100,000.
 
 ## Limits
 
-A wrong price costs time and never changes the result. Every condition the query requires is still tested wherever no fact has settled it.
-
-Conditions are treated as independent. When two conditions remove the same rows, the model expects too much from the second.
-
-The rates `c` and `e` are totals over the scan so far. When a table's arrangement changes later in the scan, those averages adapt slowly.
-
-Finally, `e` depends on the size of a stretch, which begins from the file's layout. A Parquet stretch starts out as a [whole row group](overview.md#limits), and few conditions leave a million rows empty.
+Conditions are assumed independent, so overlapping filters overstate the second's saving. Within one condition version, cumulative `c` and `e` adapt slowly when layout shifts mid-scan. Because `e` depends on stretch size, a Parquet stretch starting as a [whole row group](overview.md#limits) rarely empties.
 
 Source: [`price.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/price.rs), [`finish.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/finish.rs), [`decide.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/decide.rs), [`ledger.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/ledger.rs).

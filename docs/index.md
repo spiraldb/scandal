@@ -2,31 +2,31 @@
 
 Most of the logic in a file format's reader isn't specific to the format. Only Parquet needs to know how to decode a Parquet page. Whether that page is worth reading, which filter to evaluate first and what else to fetch while waiting are shared questions that ScanDAL answers once.
 
-ScanDAL, the scanning data access layer, is a read-only library for that shared part of a reader. One table source reads Parquet, Vortex, Lance, DuckDB and Arrow files, as well as Iceberg, Delta and Lance tables. The host registers each new reader once instead of building a separate engine integration. Start with the [Quickstart](quickstart.md) to run a query, or see [Supported engines and formats](support.md) for current coverage.
+ScanDAL, the scanning data access layer, is a read-only, sans-I/O library for that shared part of a reader: the host performs the reads ScanDAL requests. One table source reads Parquet, Vortex, Lance, DuckDB and Arrow files, as well as Iceberg, Delta and Lance tables. The host registers each new reader once instead of building a separate engine integration. Start with the [Quickstart](quickstart.md) to run a query, or see [Supported engines and formats](support.md) for current coverage.
 
 We wrote an example format, [Tablet](https://github.com/spiraldb/scandal/tree/develop/crates/scandal-tablet), with dictionaries, lists, deletes and page indexes. Its reader is about 550 lines of Rust, decoders included. Once registered, it can be queried from both DuckDB and DataFusion.
 
 The shared reader beats the existing integration in 18 of our 19 local suite averages, summarized in [Measurements](#measurements).
 
-![ScanDAL between an engine and its files](assets/architecture-light.svg#only-light)
-![ScanDAL between an engine and its files](assets/architecture-dark.svg#only-dark)
+![ScanDAL architecture: hosts send queries and bytes to one scan core shared by file and table readers, receive read requests and batches, and feed timing and selectivity back to the cost model](assets/architecture-light.svg#only-light)
+![ScanDAL architecture: hosts send queries and bytes to one scan core shared by file and table readers, receive read requests and batches, and feed timing and selectivity back to the cost model](assets/architecture-dark.svg#only-dark)
 
 *Figure 1. Formats supply a [plan](reference/glossary.md#plan "The tree with which a format describes a file or a table.") and decoders, the [host](reference/glossary.md#host "The program that ScanDAL runs inside: a query engine such as DuckDB, or an application such as a training loop.") supplies the query, threads, memory and bytes, and ScanDAL returns read requests and batches.*
 
 ## What belongs to the format
 
-Suppose a query returns `amount` for the rows where `status = 'refunded'`. Table 1 separates what the reader has to know about the file from what ScanDAL decides once it knows.
+Suppose a query returns `amount` for the rows where `status = 'refunded'`.
 
 | Operation | The format supplies | ScanDAL decides |
 | --- | --- | --- |
-| Decode values | the decoder | which rows to decode where supported, and when |
-| Skip rows | statistics, dictionaries, membership tests | what they prove together |
-| Read optional metadata | location and what it proves | whether reading it saves time |
-| Evaluate filters | independently decodable units | filter order from cost and selectivity |
-| Fetch other columns | byte ranges per run of rows | whether to wait for the filter |
-| Issue reads | offsets | merging and read-ahead |
-| Use threads | where a column can split | how to divide the work |
-| Apply deletes | deleted rows | effect on counts and pruning |
+| [Decode values](internals/decoding.md) | the decoder | which rows to decode where supported, and when |
+| [Skip rows](internals/evidence.md) | statistics, dictionaries, membership tests | what they prove together |
+| [Read optional metadata](internals/cost.md) | location and what it proves | whether reading it saves time |
+| [Evaluate filters](internals/cost.md) | independently decodable units | filter order from cost and selectivity |
+| [Fetch other columns](internals/io.md) | byte ranges per run of rows | whether to fetch `amount` before `status` finishes |
+| [Issue reads](internals/io.md) | offsets | merging, read-ahead and dropping cancelled ranges |
+| [Use threads](internals/workers.md) | where a column can split | how to divide the work |
+| [Apply deletes](internals/plans.md) | deleted rows | effect on counts and pruning |
 
 *Table 1. The parts of a reader.*
 
@@ -34,7 +34,7 @@ A Parquet dictionary rules out a row group only if every data page uses it, and 
 
 A Parquet column chunk can be read whole, or its offset index can be read first to find the needed pages. Lance offers the same choice between a page and the blocks inside it. Each reader describes both layouts, and shared code picks the finer layout when the index and selected pieces should arrive sooner than the whole.
 
-Expectations depend on storage latency, so the same description produces different reads. Searching our three-group Tablet file for a `city` that isn't present reads the file trailer, which already contains the third group's dictionary. At zero latency, ScanDAL then issues two separate 36-byte reads for the other two dictionaries, proving that no row matches. At a 30 ms round trip, it fetches the `city` column alongside those dictionaries because a second round trip would cost more than the extra bytes.
+Expectations depend on storage latency, so the same description produces different reads. In Tablet's [`link_prices`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-tablet/tests/tablet.rs) test, a single-worker query for `city = 'nowhere'` on a three-group file reads the file trailer, which already contains the third group's dictionary. At zero latency, ScanDAL issues two 36-byte reads for the other two dictionaries, proving that no row matches. At a 30 ms round trip, it fetches the `city` column alongside those dictionaries because a second round trip would cost more than the extra bytes.
 
 ## A format as a description
 
@@ -48,7 +48,7 @@ let columns = Children::resident(vec![Arc::new(status), Arc::new(amount)]);
 groups.push(Arc::new(Plan::group(rows, schema.clone(), columns)?));
 ```
 
-Here `span` is a byte range and `decode_f64` decodes those bytes into an array. `ColumnPlan::array` builds the entire leaf before slicing, whereas a selective decoder decodes only the requested rows. When opening a file, the reader performs no I/O, starts no threads and never sees the query. Statistics, indexes and finer layouts attach to the same tree. [Tablet](https://github.com/spiraldb/scandal/tree/develop/crates/scandal-tablet) is a complete reader built this way.
+Here `span` is a byte range and `decode_f64` decodes those bytes into an array. `ColumnPlan::array` builds the entire leaf before slicing, whereas a selective decoder decodes only the requested rows. When opening a file, the reader performs no I/O, starts no threads and never sees the query. Statistics, indexes and finer layouts attach to the same tree. [Add a file format](extend/file-format.md) walks through a runnable plan, and [Tablet](https://github.com/spiraldb/scandal/tree/develop/crates/scandal-tablet) is a complete reader built this way.
 
 The decoded array is a [Vortex](https://github.com/vortex-data/vortex) array. It can hold a dictionary, runs of equal values or packed integers much as the file stored them, regardless of the file format. Filters, functions and aggregates [run on that encoded form](internals/encoded.md). For example, a string predicate compares once per dictionary entry instead of once per row. Values are expanded only when an operation needs them, so a dictionary column can stay dictionary encoded through execution.
 
@@ -67,7 +67,7 @@ Table formats are plans too. An Iceberg snapshot is a plan whose children are da
 | Iceberg | 2,900 | registered file reader |
 | *Shared by all of them* | *40,000* | |
 
-*Table 2. Size of each reader, without tests, comments and blank lines.*
+*Table 2. Approximate Rust code size per `crates/scandal-*` crate, without tests, comments and blank lines.*
 
 We decode most Parquet encodings ourselves, so more than half of the Parquet reader's lines read and decode pages.
 
@@ -92,7 +92,7 @@ loop {
 
 An engine with more threads gives each thread a worker. DataFusion, DuckDB and Polars all run the same scan this way. [Embed it in an engine](extend/engine.md) covers worker scheduling and wakeup callbacks for threads and reads.
 
-Each batch carries a Vortex array along with row positions and output order. That array exports to Arrow. For an aggregate scan, the array holds partial states that the host merges. An experimental [C API](https://github.com/spiraldb/scandal/tree/develop/crates/scandal-c) exposes the same scans, filters, aggregates and table formats to engines written in other languages.
+Each batch carries a Vortex array and an output sequence number. Projected batches also carry root row positions, which `UNNEST` may repeat, while aggregate batches hold mergeable partial states with no positions. That array exports to Arrow. An experimental [C API](reference/host-api.md#the-c-api) in [`scandal-c-bundle`](https://github.com/spiraldb/scandal/tree/develop/crates/scandal-c-bundle) exposes the same scans, filters, aggregates and table formats to other languages, as shown in [`scan.c`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-c-bundle/examples/scan.c).
 
 A query can start with a list of columns. Any filter the host can't translate stays in the host. Aggregates, Top-N, join filters and `UNNEST` can be handed over one at a time, so a first integration can run beside existing readers until it replaces them.
 
@@ -104,7 +104,8 @@ Table 3 compares whole queries in the same host, with the existing integration a
 
 | Existing integration | TPC-H SF10 | TPC-DS SF10 | ClickBench 100M |
 | --- | ---: | ---: | ---: |
-| Iceberg Rust, DataFusion | 11.0 | – | 6.8 |
+| Iceberg Rust, DataFusion, unpartitioned | 11.0 | – | 6.8 |
+| Iceberg Rust, DataFusion, partitioned by month | 8.9 | – | – |
 | Lance, DataFusion | 3.6 | – | – |
 | `delta-rs`, DataFusion | 2.9 | – | – |
 | Lance, DuckDB | 2.0 | – | – |
@@ -114,20 +115,14 @@ Table 3 compares whole queries in the same host, with the existing integration a
 | Parquet, DuckDB | 1.1 | 1.2 | 1.6 |
 | Parquet, Polars | 0.9 | – | – |
 
-*Table 3. Speedup in elapsed time, as the geometric mean over queries, with 8 workers and files in the local page cache. Iceberg, Lance and `delta-rs` run on the DataFusion versions they support, which are older than ours.*
+*Table 3. Speedup in elapsed time, as the geometric mean over queries, with 8 workers and files in the local page cache. Against ScanDAL on DataFusion 56.0, Iceberg Rust 0.11 runs on DataFusion 54.2, and Lance 15.0 and `delta-rs` run on DataFusion 55.3.*
 
-Those times include work that ScanDAL takes over from the engine, such as aggregates. Across the 824 local query comparisons behind Table 3 and one further Iceberg layout, 756 favour ScanDAL by more than 3% and 45 favour the existing reader. Polars' own Parquet reader won 18 of its 22 queries by more than 3%. TPC-DS Q72 on DuckDB takes about 2.4 times as long with ScanDAL as without. [Benchmarks](reference/benchmarks.md) has every query, the simulated remote runs and the method.
+Those times include work that ScanDAL takes over from the engine, such as aggregates. Across the 824 local query comparisons behind Table 3, 756 favour ScanDAL by more than 3% and 45 favour the existing reader. Polars' own Parquet reader won 18 of its 22 queries by more than 3%. TPC-DS Q72 on DuckDB takes about 2.4 times as long with ScanDAL as without. [Benchmarks](reference/benchmarks.md) has every query, the simulated remote runs and the method.
 
 ## What is shared
 
-- ScanDAL tracks [which rows pass, fail or still need testing](internals/evidence.md) by combining statistics, dictionaries, Bloom filters and join bounds.
-- [Aggregates](internals/aggregates.md) use those same verdicts. `count` and `max` come from metadata wherever that settles them, so only the rest of the table is read.
-- Optional work is chosen by its [expected cost in time](internals/cost.md), from selectivities and storage speed measured during the scan.
-- [Reads are formed](internals/io.md) only when the engine can start one, so pending reads for already-eliminated rows can be dropped before issue.
-- Joins and Top-N [feed a running scan](internals/runtime-filters.md). A Top-N visits the most promising files first and can then drop other files from their footers alone.
-- Columns whose pages don't line up are still [decoded](internals/decoding.md) only once, for the union of the rows that any part of the scan needs.
-- A filter on the elements of a [list](internals/lists.md) runs inside the list, where late materialization happens a second time.
+The same verdicts also answer [aggregates](internals/aggregates.md) from metadata where exact, and [runtime filters](internals/runtime-filters.md) from joins and Top-N tighten a running scan so Top-N visits promising files first. Filters on [list](internals/lists.md) elements run in element space with their own late materialization, and misaligned columns share retained page decodes across overlapping stretches.
 
 ScanDAL is young, and its interfaces still change. Its memory limit is a target rather than a hard cap. Remote storage has been measured only in simulation. [Supported engines and formats](support.md) lists current gaps.
 
-To run a query in DuckDB, DataFusion or Polars, start with the [Quickstart](quickstart.md). To add a format, build a [file reader](extend/file-format.md) or a [table format](extend/table-format.md) over existing file readers. To bring ScanDAL into an engine, [Embed it in an engine](extend/engine.md) starts from the host loop and adds filters, threads and object-store reads.
+To add a format, build a [file reader](extend/file-format.md) or a [table format](extend/table-format.md) over existing file readers. To bring ScanDAL into an engine, start with [Embed it in an engine](extend/engine.md).

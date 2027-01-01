@@ -31,7 +31,7 @@ Each tutorial layout writes a different footer record width. `Plain` uses five 6
 
 ## Open a file
 
-`Layout::open_file` returns a [cell](../reference/glossary.md#cell "A part of a plan that may still have to be read. Until then it holds the bytes it needs and the function that turns them into a value.") rather than reading bytes itself. Deferring the parse lets ScanDAL decide when to open the file, schedule its read alongside other files, and share or cache the result.
+`Layout::open_file` returns a [cell](../reference/glossary.md#cell "A part of a plan that may still have to be read. Until then it names the bytes it needs and the function that turns them into a value.") rather than reading bytes itself. Deferring the parse lets ScanDAL decide when to open the file, schedule its read alongside other files, and share or cache the result.
 
 In [`reader.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/file-format/src/reader.rs):
 

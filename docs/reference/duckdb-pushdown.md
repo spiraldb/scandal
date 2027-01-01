@@ -1,8 +1,6 @@
 # DuckDB pushdown reference
 
-Calling `scandal_duckdb::initialize` registers the ScanDAL table-function hooks and optimizer passes. See [ScanDAL in DuckDB](../engines/duckdb.md) for setup. Setting `SET scandal_aggregate_pushdown = false` switches off ungrouped aggregate, grouped aggregate, `DISTINCT`, and grouped Top-N pushdown. Its default is `true`, and the other rewrites have no adapter setting. When a rewrite declines, DuckDB executes the operator itself.
-
-Inspect plans with `EXPLAIN (FORMAT JSON)`. The plan excerpts below are abbreviated from `physical_plan`.
+Calling `scandal_duckdb::initialize` registers the ScanDAL table-function hooks and optimizer passes ([ScanDAL in DuckDB](../engines/duckdb.md)). When a rewrite declines, DuckDB executes the operator itself. Inspect plans with `EXPLAIN (FORMAT JSON)`. The plan excerpts below are abbreviated from `physical_plan`.
 
 | Query shape | Scan plan clue | Operator above scan | Section |
 | --- | --- | --- | --- |
@@ -20,11 +18,26 @@ Inspect plans with `EXPLAIN (FORMAT JSON)`. The plan excerpts below are abbrevia
 | `INNER JOIN` on `position` | `SCANDAL_TAKE` | Join removed | [Joins on row position](#joins-on-row-position) |
 | `ST_*` on Vortex geometry | `Filters:` | `FILTER` removed, joins stay | [Spatial filters and joins](#spatial-filters-and-joins) |
 
-A residual filter is a predicate that stays in a `FILTER` operator for DuckDB to evaluate.
+## Common rules and native operations
+
+Setting `SET scandal_aggregate_pushdown = false` switches off ungrouped aggregate, grouped aggregate, `DISTINCT`, and grouped Top-N pushdown. Its default is `true`, and the other rewrites have no adapter toggle.
+
+Unless a section notes an exception, optimizer rewrites (`LIMIT`, `Top-N`, aggregates, `DISTINCT`, `UNNEST`, and `SCANDAL_TAKE`) require a `scandal_*` scan without `WITH ORDINALITY`, `SAMPLE`, explicit row-group ordering, or an already pushed aggregate, `DISTINCT`, or `UNNEST`. A residual filter is any predicate left in a `FILTER` operator above the scan for DuckDB to evaluate. Residual filters block `LIMIT`, `Top-N`, aggregates, `DISTINCT`, and `SCANDAL_TAKE`.
+
+Natively translated expressions in [Projections](#projections) and [Filters](#filters) support these built-in operations:
+
+| Category | Native operations |
+| --- | --- |
+| Comparisons and logic | `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] DISTINCT FROM`, `BETWEEN`, `IN`, `NOT IN`, `IS [NOT] NULL`, `NOT`, `AND`, `OR` |
+| Strings | Case-sensitive `LIKE`/`NOT LIKE`, `contains`, `prefix`, `strlen` |
+| Lists and structs | One-argument `len`, `length`, `array_length` on `LIST` or `ARRAY`, `struct_extract` |
+| Casts and spatial | Infallible integer-to-integer casts, native Vortex spatial calls |
+
+`IN` and `NOT IN` require literal lists. `LIKE`, `NOT LIKE`, `contains`, and `prefix` require a constant pattern on `VARCHAR`.
 
 ## Projections
 
-DuckDB passes referenced columns and struct subfields to the scan so unread data is neither read nor decoded. Computed `SELECT` expressions also move into the scan through per-column pushdown or whole-projection pushdown, running directly on encoded pages before export ([Staying encoded](../internals/encoded.md)).
+DuckDB passes referenced columns and struct subfields to the scan so unreferenced fields are not decoded. Physical reads can still transfer unused bytes inside opening reads or bridged gaps ([I/O](../internals/io.md)). Computed `SELECT` expressions also move into the scan through per-column or whole-projection pushdown, running directly on encoded pages before export ([Staying encoded](../internals/encoded.md)).
 
 ```sql
 SELECT customer, amount > 100
@@ -38,24 +51,14 @@ SCANDAL_PARQUET
                       expr_5: ($.amount > 100i64)
 ```
 
-`PROJECTION` stays above the scan even on success to preserve column aliases and bindings. Whole-projection pushdown shows `SELECT projections:` with `expr_N` slots, where `N` starts at the scan's source column count (here, four columns). Per-column pushdown keeps the original column name, such as `customer: cast(byte_length($.customer), i64)` for `strlen(customer)`. Plain column pruning lists only the needed columns under `Projections:`.
+`PROJECTION` stays above the scan even on success to preserve column aliases and bindings. Whole-projection pushdown shows `SELECT projections:` with `expr_N` slots starting at the source column count. Per-column pushdown keeps the original column name, such as `customer: cast(byte_length($.customer), i64)` for `strlen(customer)`. Plain column pruning lists needed columns under `Projections:`.
 
-- Column and struct-subfield pruning requires a row-emitting scan, not an aggregate or `DISTINCT`.
-- Per-column pushdown requires a built-in `strlen` on strings, one-argument `len`, `length`, or `array_length` on `LIST` or `ARRAY`, or an infallible integer-to-integer cast on a physical non-struct column.
-- Whole-projection pushdown requires a `PROJECTION` directly above a row-emitting `scandal_*` scan with no `WITH ORDINALITY`, `UNNEST`, aggregate, or `DISTINCT`.
-- Whole-projection pushdown requires at least one computed output.
-- Every output must use only the natively translated built-in operations below and match ScanDAL's emitted return type.
+- Column and struct-subfield pruning requires a row-emitting scan.
+- Per-column pushdown requires `strlen` on strings, one-argument `len`, `length`, or `array_length` on `LIST` or `ARRAY`, or an infallible integer-to-integer cast on a physical non-struct column.
+- Whole-projection pushdown requires a `PROJECTION` directly above a row-emitting `scandal_*` scan with no `WITH ORDINALITY`, `UNNEST`, aggregate, or `DISTINCT`, and at least one computed output.
+- Every whole-projection output must use only [Native operations](#common-rules-and-native-operations) and match ScanDAL's emitted return type.
 
-| Category | Native operations |
-| --- | --- |
-| Comparisons and logic | `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] DISTINCT FROM`, `BETWEEN`, `IN`, `NOT IN`, `IS [NOT] NULL`, `NOT`, `AND`, `OR` |
-| Strings | Case-sensitive `LIKE`/`NOT LIKE`, `contains`, `prefix`, `strlen` |
-| Lists and structs | One-argument `len`, `length`, `array_length` on `LIST` or `ARRAY`, `struct_extract` |
-| Casts and spatial | Infallible integer-to-integer casts, native Vortex spatial calls |
-
-`IN` and `NOT IN` require literal lists. `LIKE`, `NOT LIKE`, `contains`, and `prefix` require a constant pattern on `VARCHAR`.
-
-When any output fails whole-projection pushdown (such as arithmetic or a UDF), `SELECT projections:` has no `expr_N` slots and DuckDB evaluates the expressions in `PROJECTION`. Eligible `strlen`, list-length, and integer-cast columns can still push individually under their original column names.
+When any output fails whole-projection pushdown, `SELECT projections:` has no `expr_N` slots and DuckDB evaluates the expressions in `PROJECTION`. Eligible `strlen`, list-length, and integer-cast columns can still push individually under their original names.
 
 ## Filters
 
@@ -73,29 +76,20 @@ SCANDAL_PARQUET
            ($.status = "refunded")
 ```
 
-When a scan sets `position='pos'`, pushed predicates on `pos` restrict the scan's row set directly and remove `FILTER` without adding a `Filters:` line.
+On a `position='pos'` scan, pushed predicates on `pos` restrict the scan's row set directly and remove `FILTER` without adding a `Filters:` line.
 
 - Every pushed predicate must be consistent, non-volatile (unlike `random()`), and free of query parameters.
-- Natively translated predicates use the operations below. Other deterministic DuckDB expressions push only on `scandal_*` scans under [Scalar functions](#scalar-functions).
-- A predicate that can throw (such as checked arithmetic, division, or a fallible cast) pushes through the complex-filter hook only when DuckDB offers it alone to that hook. DuckDB can offer terms separately, or several together. When several terms arrive together, throwing predicates remain in DuckDB so evaluation order is settled first.
-- On a `position='col'` scan, a pushed position predicate must be a single equality, an `IN` list of non-negative integer constants, or a comparison (`<`, `<=`, `>`, `>=`) with a non-negative integer constant.
+- Predicates use [Native operations](#common-rules-and-native-operations), or fall back on `scandal_*` scans to [Scalar functions](#scalar-functions).
+- A predicate that can throw (such as checked arithmetic, division, or a fallible cast) pushes through the complex-filter hook only when DuckDB offers it alone. When several terms arrive together, throwing predicates remain in DuckDB so evaluation order is settled first.
+- Position predicates on `position='col'` must be a single equality, an `IN` list of non-negative integer constants, or `<`, `<=`, `>`, `>=` against a non-negative integer constant.
 
-| Category | Native operations |
-| --- | --- |
-| Comparisons and logic | `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] DISTINCT FROM`, `BETWEEN`, `IN`, `NOT IN`, `IS [NOT] NULL`, `NOT`, `AND`, `OR` |
-| Strings | Case-sensitive `LIKE`/`NOT LIKE`, `contains`, `prefix`, `strlen` |
-| Lists and structs | One-argument `len`, `length`, `array_length` on `LIST` or `ARRAY`, `struct_extract` |
-| Casts and spatial | Infallible integer-to-integer casts, native Vortex spatial calls |
-
-`IN` and `NOT IN` require literal lists. `LIKE`, `NOT LIKE`, `contains`, and `prefix` require a constant pattern on `VARCHAR`.
-
-Two kinds of predicates stay in DuckDB so its optimizer can simplify the plan. An integer equality outside the scan's min/max bounds stays so DuckDB can fold the subtree to `Empty Result` in text `EXPLAIN`. An `IS NULL` or `IS NOT NULL` predicate on a column proven to have no nulls also stays. Any residual predicate above the scan blocks ScanDAL's `LIMIT` and Top-N rewrites.
+Two kinds of predicates stay in DuckDB so its optimizer can simplify the plan. An integer equality outside the scan's min/max bounds stays so DuckDB can fold the subtree to `Empty Result` in text `EXPLAIN`. An `IS NULL` or `IS NOT NULL` predicate on a column proven to have no nulls also stays.
 
 ## Runtime filters
 
-Hash joins attach a [runtime filter](glossary.md#runtime-filter "A filter that a join or a Top-N produces while the scan is running.") to the probe scan as an optional DuckDB table filter. ScanDAL uses it to discard non-matching files, row groups, pages, and rows while DuckDB's `HASH_JOIN` stays in the plan to confirm every match ([Runtime filters](../internals/runtime-filters.md)).
+Hash joins attach a [runtime filter](glossary.md#runtime-filter "A filter that a join or a Top-N produces while the scan is running.") to the probe scan as an optional DuckDB table filter. ScanDAL discards non-matching files, row groups, pages, and rows while DuckDB's `HASH_JOIN` stays in the plan to confirm every match ([Runtime filters](../internals/runtime-filters.md)).
 
-Here `selected_keys` is a separate build relation whose `order_id` column matches the scan's key type. Use `EXPLAIN (ANALYZE, FORMAT JSON)` because DuckDB chooses and attaches runtime filters at execution time.
+Use `EXPLAIN (ANALYZE, FORMAT JSON)` because DuckDB attaches runtime filters at execution time. Here `selected_keys` has an `order_id` column matching the scan's key type:
 
 ```sql
 EXPLAIN (ANALYZE, FORMAT JSON)
@@ -110,19 +104,18 @@ HASH_JOIN
     Filters: ... IN PRF(...)
 ```
 
-Bloom filters appear as `IN BF(...)` on the `Filters:` line. Dynamic min/max bounds appear as DuckDB dynamic filters.
+Bloom filters appear as `IN BF(...)` on `Filters:`, and dynamic min/max bounds appear as DuckDB dynamic filters.
 
-- The scan must be the probe input of the hash join.
-- DuckDB must choose a dynamic min/max filter, an `IN` filter, an initialized prefix-range filter (`IN PRF(...)`), or a sealed Bloom filter (`IN BF(...)`) for a scan column.
-- Prefix-range and Bloom filters support integer (`TINYINT` through `UBIGINT`), `VARCHAR`, `DATE`, and `DECIMAL` probe columns, plus `BIGINT` narrowed by DuckDB's default `TRY_CAST` to `INTEGER`.
-- For Bloom filters, neither the probe column nor the build key may carry a type alias such as `JSON`.
-- Row-group and page min/max range pruning applies only to integer prefix-range filters when nulls are dropped or the probe column is non-nullable. Other supported keys and Bloom filters prune per batch.
+- The scan must be the probe input of a hash join with an optional dynamic min/max filter, `IN` filter, initialized prefix-range filter (`IN PRF(...)`), or sealed Bloom filter (`IN BF(...)`).
+- Prefix-range and Bloom filters support integers (`TINYINT` through `UBIGINT`), `VARCHAR`, `DATE`, and `DECIMAL`, plus `BIGINT` narrowed by DuckDB's default `TRY_CAST` to `INTEGER`.
+- For Bloom filters, neither probe column nor build key may carry a type alias such as `JSON`.
+- Row-group and page min/max pruning applies only to integer prefix-range filters when nulls are dropped or the probe column is non-nullable. Other supported keys and Bloom filters prune per batch.
 
 Because `HASH_JOIN` confirms every match, an unsupported or unavailable optional filter is ignored while the scan continues normally.
 
 ## Scalar functions
 
-Deterministic DuckDB scalar expressions without native translation (such as `ILIKE`, `suffix`, `lower`, `regexp_matches`, arithmetic, division, and casts) wrap as `scandal.duckdb.scalar` and run inside ScanDAL workers via DuckDB's expression executor ([Staying encoded](../internals/encoded.md)).
+Deterministic DuckDB scalar expressions without native translation, such as `ILIKE`, `suffix`, `lower`, `regexp_matches`, arithmetic, division, and casts, wrap as `scandal.duckdb.scalar` and run inside ScanDAL workers via DuckDB's expression executor ([Staying encoded](../internals/encoded.md)).
 
 ```sql
 SELECT lower(status), sum(amount)
@@ -137,21 +130,18 @@ HASH_GROUP_BY
     Grouped Measures: wide_sum($.amount)
 ```
 
-Expressions evaluated through `scandal.duckdb.scalar` cannot prune with min/max statistics. Strict expressions, where a null input forces a null result, still skip all-null data.
+Expressions wrapped as `scandal.duckdb.scalar` cannot prune with min/max statistics. Only a strict expression, where a null input forces a null result, lets ScanDAL skip all-null ranges. A function that supplies a default for `NULL` cannot skip them.
 
-- The expression must appear in a filter, grouping key, `SELECT DISTINCT` key, or aggregate measure on a `scandal_*` scan. Expressions needing this fallback in the final `SELECT` list stay in DuckDB. Native projections use [Projections](#projections).
-- Every function in the expression must be consistent, non-volatile, and independent of row order, with no query parameters or outer-query references.
-- The expression must reference at least one scan column and serialize with DuckDB's binary serializer.
-- Every input column and the result type must match ScanDAL's emitted DuckDB type and collation.
-- Input and result types cannot contain `NULL` at any nesting depth or carry a custom type alias such as `JSON`.
-- When DuckDB offers several filter terms together to the complex-filter hook, throwing expressions are left in DuckDB. They can still enter through an aggregate or `DISTINCT` rewrite that preserves filter order.
-- The linked DuckDB library version must be `v2.0.0`.
-
-To disable scalar functions inside grouping keys, `DISTINCT` keys, and aggregate measures, set `SET scandal_aggregate_pushdown = false`.
+- Applies to filters, grouping keys, `SELECT DISTINCT` keys, and aggregate measures on `scandal_*` scans. Final `SELECT` expressions needing this fallback stay in DuckDB.
+- Every function must be consistent, non-volatile, and order-independent, with no query parameters or outer-query references.
+- Must reference at least one scan column and serialize with DuckDB's binary serializer.
+- Input columns and result type must match ScanDAL's emitted DuckDB type and collation, with no `NULL` type at any nesting depth and no custom type alias such as `JSON`.
+- Throwing expressions left out of multi-term complex filters can still enter through an aggregate or `DISTINCT` rewrite that preserves filter order.
+- Requires linked DuckDB version `v2.0.0`.
 
 ## Residual filter guards
 
-When a single residual `FILTER` above a scan still holds both a throwing predicate and a non-throwing guard, the adapter splits it into two stacked `FILTER` operators with the safe guard underneath. Running the guard first prevents DuckDB from evaluating a throwing cast or division on excluded rows.
+When a single residual `FILTER` above a scan holds both a throwing predicate and a non-throwing guard, the adapter splits it into two stacked `FILTER` operators with the safe guard underneath so DuckDB does not evaluate the throwing predicate on excluded rows.
 
 ```sql
 SELECT *
@@ -159,7 +149,7 @@ FROM scandal_parquet('orders/*.parquet')
 WHERE sign(amount) = 0 AND CAST(note AS TINYINT) = 1;
 ```
 
-On a `scandal_*` scan, a deterministic guard like `sign(amount) = 0` can itself push into the scan. When both predicates remain in one residual `FILTER`, the plan splits conditionally:
+When neither predicate pushes into the scan, the residual `FILTER` splits conditionally:
 
 ```text
 FILTER (CAST(note AS TINYINT) = 1)
@@ -167,13 +157,12 @@ FILTER (CAST(note AS TINYINT) = 1)
     SCANDAL_PARQUET
 ```
 
-- A single residual `FILTER` must sit directly above a scan, or pass-through column projections over a scan, that was not rewritten by `UNNEST`.
-- That residual `FILTER` must contain at least one predicate that can throw and at least one non-throwing predicate.
-- No predicate in that `FILTER` may be volatile.
+- Requires one residual `FILTER` directly above a scan, or pass-through column projections over a scan, without `UNNEST`.
+- That `FILTER` must hold at least one throwing predicate, at least one non-throwing predicate, and no volatile predicates.
 
 ## Limits
 
-A constant `LIMIT` with optional `OFFSET` sets `Scan Limit: limit + offset` on the scan so ScanDAL stops once enough surviving rows are produced and skips unread files and row groups.
+A constant `LIMIT` with optional `OFFSET` records `Scan Limit: limit + offset` on the scan so ScanDAL can stop once enough surviving rows are produced.
 
 ```sql
 SELECT customer, amount
@@ -188,20 +177,20 @@ SCANDAL_PARQUET
   Scan Limit: 100
 ```
 
-- `LIMIT` must be a constant integer row count, not a percentage or expression.
-- `OFFSET` must be unset or a constant integer whose sum with `LIMIT` does not overflow.
-- Only projections may sit between `LIMIT` and a row-emitting `scandal_*` scan, with no residual `FILTER`, `ORDER BY`, `TOP_N`, aggregate, `DISTINCT`, or `UNNEST`.
-- The scan must not use `WITH ORDINALITY`, `SAMPLE`, or explicit row-group ordering.
+Distinguish three things when reading `Scan Limit`:
 
-Whether `LIMIT` disappears depends on three cases:
+- **Proposed cap:** `Scan Limit` always prints `limit + offset` on the scan node.
+- **Enforced cap:** execution ignores `Scan Limit` while an optional runtime filter is active so DuckDB does not drop rows below the limit.
+- **DuckDB's `LIMIT` operator:** removed only when survivors are exact and `OFFSET` is `0`. `LIMIT` stays above the scan for non-zero `OFFSET`, or when table filters, dynamic filters, optional runtime filters, or a pushed Top-N remain.
 
-- **Exact survivors and `OFFSET 0`:** DuckDB's `LIMIT` operator is removed.
-- **Non-zero `OFFSET` or host rechecks:** `LIMIT` stays above the scan alongside `Scan Limit` when `OFFSET` is non-zero, or when table filters, dynamic filters, optional runtime filters, or a pushed Top-N remain.
-- **Active optional runtime filter:** `Scan Limit` can remain printed in the plan while execution ignores the row cap so DuckDB does not drop rows below the limit.
+Conditions beyond [Common rules](#common-rules-and-native-operations):
+
+- `LIMIT` must be a constant integer row count, not a percentage or expression, and `OFFSET` must be unset or a constant integer whose sum with `LIMIT` does not overflow.
+- Only projections may sit between `LIMIT` and a row-emitting scan, with no `ORDER BY` or `TOP_N`.
 
 ## Top-N
 
-`ORDER BY ... LIMIT k` with optional `OFFSET` records leading sort keys and `limit + offset` on the scan (`Top N: limit + offset, N keys`). ScanDAL prioritizes promising files and row groups from statistics and tightens a cutoff as rows or groups arrive, while DuckDB's `TOP_N`, or `ORDER BY` and `LIMIT`, stays in the plan to finish the sort ([Runtime filters](../internals/runtime-filters.md#top-n-and-the-order-of-visiting)).
+`ORDER BY ... LIMIT k` with optional `OFFSET` records leading sort keys and `limit + offset` (`Top N: limit + offset, N keys`). ScanDAL prioritizes promising files and row groups from statistics and tightens a cutoff as rows or groups arrive, while DuckDB's `TOP_N`, or `ORDER BY` and `LIMIT`, stays in the plan to finish the sort ([Runtime filters](../internals/runtime-filters.md#top-n-and-the-order-of-visiting)).
 
 ```sql
 SELECT customer, amount
@@ -216,39 +205,39 @@ TOP_N
     Top N: 10 + 0, 1 keys
 ```
 
-If only a leading prefix of `ORDER BY` keys pushes (for example, `1 keys` on a two-key `ORDER BY`), the scan ranks by that prefix and keeps boundary ties at the cutoff for DuckDB to sort.
+If only a leading prefix of `ORDER BY` keys pushes, the scan ranks by that prefix and keeps boundary ties at the cutoff for DuckDB to sort. On grouped queries, Top-N pushes only when `ORDER BY` leads with a grouping key, showing `Top N` alongside `Grouped Keys` and `Grouped Measures`. Ordering by a measure such as `sum(amount)` stays in DuckDB.
 
-On a grouped query, Top-N pushes only when `ORDER BY` leads with a grouping key, such as `ORDER BY status DESC LIMIT 5`. Ordering by a measure such as `ORDER BY sum(amount) DESC LIMIT 5` stays in DuckDB. When grouped Top-N pushes, `Top N` appears alongside `Grouped Keys` and `Grouped Measures`.
+- `LIMIT` and optional `OFFSET` must be constant integers, with no `HAVING` above an aggregate and every pushed key's sort direction and null order resolved before optimization.
+- **Plain Top-N:** only projections may sit between `TOP_N` or `ORDER BY` and a row-emitting scan, and only column-alias projections between `LIMIT` and `ORDER BY`. The leading sort key must translate natively, be infallible and non-dynamic, and have a primitive, `BOOLEAN`, `VARCHAR`, `BLOB`, `DECIMAL`, or integer-backed temporal type (`DATE`, `TIME`, `TIMESTAMP`).
+- **Grouped Top-N:** the aggregate underneath must be rewritten by [Grouped aggregates](#grouped-aggregates) without a row slice below the aggregate or optional runtime filters, with only column-alias projections between the aggregate and `TOP_N`/`ORDER BY`. Every `ORDER BY` key must be a plain column reference leading with a supported grouping key.
 
-Shared conditions:
+Cutoff sharing across workers is stricter than ranking eligibility. Plain Top-N still ranks survivors when a pushed `WHERE` predicate can throw, but shares no cutoff. Grouped Top-N withholds its cutoff when any pushed filter, grouping key, or measure input can throw, when the leading key is floating-point, or when a measure cannot merge reordered partials. Checked `TINYINT` and `SMALLINT` `sum` or `avg`, and checked `INTEGER` `sum`, withhold the cutoff. Ordinary unordered `FLOAT` and `DOUBLE` `sum` and `avg` permit reordered partials.
 
-- `LIMIT` must be a constant integer, and `OFFSET` must be unset or a constant integer.
-- No `WHERE` or `HAVING` filter may remain above the scan, or above the aggregate for grouped Top-N.
-- DuckDB must have resolved each pushed key's sort direction and null order before optimization.
+## Shared aggregate and distinct rules
 
-Plain Top-N conditions:
+[Ungrouped aggregates](#ungrouped-aggregates), [Grouped aggregates](#grouped-aggregates), and [Distinct](#distinct) share these conditions in addition to [Common rules](#common-rules-and-native-operations):
 
-- Only projections may sit between `TOP_N` or `ORDER BY` and a row-emitting `scandal_*` scan. Between `LIMIT` and `ORDER BY`, only column-alias projections are allowed.
-- The scan must not use `WITH ORDINALITY`, `SAMPLE`, `UNNEST`, aggregate, `DISTINCT`, or explicit row-group ordering.
-- The leading sort key must translate natively, cannot fail, and must not be dynamic.
-- The leading sort key must be a primitive, `BOOLEAN`, `VARCHAR`, `BLOB`, `DECIMAL`, or integer-backed temporal type (`DATE`, `TIME`, `TIMESTAMP`).
+- Only projections, pushed `WHERE` filters, or a constant `LIMIT`/`OFFSET` may sit between the operator and the scan. A `LIMIT`/`OFFSET` below it requires an unfiltered input with contiguous physical rows and no gaps or deletes.
+- Built-in aggregates must have no `ORDER BY` inside the aggregate and no state export mode. Compensated floating-point aggregates (`fsum`, `favg`) and ordered aggregates stay in DuckDB.
+- Any `FILTER (WHERE ...)` clause and its aggregate argument must be non-throwing. A single-branch non-throwing `CASE` translates natively, and other deterministic `CASE` expressions can push through [Scalar functions](#scalar-functions).
+- Grouping keys, `DISTINCT` keys, and measure arguments must translate natively (adding `minute`, `date_trunc('minute', ...)`, and decimal `+`, `-`, `*`) or as deterministic `scandal.duckdb.scalar` expressions matching ScanDAL's output type.
 
-Grouped Top-N conditions:
+**Scalar-exportable types** are `SQLNULL`, `BOOLEAN`, signed and unsigned integers up to 64 bits (`TINYINT` through `BIGINT`, `UTINYINT` through `UBIGINT`), `FLOAT`, `DOUBLE`, `DECIMAL`, `VARCHAR`, `BLOB`, temporal types (`DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`), WKB `GEOMETRY`, and `STRUCT`, `LIST`, `ARRAY`, `MAP` whose children are recursively scalar-exportable. `UNION`, `VARIANT`, `UUID`, fixed-size binary, and native Vortex geometry are excluded at any nesting depth. For example, a `STRUCT` containing a `UUID` field is rejected.
 
-- The aggregate below `ORDER BY ... LIMIT` must be rewritten by [Grouped aggregates](#grouped-aggregates) without a row slice (`LIMIT`/`OFFSET` below the aggregate) or optional runtime filters.
-- Only column-alias projections may sit between the aggregate and `TOP_N` or `ORDER BY`.
-- Every `ORDER BY` key must be a plain column reference, and the leading key must map to a supported grouping key.
+| Role or function | Ungrouped | Grouped | `DISTINCT` |
+| --- | --- | --- | --- |
+| `count(*)`, `count` | Any type | Any type | — |
+| `sum`, `sum_no_overflow` | Signed `TINYINT`..`BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL` (`DECIMAL(38, scale)` output), `BOOLEAN` (direct column only) | Signed `TINYINT`..`BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL` (`DECIMAL(38, scale)` output) | — |
+| `avg`, `mean` | Signed `TINYINT`..`BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL` | Signed `TINYINT`..`BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL` | — |
+| `min`, `max` | Scalar-exportable, excluding top-level `LIST` and `ARRAY` | Scalar-exportable, excluding top-level `LIST` and `ARRAY` | — |
+| `any_value` | Scalar-exportable | Not pushed | — |
+| Keys | — | Scalar-exportable | Scalar-exportable |
 
-Cutoff sharing across workers has stricter rules than ranking eligibility:
-
-- Plain Top-N still ranks surviving rows when a pushed `WHERE` predicate can throw, but shares no cutoff and skips no files.
-- Grouped Top-N withholds its cutoff when any pushed filter, grouping key, or measure input can throw, when a measure cannot merge reordered partials, or when the leading key is floating-point. Checked `TINYINT` and `SMALLINT` `sum` or `avg`, and checked `INTEGER` `sum`, withhold the cutoff. Ordinary unordered `FLOAT` and `DOUBLE` `sum` and `avg` permit reordered partials.
-
-To disable grouped Top-N, set `SET scandal_aggregate_pushdown = false`, which disables the grouped aggregate rewrite underneath it. Plain Top-N has no adapter setting.
+Unsigned integers and `HUGEINT` stay in DuckDB for `sum` and `avg`. Ordinary unordered `FLOAT` and `DOUBLE` `sum`, `sum_no_overflow`, `avg`, and `mean` bind with permission to regroup additions ([Aggregates](../internals/aggregates.md)).
 
 ## Ungrouped aggregates
 
-Aggregates with no `GROUP BY` move into the scan and remove DuckDB's `UNGROUPED_AGGREGATE` operator. ScanDAL can answer counts, extrema, and eligible sums and averages directly from file metadata without decoding pages ([Aggregates](../internals/aggregates.md)).
+Aggregates with no `GROUP BY` move into the scan and remove DuckDB's `UNGROUPED_AGGREGATE` operator, answering counts, extrema, and eligible sums and averages from metadata without decoding pages when possible ([Aggregates](../internals/aggregates.md)).
 
 ```sql
 SELECT count(*), max(amount)
@@ -261,54 +250,19 @@ SCANDAL_PARQUET
                 max($.amount)
 ```
 
-- Every aggregate must be a built-in `count(*)`, `count`, `min`, `max`, `sum`, `sum_no_overflow`, `avg`, `mean`, or `any_value`, with no `ORDER BY` inside the aggregate and no state export mode. Compensated floating-point aggregates such as `fsum` and `favg`, and aggregates with `ORDER BY`, stay in DuckDB.
-- Only projections, `WHERE` filters, or constant `LIMIT`/`OFFSET` may sit between `UNGROUPED_AGGREGATE` and the scan.
-- The scan must be a `scandal_*` scan with no `WITH ORDINALITY`, `SAMPLE`, `UNNEST`, or explicit row-group ordering.
-- Every intervening `WHERE` filter must push into the scan.
-- A `LIMIT`/`OFFSET` below the aggregate requires an unfiltered input with contiguous physical rows without gaps or deletes.
-- Any `FILTER (WHERE ...)` clause and its aggregate argument must be non-throwing.
-- A single-branch non-throwing `CASE` translates natively. Other deterministic `CASE` expressions can still push via [Scalar functions](#scalar-functions).
+Differences from [Shared aggregate and distinct rules](#shared-aggregate-and-distinct-rules):
+
+- `BOOLEAN` sums require a direct scan column with no `FILTER` or computed argument.
 - `any_value` requires a direct scan column or one column-alias projection, with no `DISTINCT`, `FILTER`, computed argument, residual `WHERE` filter, or dynamic filters.
 
-| Aggregate | Supported input types |
-| --- | --- |
-| `count(*)`, `count` | Any type |
-| `sum`, `sum_no_overflow` | Signed integers, `FLOAT`, `DOUBLE`, `DECIMAL`, `BOOLEAN` |
-| `avg`, `mean` | Signed integers, `FLOAT`, `DOUBLE`, `DECIMAL` |
-| `min`, `max` | Most types, no `LIST` or `ARRAY` |
-| `any_value` | Most types |
+Two ungrouped shapes keep `UNGROUPED_AGGREGATE` above the scan for DuckDB's final merge or division:
 
-Signed integers cover `TINYINT` through `BIGINT`, excluding unsigned integers and `HUGEINT`. `DECIMAL` sums require a `DECIMAL(38, scale)` output type. Ordinary unordered `FLOAT` and `DOUBLE` `sum`, `sum_no_overflow`, `avg`, and `mean` bind with permission to regroup additions. `BOOLEAN` sums push only on a direct scan column without `FILTER` or a computed argument. `min`, `max`, and `any_value` exclude `UNION`, `VARIANT`, `UUID`, fixed-size binary, and native geometry, including inside nested structs, lists, and maps.
-
-Two ungrouped shapes keep `UNGROUPED_AGGREGATE` above the scan so DuckDB performs the final merge or division:
-
-- **Ungrouped `DECIMAL` `avg` or `mean`:** emits a constant `true` grouping key with `decimal_sum` and `count` measures.
-
-```text
-UNGROUPED_AGGREGATE
-  Aggregates: scandal_merge_avg(#1, #2)
-  SCANDAL_PARQUET
-    Grouped Keys:     true
-    Grouped Measures: decimal_sum($.price)
-                      count($.price)
-```
-
-- **A lone ungrouped `count(DISTINCT x)`:** emits `x` as a grouping key with no `Grouped Measures`.
-
-```text
-UNGROUPED_AGGREGATE
-  Aggregates: count(DISTINCT #0)
-  SCANDAL_PARQUET
-    Grouped Keys: $.customer
-```
-
-If other measures appear alongside `count(DISTINCT x)`, `Grouped Measures` lists them.
-
-Switch off with `SET scandal_aggregate_pushdown = false`. The default is `true`.
+- **Ungrouped `DECIMAL` `avg` or `mean`:** emits a constant `true` grouping key with `decimal_sum` and `count` measures merged by `scandal_merge_avg(#1, #2)`.
+- **A lone ungrouped `count(DISTINCT x)`:** emits `x` under `Grouped Keys:` with no `Grouped Measures` line, merged by `count(DISTINCT #0)`. Other measures alongside it appear under `Grouped Measures:`.
 
 ## Grouped aggregates
 
-`GROUP BY` aggregates pre-aggregate each [batch](glossary.md#batch "A run of result rows handed to the host at once.") inside the scan, shrinking the rows DuckDB's `HASH_GROUP_BY` merges ([Aggregates](../internals/aggregates.md)). DuckDB keeps `HASH_GROUP_BY` and merges partial counts with `scandal_merge_count`, partial averages with `scandal_merge_avg`, partial sums with `sum` or `sum_no_overflow`, and `count(DISTINCT ...)` over deduplicated keys.
+`GROUP BY` aggregates emit mergeable partial states from the scan for DuckDB's `HASH_GROUP_BY` to merge with `scandal_merge_count`, `scandal_merge_avg`, `sum` or `sum_no_overflow`, and `count(DISTINCT ...)` ([Aggregates](../internals/aggregates.md)). Under high group cardinality, adaptive bypass can pass through unmerged rows and duplicate keys in one batch, so DuckDB's `HASH_GROUP_BY` is always required.
 
 ```sql
 SELECT status, count(*), avg(amount), count(DISTINCT customer)
@@ -326,31 +280,15 @@ HASH_GROUP_BY
                       count($.amount)
 ```
 
-- The query must use a single grouping set covering all `GROUP BY` keys (no `ROLLUP`, `CUBE`, multiple `GROUPING SETS`, or `GROUPING()`).
-- Every aggregate must be a built-in `count(*)`, `count`, `min`, `max`, `sum`, `sum_no_overflow`, `avg`, or `mean`, excluding `any_value`, with no `ORDER BY` inside the aggregate and no state export mode. Compensated floating-point aggregates such as `fsum` and `favg`, and aggregates with `ORDER BY`, stay in DuckDB.
-- Any `DISTINCT` aggregate must be `count(DISTINCT ...)`. Multiple `count(DISTINCT ...)` aggregates must share the same `FILTER (WHERE ...)` clause.
-- Only projections, `WHERE` filters, or constant `LIMIT`/`OFFSET` may sit between `HASH_GROUP_BY` and the scan.
-- The scan must be a `scandal_*` scan with no `WITH ORDINALITY`, `SAMPLE`, `UNNEST`, or explicit row-group ordering.
-- Every intervening `WHERE` filter must push into the scan.
-- A `LIMIT`/`OFFSET` below the aggregate requires an unfiltered input with contiguous physical rows without gaps or deletes.
-- Any `FILTER (WHERE ...)` clause and its aggregate argument must be non-throwing.
-- A single-branch non-throwing `CASE` translates natively. Other deterministic `CASE` expressions can still push via [Scalar functions](#scalar-functions).
-- Grouping keys and measure arguments must translate natively or as deterministic `scandal.duckdb.scalar` expressions, with types matching ScanDAL's output. Native translation here adds `minute`, `date_trunc('minute', ...)`, and decimal `+`, `-`, and `*`.
+Differences from [Shared aggregate and distinct rules](#shared-aggregate-and-distinct-rules):
 
-| Role | Supported types |
-| --- | --- |
-| Grouping keys | Most types |
-| `count(*)`, `count` | Any type |
-| `sum`, `sum_no_overflow`, `avg`, `mean` | Signed integers, `FLOAT`, `DOUBLE`, `DECIMAL` |
-| `min`, `max` | Most types, no `LIST` or `ARRAY` |
-
-Signed integers cover `TINYINT` through `BIGINT`, excluding unsigned integers and `HUGEINT`. `DECIMAL` sums require a `DECIMAL(38, scale)` output type. Ordinary unordered `FLOAT` and `DOUBLE` `sum`, `sum_no_overflow`, `avg`, and `mean` bind with permission to regroup additions. Grouping keys, `min`, and `max` exclude `UNION`, `VARIANT`, `UUID`, fixed-size binary, and native geometry, including inside nested structs, lists, and maps.
-
-Switch off with `SET scandal_aggregate_pushdown = false`. The default is `true`.
+- Must use a single grouping set covering all `GROUP BY` keys (no `ROLLUP`, `CUBE`, multiple `GROUPING SETS`, or `GROUPING()`).
+- Excludes `any_value`.
+- Any `DISTINCT` aggregate must be `count(DISTINCT ...)`, and multiple `count(DISTINCT ...)` aggregates must share the same `FILTER (WHERE ...)` clause.
 
 ## Distinct
 
-`SELECT DISTINCT` deduplicates keys per batch inside the scan before DuckDB deduplicates globally in `HASH_GROUP_BY` ([Aggregates](../internals/aggregates.md)).
+`SELECT DISTINCT` emits partial keys from the scan for DuckDB's `HASH_GROUP_BY` to deduplicate globally ([Aggregates](../internals/aggregates.md)). Adaptive bypass can pass through duplicate keys in one batch on high-cardinality columns, so DuckDB keeps `HASH_GROUP_BY`.
 
 ```sql
 SELECT DISTINCT status, customer
@@ -363,22 +301,14 @@ HASH_GROUP_BY
     Grouped Keys: $.status, $.customer
 ```
 
-No `Grouped Measures` line appears because only distinct keys are emitted.
+No `Grouped Measures` line appears. Differences from [Shared aggregate and distinct rules](#shared-aggregate-and-distinct-rules):
 
-- The query must use plain `SELECT DISTINCT`, not `DISTINCT ON (...)` or an ordered distinct.
-- Only projections, `WHERE` filters, or constant `LIMIT`/`OFFSET` may sit between `DISTINCT` and the scan.
-- The scan must be a `scandal_*` scan with no `WITH ORDINALITY`, `SAMPLE`, `UNNEST`, or explicit row-group ordering.
-- Every intervening `WHERE` filter must push into the scan.
-- A `LIMIT`/`OFFSET` below `DISTINCT` requires an unfiltered input with contiguous physical rows without gaps or deletes.
-- When a `PROJECTION` sits below `DISTINCT`, every projected column must be a distinct target. Without a `PROJECTION`, every column read by the scan must be output by the scan, with no filter-only column pruning.
-- Every distinct key and pushed `WHERE` predicate must translate natively or as a deterministic `scandal.duckdb.scalar` expression with a type matching ScanDAL's output.
-- Distinct keys cannot be `UNION`, `VARIANT`, `UUID`, fixed-size binary, or native geometry, including inside nested structs, lists, and maps.
-
-Switch off with `SET scandal_aggregate_pushdown = false`. The default is `true`.
+- Must be plain `SELECT DISTINCT`, not `DISTINCT ON (...)` or an ordered distinct.
+- With a `PROJECTION` below `DISTINCT`, every projected column must be a distinct target. Without a `PROJECTION`, every column read by the scan must be output by the scan, with no filter-only column pruning.
 
 ## UNNEST
 
-Single-column `UNNEST(list_col)` moves into the scan and removes DuckDB's `UNNEST` operator, avoiding building list vectors only to unpack them ([Lists and UNNEST](../internals/lists.md)). Unread subfields of struct elements are pruned, and filters above `UNNEST` are placed by the columns they reference.
+Single-column `UNNEST(list_col)` moves into the scan and removes DuckDB's `UNNEST` operator, pruning unread struct-element subfields and placing filters above `UNNEST` by the columns they reference ([Lists and UNNEST](../internals/lists.md)).
 
 | Columns referenced | Where the filter runs | Plan label |
 | --- | --- | --- |
@@ -402,20 +332,18 @@ SCANDAL_PARQUET
   Unnest Element Filters: ($.price > 50i64)
 ```
 
-- `UNNEST` must expand a single list column directly from a row-emitting `scandal_*` scan or through pass-through column-alias projections (such as a view).
-- The scan must have no `WITH ORDINALITY`, existing aggregate, `DISTINCT`, `UNNEST`, multi-column table filters, selected virtual row-number column, or pushed projection expression on the list column.
-- The list column and its aliases must be referenced only by `UNNEST`, and no parent operator above it may consume child columns by position (such as `UNION` or `POSITIONAL JOIN`).
-- Any existing table filter on the list column must be absent or a plain `IS NOT NULL` on that column.
-- Pushed element and post filters must translate natively and contain no subqueries, aggregates, windows, parameters, volatile functions, or throwing expressions.
-- Pushed element and post filters may reference only columns without prior pushed projection expressions.
+Conditions beyond [Common rules](#common-rules-and-native-operations):
 
-If `UNNEST` pushes while an element or post filter is volatile, throwing, or not natively translatable, only that filter remains in a `FILTER` operator above the scan. Struct subfield pruning applies only when the struct element is accessed exclusively through field extracts, never as a whole struct.
+- Must expand a single list column directly from a row-emitting scan or through pass-through column-alias projections, with no multi-column table filters, selected virtual row-number column, or pushed projection expression on the list column.
+- Only `UNNEST` may reference the list column and its aliases, and no parent operator may consume child columns by position (such as `UNION` or `POSITIONAL JOIN`).
+- Any table filter on the list column must be absent or a plain `IS NOT NULL`.
+- Pushed element and post filters must use [Native operations](#common-rules-and-native-operations), reference only columns without pushed projection expressions, and contain no subqueries, aggregates, windows, parameters, volatile functions, or throwing expressions.
+
+Unpushed element or post filters stay in a `FILTER` operator above the scan while `UNNEST` still pushes. Struct-element subfield pruning requires accessing the element exclusively through field extracts.
 
 ## Joins on row position
 
-An `INNER JOIN` on equality between a scan's named `position` column and a `UBIGINT` column rewrites to `SCANDAL_TAKE`. This removes the join and replaces a full scan with direct row lookups that share decoded pages across batches ([Random access](../internals/positions.md)).
-
-Here `picked_rows` has a `pos` column of type `UBIGINT`. Pass `revision='...'` alongside `position='pos'` to verify saved positions against snapshot changes.
+An `INNER JOIN` on equality between a scan's named `position` column and a `UBIGINT` column rewrites to `SCANDAL_TAKE`, removing the join and fetching only matching rows while sharing decoded pages across batches ([Random access](../internals/positions.md)). Pass `revision='...'` alongside `position='pos'` to check saved positions against snapshot changes.
 
 ```sql
 SELECT o.customer, o.note
@@ -428,18 +356,16 @@ SCANDAL_TAKE
   picked_rows
 ```
 
-- The join must be an `INNER JOIN` with one equality condition (`=`) between two plain `UBIGINT` column references and no extra `ON` predicates.
-- One side must be a `scandal_*` scan bound with `position='col'` directly below the join, with no intervening `FILTER` or `PROJECTION`.
-- The equality must match that position column to a `UBIGINT` column on the other side.
-- The scan must have no `WITH ORDINALITY`, `SAMPLE`, table filters, pushed projections, filter-only column pruning, dynamic filters, struct subfield extracts, or other selected virtual columns.
+Conditions beyond [Common rules](#common-rules-and-native-operations):
 
-There is no adapter setting to switch this rewrite off.
+- Must be an `INNER JOIN` with one `=` condition between the scan's `position='col'` column and a `UBIGINT` column on the other side, with no extra `ON` predicates.
+- The `scandal_*` scan must sit directly below the join with no `FILTER`, `PROJECTION`, table filters, pushed projections, filter-only column pruning, dynamic filters, struct subfield extracts, or other selected virtual columns.
 
 ## Spatial filters and joins
 
-`ST_Distance` returns a distance to compare, and comparisons on it push into `Filters:` alongside `ST_DWithin`, `ST_Intersects`, `ST_Contains`, and `ST_Within` on native Vortex geometry scans. When spatial overrides are registered, a pre-optimization pass restores DuckDB's `system` catalog functions inside join conditions so DuckDB's spatial join planner can still run.
+Comparisons on `ST_Distance` and calls to `ST_DWithin`, `ST_Intersects`, `ST_Contains`, and `ST_Within` push into `Filters:` on native Vortex geometry scans. When spatial overrides are registered, a pre-optimization pass restores DuckDB's `system` catalog functions inside join conditions so DuckDB's spatial join planner can still run.
 
-Load DuckDB's `spatial` extension first. Call `db.register_spatial_overrides()?` after `LOAD spatial` when you need `ST_DWithin` pushdown or pushdown of `ST_Intersects`, `ST_Contains`, or `ST_Within` through a view. `ST_Distance` pushes without overrides.
+Load DuckDB's `spatial` extension first. Call `db.register_spatial_overrides()?` after `LOAD spatial` for `ST_DWithin`, or to push `ST_Intersects`, `ST_Contains`, or `ST_Within` through a view. `ST_Distance` pushes without overrides.
 
 ```rust
 use scandal_duckdb::DatabaseExt;
@@ -460,11 +386,6 @@ SCANDAL_VORTEX
   Aggregations: count(*)
 ```
 
-- Every geometry column operand must be a non-nullable native Vortex geometry column (`Point`, `LineString`, `MultiPoint`, `Polygon`, `MultiLineString`, or `MultiPolygon`), not WKB.
-- Every other geometry operand must be a constant `GEOMETRY` literal.
-- Operands must have matching coordinate reference systems. An empty CRS string in Vortex differs from no CRS.
-- `ST_DWithin` requires a constant numeric radius and `db.register_spatial_overrides()` called after `LOAD spatial`.
-- Pushing `ST_Intersects`, `ST_Contains`, or `ST_Within` through a view also requires `db.register_spatial_overrides()` called after `LOAD spatial`.
-- Join restoration applies to overridden `ST_DWithin`, `ST_Intersects`, `ST_Contains`, and `ST_Within` calls in join conditions when DuckDB's `system` catalog has a matching overload.
-
-If DuckDB's `system` catalog has no matching overload for an overridden join call, the override stays in place and executes as a normal scalar call.
+- Every geometry column operand must be a non-nullable native Vortex geometry column (`Point`, `LineString`, `MultiPoint`, `Polygon`, `MultiLineString`, or `MultiPolygon`), not WKB, with matching CRS. An empty CRS string in Vortex differs from no CRS.
+- Every other geometry operand must be a constant `GEOMETRY` literal, and `ST_DWithin` requires a constant numeric radius.
+- Join restoration applies to overridden calls when DuckDB's `system` catalog has a matching overload. Otherwise the override runs as a normal scalar call.

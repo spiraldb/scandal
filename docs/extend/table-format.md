@@ -126,7 +126,7 @@ impl TableFormat for Mini {
 
 `Lookup` describes what storage question to ask next instead of running an `async fn`. Keeping I/O out of the format lets the host run reads with its own runtime, credentials, and caches. `Lookup::whole` asks for a small file before its length is known, which permits a single GET on object storage.
 
-`Lookup::whole` takes two closures. The first receives the file size and returns a [cell](../reference/glossary.md#cell "A part of a plan that may still have to be read. Until then it holds the bytes it needs and the function that turns them into a value.") describing how to parse the bytes. Inside `Lookup::whole`, object `0` in `Span` refers to the requested file. `Step::Ready(manifest, bytes.len())` finishes the cell and estimates retained memory from the JSON length. The second closure receives `Arc<Manifest>` and returns the next `Lookup` step.
+`Lookup::whole` takes two closures. The first receives the file size and returns a [cell](../reference/glossary.md#cell "A part of a plan that may still have to be read. Until then it names the bytes it needs and the function that turns them into a value.") describing how to parse the bytes. Inside `Lookup::whole`, object `0` in `Span` refers to the requested file. `Step::Ready(manifest, bytes.len())` finishes the cell and estimates retained memory from the JSON length. The second closure receives `Arc<Manifest>` and returns the next `Lookup` step.
 
 ## Build a lazy plan over files
 

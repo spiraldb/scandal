@@ -40,7 +40,7 @@ pub fn open_orders(session: &VortexSession) -> VortexResult<(File, Arc<Plan>)> {
 
 Local examples write the generated fixture to an unnamed temporary file. `Formats` registers file and table readers, and `formats.of` picks one by extension. Here `orders.parquet` selects Parquet without naming a file on disk. Before opening a file, a generic host also resolves `reader.check(path)` for path prerequisites. Parquet returns `Lookup::Ready(())`.
 
-A `Span` names a byte range `(object, offset, len)` in a numbered file. `Span::trailer` covers up to the last 65,535 bytes of object `0`. `reader.open` returns a [cell](../reference/glossary.md#cell "A part of a plan that may still have to be read. Until then it holds the bytes it needs and the function that turns them into a value.") describing the footer without performing I/O.
+A `Span` names a byte range `(object, offset, len)` in a numbered file. `Span::trailer` covers up to the last 65,535 bytes of object `0`. `reader.open` returns a [cell](../reference/glossary.md#cell "A part of a plan that may still have to be read. Until then it names the bytes it needs and the function that turns them into a value.") describing the footer without performing I/O.
 
 `load` resolves that `Cell<Arc<Plan>>` synchronously through `pread`, a tutorial helper in [`src/lib.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/lib.rs) that reads a span into a `ByteBuffer`. Because `load` returns `Arc<T>`, resolving `Cell<Arc<Plan>>` yields `Arc<Arc<Plan>>`. Cloning the inner `Arc` produces the `Arc<Plan>` that `Scan::open` expects.
 
