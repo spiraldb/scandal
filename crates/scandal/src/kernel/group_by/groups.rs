@@ -407,7 +407,10 @@ pub(super) fn singleton_groups(
             cols.push(ConstantArray::new(Scalar::from(1u64), n).into_array());
             continue;
         };
-        let kind = FastAggKind::classify(req, inp.dtype());
+        let kind = req
+            .strict_float_sum()
+            .map(FastAggKind::Sum)
+            .or_else(|| FastAggKind::classify(req, inp.dtype()));
         let widened_inner = unwrap_group_by_widened(req);
         let widen_to_f64 = widened_inner.is_some();
         let eval_target = widened_inner.unwrap_or(inp);

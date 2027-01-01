@@ -1,6 +1,6 @@
 //! Compare final bits, including after exporting and merging the scan's partials.
 use super::*;
-use crate::kernel::group_by::group_by_field_names;
+use crate::kernel::group_by::{eval_group_by_chunk, group_by_field_names};
 use crate::plan::NullableSum;
 use vortex_array::aggregate_fn::combined::PairOptions;
 use vortex_array::aggregate_fn::fns::{mean::Mean, sum::Sum, sum_v2::SumV2};
@@ -8,7 +8,7 @@ use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_array::arrays::{ChunkedArray, DictArray, MaskedArray, PrimitiveArray, RunEnd};
 use vortex_array::dtype::{Nullability::NonNullable, PType, half::f16};
 use vortex_array::stats::{Precision, Stat};
-use vortex_expr::{cast, root};
+use vortex_expr::{cast, col, root};
 use vortex_fastlanes::RLEData;
 use vortex_sequence::Sequence;
 use vortex_sparse::Sparse;
@@ -173,5 +173,95 @@ fn validity_and_nan_policy() -> VortexResult<()> {
             &mut ctx,
         )?;
     }
+    Ok(())
+}
+
+#[test]
+fn grouped_across_batches() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+    for groups in [1, 2] {
+        let keys = if groups == 1 {
+            ConstantArray::new(0u32, 33).into_array()
+        } else {
+            PrimitiveArray::from_iter((0..33u32).map(|i| i % 2)).into_array()
+        };
+        let values =
+            PrimitiveArray::from_iter(std::iter::once(1e16).chain([1f64; 32])).into_array();
+        let batch = StructArray::from_fields(&[("k", keys), ("v", values)])?.into_array();
+        let reqs = requests(col("v").bind(batch.dtype())?, false);
+        let key = col("k").bind(batch.dtype())?;
+        let mut states = (0..groups)
+            .map(|_| AccumulatorSet::try_new(&reqs))
+            .collect::<VortexResult<Vec<_>>>()?;
+        for batch in [batch.slice(0..1)?, batch.slice(1..33)?] {
+            let grouped = eval_group_by_chunk(&batch, std::slice::from_ref(&key), &reqs, &mut ctx)?
+                .execute::<StructArray>(&mut ctx)?;
+            for i in 0..grouped.len() {
+                let k = grouped
+                    .unmasked_field(0)
+                    .execute_scalar(i, &mut ctx)?
+                    .as_primitive()
+                    .as_::<usize>()
+                    .unwrap();
+                for slot in 0..reqs.len() {
+                    states[k].merge_planned_partial(
+                        slot,
+                        &grouped
+                            .unmasked_field(slot + 1)
+                            .execute_scalar(i, &mut ctx)?,
+                    )?;
+                }
+            }
+        }
+        for (k, state) in states.into_iter().enumerate() {
+            let values = (0..33)
+                .filter(|i| i % groups == k)
+                .map(|i| if i == 0 { 1e16 } else { 1. });
+            let count = values.clone().count();
+            let sum = values.fold(0., |s, x| s + x);
+            assert_eq!(
+                state.finish()?.iter().map(bits).collect::<Vec<_>>(),
+                [sum, sum, sum, sum / count as f64].map(|x: f64| Some(x.to_bits()))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn grouped_half_precision_keeps_independent_nan_policies() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+    let batch =
+        PrimitiveArray::from_option_iter([None, Some(f16::NAN), Some(f16::ONE)]).into_array();
+    let key = vortex_expr::lit(1u32).bind(batch.dtype())?;
+    let input = root().bind(batch.dtype())?;
+    let mut reqs = requests(input.clone(), true).to_vec();
+    let opts = PairOptions(
+        NumericalAggregateOpts::skip_nans(),
+        NumericalAggregateOpts::include_nans(),
+    );
+    reqs.push(AggRequest::expr(input, Mean::combined().bind(opts)));
+    let grouped =
+        eval_group_by_chunk(&batch, &[key], &reqs, &mut ctx)?.execute::<StructArray>(&mut ctx)?;
+    let mut state = AccumulatorSet::try_new(&reqs)?;
+    for i in 0..grouped.len() {
+        for slot in 0..reqs.len() {
+            state.merge_planned_partial(
+                slot,
+                &grouped
+                    .unmasked_field(slot + 1)
+                    .execute_scalar(i, &mut ctx)?,
+            )?;
+        }
+        if i < 2 {
+            let sums = state.export_partials()?;
+            assert_eq!(sums[2].is_null(), i == 0);
+            assert_eq!(sums[1].as_struct().field("is_empty"), Some((i == 0).into()));
+        }
+    }
+    assert_eq!(
+        state.finish()?.iter().map(bits).collect::<Vec<_>>(),
+        [1., 1., 1., 1., 0.5].map(|x: f64| Some(x.to_bits()))
+    );
     Ok(())
 }

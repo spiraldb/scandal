@@ -113,7 +113,7 @@ fn tuple_runs_keep_small_string_dictionaries_and_skip_scattered_work() -> Vortex
 }
 
 #[test]
-fn separated_tuple_runs_require_exact_subtotals() -> VortexResult<()> {
+fn separated_tuple_runs_require_permission_for_float_subtotals() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
     let keys = PrimitiveArray::from_iter([0, 0, 0, 1, 1, 1, 0, 0, 0]);
     let ids = PrimitiveArray::from_iter([7i64; 9]);
@@ -139,12 +139,15 @@ fn separated_tuple_runs_require_exact_subtotals() -> VortexResult<()> {
             SumV2.bind(Default::default()),
         )
     };
-    let exact_rows = 1 << (f64::MANTISSA_DIGITS - (i32::BITS - 1));
-    assert!(widened("v").permits_run_partials(exact_rows));
-    assert!(!widened("v").permits_run_partials(exact_rows + 1));
     let mut scratch = GroupScratch::default();
-    let out = eval_grouped_partials(&batch, &keys, &[sum, widened("v")], &mut scratch, &mut ctx)?
-        .execute::<StructArray>(&mut ctx)?;
+    let out = eval_grouped_partials(
+        &batch,
+        &keys,
+        &[sum, widened("v").with_float_reassociation()],
+        &mut scratch,
+        &mut ctx,
+    )?
+    .execute::<StructArray>(&mut ctx)?;
     assert!(scratch.table.is_empty());
     assert_eq!(out.len(), 3);
     for (row, expected) in [i64::from(i32::MIN) - 1, 6, i64::from(i32::MAX) + 1]
@@ -159,9 +162,11 @@ fn separated_tuple_runs_require_exact_subtotals() -> VortexResult<()> {
         assert_eq!(integer.as_primitive().as_::<i64>(), Some(expected));
         assert_eq!(float.as_primitive().as_::<f64>(), Some(expected as f64));
     }
-    // A cast from i64 cannot guarantee exact addition, even for short runs.
-    let out = eval_grouped_partials(&batch, &keys, &[widened("id")], &mut scratch, &mut ctx)?;
-    assert_eq!(out.len(), 2);
+    // Even exact subtotals can round differently when added to a prefix.
+    for field in ["v", "id"] {
+        let out = eval_grouped_partials(&batch, &keys, &[widened(field)], &mut scratch, &mut ctx)?;
+        assert_eq!(out.len(), batch.len());
+    }
     Ok(())
 }
 

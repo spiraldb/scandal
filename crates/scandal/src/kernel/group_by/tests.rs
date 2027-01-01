@@ -175,7 +175,8 @@ fn float_min_max_sum_nan_and_skip_nans_are_order_independent() -> VortexResult<(
             AggRequest::expr(
                 v_expr.clone(),
                 SumV2.bind(NumericalAggregateOpts { skip_nans: false }),
-            ),
+            )
+            .with_float_reassociation(),
         ];
         let out_nan =
             eval_group_by_chunk(&batch, std::slice::from_ref(&k_expr), &aggs_nan, &mut ctx)?
@@ -207,7 +208,8 @@ fn float_min_max_sum_nan_and_skip_nans_are_order_independent() -> VortexResult<(
             AggRequest::expr(
                 v_expr,
                 SumV2.bind(NumericalAggregateOpts { skip_nans: true }),
-            ),
+            )
+            .with_float_reassociation(),
         ];
         let out_skip = eval_group_by_chunk(&batch, &[k_expr], &aggs_skip, &mut ctx)?
             .execute::<StructArray>(&mut ctx)?;

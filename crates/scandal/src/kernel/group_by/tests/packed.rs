@@ -137,17 +137,17 @@ fn inline_length_boundary_preserves_masked_mean_order() -> VortexResult<()> {
     let req = AggRequest::expr(value, Mean::combined().bind(PairOptions(opts, opts)));
     let out = eval_group_by_chunk(&batch, &[key], std::slice::from_ref(&req), &mut ctx)?
         .execute::<StructArray>(&mut ctx)?;
-    assert_eq!(out.len(), keys.len());
-    let group = PrimitiveArray::from_option_iter(input).into_array();
-    let mut oracle = req.func().accumulator(group.dtype())?;
-    oracle.accumulate(&group, &mut ctx)?;
-    let expected = oracle.flush()?;
+    assert_eq!(out.len(), batch.len());
     for (i, key) in keys.iter().enumerate() {
-        assert_eq!(
-            out.unmasked_field(0).execute_scalar(i, &mut ctx)?,
-            Scalar::from(*key)
-        );
-        assert_eq!(out.unmasked_field(1).execute_scalar(i, &mut ctx)?, expected);
+        let mut state = req.func().accumulator(&req.input_dtype())?;
+        for row in (i..out.len()).step_by(keys.len()) {
+            assert_eq!(
+                out.unmasked_field(0).execute_scalar(row, &mut ctx)?,
+                Scalar::from(*key)
+            );
+            state.combine_partials(&out.unmasked_field(1).execute_scalar(row, &mut ctx)?)?;
+        }
+        assert_eq!(state.finish()?.as_primitive().as_::<f64>(), Some(0.5));
     }
     Ok(())
 }

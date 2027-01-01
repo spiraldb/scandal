@@ -197,6 +197,12 @@ fn eval_group_by_chunk_inner<E: EvaluationError>(
         return build_empty_group_batch(keys, aggs).map_err(E::from);
     }
 
+    // The host holds the prefix for each key. Even a constant key can
+    // continue a group from an earlier batch, so emit one addend per row.
+    if aggs.iter().any(|req| req.strict_float_sum().is_some()) {
+        return adaptive::singletons(batch, keys, aggs, ctx, values);
+    }
+
     // A minute ordinal is a lossless key. Use its small integer domain
     // directly and restore timestamp scale on the representative rows.
     if let [key] = keys

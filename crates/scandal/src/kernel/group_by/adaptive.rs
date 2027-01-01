@@ -42,18 +42,7 @@ impl AtomicGroupByCardinalityPolicy {
         values: &mut Values<'_, E>,
     ) -> Result<ArrayRef, E> {
         if !self.should_group() && !keys.is_empty() && !batch.is_empty() {
-            let columns = keys
-                .iter()
-                .map(|key| {
-                    let array = eval_expr_preserving_encoding(batch, key)?;
-                    if crate::kernel::project::contains_scalar_fn(&array) {
-                        chunks::prepare(array, ctx, values)
-                    } else {
-                        Ok(array)
-                    }
-                })
-                .collect::<Result<_, E>>()?;
-            return singleton_groups(batch, columns, measures, ctx).map_err(E::from);
+            return singletons(batch, keys, measures, ctx, values);
         }
         let result = eval_group_by_chunk_inner(
             batch,
@@ -67,6 +56,27 @@ impl AtomicGroupByCardinalityPolicy {
         scratch.release();
         result
     }
+}
+
+pub(super) fn singletons<E: EvaluationError>(
+    batch: &ArrayRef,
+    keys: &[BoundExpression],
+    measures: &[AggRequest],
+    ctx: &mut ExecutionCtx,
+    values: &mut Values<'_, E>,
+) -> Result<ArrayRef, E> {
+    let columns = keys
+        .iter()
+        .map(|key| {
+            let array = eval_expr_preserving_encoding(batch, key)?;
+            if crate::kernel::project::contains_scalar_fn(&array) {
+                chunks::prepare(array, ctx, values)
+            } else {
+                Ok(array)
+            }
+        })
+        .collect::<Result<_, E>>()?;
+    singleton_groups(batch, columns, measures, ctx).map_err(E::from)
 }
 
 /// Emit mergeable states for one batch, independently of worker order. The calling worker keeps

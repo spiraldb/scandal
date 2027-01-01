@@ -64,6 +64,11 @@ fn check_keys(keys: &[ArrayRef], values: ArrayRef, rows: &[&[u32]]) -> VortexRes
     if values.dtype().is_int() {
         aggs.push(AggRequest::expr(v, IntegerSum.bind(SumWidth::Wrapping)));
     }
+    // Exercise local grouping. Floating cases here have exact sums.
+    let aggs = aggs
+        .into_iter()
+        .map(AggRequest::with_float_reassociation)
+        .collect::<Vec<_>>();
     let groups =
         eval_group_by_chunk(&batch, &bound, &aggs, &mut ctx)?.execute::<StructArray>(&mut ctx)?;
     assert_eq!(groups.len(), rows.len());

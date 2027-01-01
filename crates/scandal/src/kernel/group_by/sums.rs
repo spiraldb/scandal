@@ -3,7 +3,6 @@
 use super::*;
 
 mod singleton;
-use crate::kernel::agg::unwrap_int_to_f64_cast;
 use crate::plan::{Reduction, SumKind, SumWidth};
 pub(super) use singleton::singleton_sum;
 use vortex_array::arrays::{BoolArray, DecimalArray};
@@ -71,9 +70,6 @@ impl AggRequest {
             return false;
         }
         let input = self.input().unwrap();
-        if let Some(inner) = unwrap_int_to_f64_cast(input) {
-            return Slots::exact_double(inner.dtype().as_ptype(), rows);
-        }
         matches!(input.dtype(), DType::Primitive(p, _) if Self::integer_sum_fits(*p, rows as u64))
     }
 }
