@@ -794,6 +794,59 @@ mod grouped_tests {
     use vortex_array::validity::Validity;
 
     #[test]
+    fn incomplete_order_cuts_the_proving_batch_and_keeps_tied_counts() {
+        let batch = StructArray::try_new(
+            ["a", "b", "count"].into(),
+            vec![
+                PrimitiveArray::from_option_iter([Some(3i32), None, Some(1), Some(1), None])
+                    .into_array(),
+                PrimitiveArray::from_iter([0i32, 1, 2, 3, 4]).into_array(),
+                PrimitiveArray::from_iter([11u64, 12, 13, 14, 15]).into_array(),
+            ],
+            5,
+            Validity::NonNullable,
+        )
+        .unwrap()
+        .into_array();
+        let a = col("a").bind(batch.dtype()).unwrap();
+        let b = col("b").bind(batch.dtype()).unwrap();
+        let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+        for (nulls_first, expected) in [(true, [12, 15]), (false, [13, 14])] {
+            let (groups, _) = GroupOrder::bind(
+                TopN {
+                    keys: vec![OrderKey {
+                        expr: a.clone(),
+                        descending: false,
+                        nulls_first,
+                    }],
+                    limit: 1,
+                    offset: 0,
+                    complete: false,
+                    float_order: FloatOrder::Canonical,
+                },
+                batch.dtype(),
+                &[a.clone(), b.clone()],
+            )
+            .unwrap();
+            let groups = groups.unwrap();
+            // Prove the bound locally under contention, then retry with shared state.
+            for _guard in [Some(groups.best.lock()), None] {
+                let kept = groups
+                    .prune(batch.clone(), &mut ctx)
+                    .unwrap()
+                    .execute::<StructArray>(&mut ctx)
+                    .unwrap();
+                let counts = kept
+                    .unmasked_field(2)
+                    .clone()
+                    .execute::<PrimitiveArray>(&mut ctx)
+                    .unwrap();
+                assert_eq!(counts.as_slice::<u64>(), &expected);
+            }
+        }
+    }
+
+    #[test]
     fn repeated_key_width_and_batch_offsets_are_checked_before_encoding() {
         // Simulate repeated references without allocating their payloads.
         let prefix = |rows, copies| {
