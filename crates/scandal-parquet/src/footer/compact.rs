@@ -33,6 +33,20 @@ impl<'a> Compact<'a> {
         None
     }
 
+    #[inline]
+    fn skip_integer(&mut self) -> Option<()> {
+        if let Some(&bytes) = self.0.first_chunk::<8>() {
+            // The first clear continuation bit marks the last byte.
+            let ends = !u64::from_le_bytes(bytes) & 0x8080_8080_8080_8080;
+            if ends != 0 {
+                let len = ends.trailing_zeros() as usize / 8 + 1;
+                self.0 = &self.0[len..];
+                return Some(());
+            }
+        }
+        self.unsigned().map(|_| ())
+    }
+
     pub fn int(&mut self) -> Option<i64> {
         let n = self.unsigned()?;
         Some((n >> 1) as i64 ^ -((n & 1) as i64))
@@ -43,6 +57,7 @@ impl<'a> Compact<'a> {
         self.0.split_off(..len)
     }
 
+    #[inline]
     pub fn field(&mut self, prev: &mut i16) -> Option<Option<(i16, u8)>> {
         let header = self.byte()?;
         if header == 0 {
@@ -87,7 +102,7 @@ impl<'a> Compact<'a> {
                 self.byte()?;
             }
             I16..=I64 => {
-                self.unsigned()?;
+                self.skip_integer()?;
             }
             7 => {
                 self.0.split_off(..8)?;
@@ -114,5 +129,27 @@ impl<'a> Compact<'a> {
             _ => return None,
         }
         Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Compact, I64};
+
+    #[test]
+    fn integer_skip_matches_decode_at_word_and_overflow_boundaries() {
+        for continued in 0..=10 {
+            for last in [0, 1, 2, 127, 128, 255] {
+                let mut bytes = [0xff; 12];
+                bytes[continued] = last;
+                bytes[continued + 1] = 0;
+                for len in 0..=bytes.len() {
+                    let mut decoded = Compact(&bytes[..len]);
+                    let mut skipped = Compact(&bytes[..len]);
+                    assert_eq!(skipped.skip(I64), decoded.unsigned().map(|_| ()));
+                    assert_eq!(skipped.0, decoded.0);
+                }
+            }
+        }
     }
 }
