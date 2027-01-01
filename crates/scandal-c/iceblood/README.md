@@ -16,7 +16,7 @@ The matcher projects integer and Boolean results over flat columns. It handles c
 
 Iceblood accepts ungrouped totals for row counts, column counts and signed integer sums, minima and maxima when ScanDAL enforces every filter exactly. For `SELECT SUM("SearchEngineID") FROM hits WHERE "SearchPhrase" <> ''`, ScanDAL filters the phrases without exporting them. Each scan contributes its qualifying row count and a non-NULL count for each measure. A sum with no non-NULL inputs remains NULL. Computed inputs such as `SUM(STRLEN(s))` can also supply totals. Shared scans, joins, residual checks, per-row validation, scan limits, row selections and deletes rule out this path.
 
-For a multi-file relation on local disk or simulated S3, one worker submits the full listing to ScanDAL. The adapter opens every occurrence, including duplicates, and resolves the file plans before scanning their union. The host’s connection limit bounds concurrent requests. A malformed file fails the listing.
+A listing can mix local files and simulated S3 objects. One calling worker drives the entire scan, so additional Iceblood workers cannot parallelize its CPU work. S3 requests can overlap up to the host’s connection limit. The adapter holds one file descriptor per local occurrence, including duplicates, until the scan closes. Large listings can exhaust the process descriptor limit. A malformed file fails the listing.
 
 Each simulated S3 open requests the suffix length chosen by ScanDAL. The adapter requires HTTP 206, obtains the object size from `Content-Range`, checks the exact range and body length, and supplies the bytes to ScanDAL. This also handles objects shorter than the requested suffix. An unknown total size fails the open. No HEAD request is needed.
 
@@ -45,7 +45,7 @@ export LD_LIBRARY_PATH="$IB_WORK/pkg/objstore/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY
 python3 -B "$adapter/check.py" "$IB_NATIVE" "$IB_WORK/iceblood-scandal" "$HITS" --workers 8 --full
 ```
 
-For an S3-enabled build, run both loopback checks. The first checks range responses and transport errors. The second creates small Parquet files with native Iceblood and verifies one listing scan, duplicate paths, count and sum results, zero HEAD requests and failure on a malformed later file.
+For an S3-enabled build, run both loopback checks. The first checks range responses and transport errors. The second creates small Parquet files with native Iceblood and checks single executions over S3 and mixed local/S3 listings, repeated paths, sorted rows, totals, zero HEAD requests and failure on a malformed later file.
 
 ```sh
 python3 -B "$adapter/remote_smoke.py" "$IB_WORK/pkg/objstore/lib/libibscan.so"
@@ -58,7 +58,7 @@ C0 and C6 use `read_scandal` and require scan statistics for every file. Native 
 
 The C integration test uses three distinct search phrases from a full scan. It projects the zero-based file row with `ibsc_place` between two physical columns and checks sparse reads against the original user IDs. Repeated `ibsc_member` calls on the phrase column form an exact IN list. An empty `ibsc_only` selection returns no rows.
 
-For C23 the check requires one execution over the full input and an ascending Top-N request for ten rows. ScanDAL evaluates the literal substring predicate. Iceblood uses source position to break ties on event time. The original unordered C17 runs separately from the ordered benchmark. Any ten distinct groups qualify, and native Iceblood recounts all phrases for the selected users across the input to verify each group's full count.
+For C23 the check requires one execution over the full input and an ascending Top-N request for ten rows. ScanDAL evaluates the literal substring predicate. Iceblood uses source position to break ties on event time. It supplies the full projection up front. Late materialization depends on ScanDAL, so payload columns may be read for more than the ten winners. The original unordered C17 runs separately from the ordered benchmark. Any ten distinct groups qualify, and native Iceblood recounts all phrases for the selected users across the input to verify each group's full count.
 
 ## ClickBench
 
