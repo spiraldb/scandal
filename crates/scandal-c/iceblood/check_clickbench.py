@@ -26,22 +26,26 @@ def main():
     parser.add_argument("--mirror", type=Path, default=Path("/tmp/icebench/s3vx/data"))
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--timeout", type=int, default=1200)
+    parser.add_argument("--storage", choices=STORES)
+    parser.add_argument("--arm", choices=("parquet", "vortex"))
+    parser.add_argument("--queries", nargs="+", choices=SQL, default=[f"C{i}" for i in range(43)])
     args = parser.parse_args()
     archive = json.loads(args.archive.read_text())
     if archive["config"]["sql"] != digest(json.dumps(SQL).encode()):
         parser.error("archive uses different ClickBench SQL")
-    queries = [f"C{i}" for i in range(43)]
+    stores = [args.storage] if args.storage else STORES
+    arms = [args.arm] if args.arm else ("parquet", "vortex")
     expected = {}
     for row in archive["samples"]:
         if row["reader"] == "native" and "error" not in row:
             expected.setdefault((row["storage"], row["query"]), set()).add(row["records"])
-    for store in STORES:
-        for key in queries:
+    for store in stores:
+        for key in args.queries:
             if len(expected.get((store, key), ())) != 1:
                 parser.error(f"{store} {key} needs an unambiguous native answer")
 
     failures = []
-    for store in STORES:
+    for store in stores:
         remote = store == "s3"
         root = args.mirror.resolve() / "bench" if remote else args.data.resolve()
         with run.storage(SimpleNamespace(simulated=remote, data=root.parent)) as (endpoint, requests):
@@ -51,8 +55,8 @@ def main():
                 url = endpoint["SCANDAL_S3"]
                 env.update(AWS_ENDPOINT_URL=url, AWS_REGION="us-east-1", AWS_ACCESS_KEY_ID="test",
                            AWS_SECRET_ACCESS_KEY="test", SCANDAL_S3_ENDPOINT=url)
-            for arm in ("parquet", "vortex"):
-                for key in queries:
+            for arm in arms:
+                for key in args.queries:
                     case = f"{store} {arm} {key}"
                     sql = statement(key, arm, root, remote)
                     requests.clear()

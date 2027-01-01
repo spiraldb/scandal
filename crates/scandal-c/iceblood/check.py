@@ -51,11 +51,11 @@ def query(binary, sql, key=None, *, options=(), expected_files=files, expression
             raise AssertionError(f"missing text Top-N request: {offers}")
         if key == "ordered page" and offers != [(b"1", b"17")]:
             raise AssertionError(f"missing ordered limit with offset: {result.stderr!r}")
-        # The nonempty predicate is exact. Both timestamp and text keys
+        # The literal substring and nonempty predicates are exact. Both timestamp and text keys
         # can rank the filtered rows, retaining ties for any trailing key.
-        if key in ("C24", "C25", "C26") and offers != [(b"0", b"10")]:
+        if key in ("C23", "C24", "C25", "C26") and offers != [(b"0", b"10")]:
             raise AssertionError(f"missing filtered Top-N for {key}: {offers}")
-        if key in ("C17", "unordered C17", "C23", "residual text order") and offers:
+        if key in ("C17", "unordered C17", "residual text order") and offers:
             raise AssertionError(f"unsafe row limit for {key}: {offers}")
         totals = re.findall(rb"scandal total_rows=(\d+) file=(.+)", result.stderr)
         counts["total_rows"] = sum(int(n) for n, _ in totals)
