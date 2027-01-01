@@ -279,7 +279,7 @@ first-10: 10 rows; top-5 candidates: 5 rows
 
 ### Aggregates
 
-Push scalar or grouped reductions with [`Emit::scalar_aggregate`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/emit.rs), `Emit::grouped_aggregate`, and [`AggRequest`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/aggregate.rs) ([Aggregates and UNNEST](../internals/aggregates.md)).
+Push scalar or grouped reductions with [`Emit::scalar_aggregate`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/emit.rs), `Emit::grouped_aggregate`, and [`AggRequest`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/aggregate.rs) ([Aggregates](../internals/aggregates.md)).
 
 ```rust
 let keys = vec![col("status").bind(plan.dtype())?];
@@ -319,7 +319,7 @@ config.store = Some(Arc::clone(&store));
 config.objects = objects.clone();
 ```
 
-`Memory` is a soft cap: work needed for the next batch can borrow past capacity to avoid deadlock ([Memory, caching and cancellation](../internals/memory.md)). `MemoryAccount` methods must never fail, block, or re-enter `Memory`. Leave `Object::revision` empty unless the name and revision always identify the same bytes. This rules out a weak ETag alone and local files whose data or metadata changed in the last second.
+`Memory` is a soft cap: work needed for the next batch can borrow past capacity to avoid deadlock ([Memory](../internals/memory.md)). `MemoryAccount` methods must never fail, block, or re-enter `Memory`. Leave `Object::revision` empty unless the name and revision always identify the same bytes. This rules out a weak ETag alone and local files whose data or metadata changed in the last second.
 
 ```console
 $ cargo run --bin step5 -- memory
@@ -399,5 +399,5 @@ Start with the defaults in `Config::new`. Supply every field of `Query` when you
 | Filter, projection, `UNNEST`, aggregates (`Query`) | Host chooses | [`exec.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/exec.rs) | [`scan.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/table_scan/scan.rs) | [`pushdown.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/pushdown.rs) |
 | Limit, Top-N, join filters (`Wanted`) | Host chooses | [`exec.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/exec.rs) | [`scan.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/table_scan/scan.rs) | [`pushdown.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/pushdown.rs), [`join.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/join.rs) |
 | Planner estimates (`Plan::cardinality`, [`Cardinality::estimate`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition/estimate.rs)) | Host guesses ([Planner estimates](../internals/estimates.md)) | [`stats.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/stats.rs) | [`statistics.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/table_scan/statistics.rs) | [Join filter sizing only](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/join.rs) |
-| Position lookups ([`Gather`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/gather/mod.rs), `Query::rows`) | Full scan ([Row positions and Gather](../internals/positions.md)) | [`take.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/take.rs) | [`take.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/table_scan/scan/take.rs) | [`driver.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/driver.rs) |
+| Position lookups ([`Gather`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/gather/mod.rs), `Query::rows`) | Full scan ([Random access](../internals/positions.md)) | [`take.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/take.rs) | [`take.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/table_scan/scan/take.rs) | [`driver.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/driver.rs) |
 | Profile counters (`Scan::stats`, `Stats::metrics`) | Unused unless queried | [`exec.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/exec.rs) | [`ffi.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/ffi.rs) | [`lib.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/lib.rs) |

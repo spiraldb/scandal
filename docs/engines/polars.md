@@ -139,7 +139,7 @@ When it doesn't apply:
 
 ### Slices and gather
 
-Unfiltered `.head(n)` pushes down on every scan. Under `scandal.collect` or a ScanDAL engine, `.slice(offset, length)` and literal `.gather(...)` jump to needed row positions or stop after enough matches ([`pushdown.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/pushdown.rs); [positions and gather](../internals/positions.md)).
+Unfiltered `.head(n)` pushes down on every scan. Under `scandal.collect` or a ScanDAL engine, `.slice(offset, length)` and literal `.gather(...)` jump to needed row positions or stop after enough matches ([`pushdown.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/pushdown.rs); [Random access](../internals/positions.md)).
 
 ```python
 orders.filter(pl.col("status") == "refunded").slice(50, 20)
@@ -279,7 +279,7 @@ ScanDAL keeps separate worker pools for local files and remote storage. Each poo
 
 Local-only scans run positional reads up to the worker count; remote URLs merge nearby byte ranges and tune concurrency from measured storage latency and throughput ([I/O scheduling](../internals/io.md)). Local scans share a 1 GiB metadata cache for footers, indexes, and dictionaries, while each remote source opened by `scandal.scan_*` keeps its own 1 GiB cache so credentials and endpoints stay isolated.
 
-Scans share a soft 1 GiB working memory budget ([memory and caching](../internals/memory.md)). ScanDAL allocates decoded values with Polars' allocator and shares compatible Arrow buffers without copying.
+Scans share a soft 1 GiB working memory budget ([Memory](../internals/memory.md)). ScanDAL allocates decoded values with Polars' allocator and shares compatible Arrow buffers without copying.
 
 Plain scans preserve file and row-group order. File scans set Polars' sorted flag for a compatible global order. Before reading and at EOF, ScanDAL checks local files whose versions it has recorded. Closing the iterator cancels the scan, aborts worker tasks and drops buffered batches.
 

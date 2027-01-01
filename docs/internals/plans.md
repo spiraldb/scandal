@@ -1,37 +1,28 @@
 # Plans
 
-A file reader behind a pull interface such as `next_batch` hides byte ranges and optional metadata inside an opaque call. The query engine can neither merge reads across columns nor weigh an index against reading the data directly, because those choices sit inside the reader. In ScanDAL, a library embedded in a query engine or other *host*, each file format implements [`FileFormat`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/format.rs) to describe a file as an immutable tree, a *plan*, without doing I/O or seeing the query. The tree names rows, columns, byte ranges, facts about stored values (statistics, dictionaries, Bloom filters) and synchronous decoders, so ScanDAL sees what to read next as the tree expands.
+Most file readers hide I/O behind a pull interface such as `next_batch`. The engine cannot merge reads across columns, weigh an index against a direct read, or schedule files together.
 
-## Encodings and masks as tree nodes
+In ScanDAL, a format returns a plan rather than batches ([Add a file format](../extend/file-format.md)). The tree names byte ranges, [facts](../reference/glossary.md#fact "Something known about stored values without reading them, such as statistics, a dictionary or a Bloom filter."), and synchronous decoders without doing I/O. A tree can be inspected and expanded piece by piece, so the choice of what to read moves to ScanDAL, which knows the query and the storage.
 
-If a format hides dictionary encoding inside the decoder for a *page* (Parquet's term for the smallest independently decoded piece of a column; other formats use their own), ScanDAL cannot fetch or test the dictionary separately. We instead split a dictionary column into two subplans: its values and its integer codes. Consider a Parquet table `orders` with `day`, dictionary-encoded `status`, `customer`, `amount` and a wide `note`, filtered by `status = 'refunded'`. ScanDAL can test the condition once per dictionary entry, filter on integer codes and leave output dictionary-encoded ([decoding](decoding.md)). If the dictionary covers the whole row group and is available before we request the codes, a miss can rule out the group without reading a code page.
+## Separate nodes for separate reads
 
-Null flags follow the same idea. Formats such as Vortex and Lance that store null flags apart from values wrap a non-nullable column in a validity node whose boolean child holds the flags as a subplan of its own. A `COUNT(a)` aggregate or an `IS NULL` filter then needs only the flags and leaves the values untouched, for scalars and structs alike.
+We split a dictionary column into two subplans: entries and integer codes. Hiding the dictionary inside a page decoder would force the scan to fetch the codes first. With two subplans, ScanDAL can test the entries first, filter on codes, and keep results dictionary-encoded ([Staying encoded](encoded.md)). If no entry in a row-group dictionary matches, the code pages are skipped.
 
-Deletes are exposed in the same way. A deletion node pairs a file or table plan with a lazy boolean delete mask that can carry its own statistics, so the same pruning applies before the mask is read. When a table manifest reports zero deletes, a scan uses that statistic to mark the check as passing (`in` in [the evidence lattice](evidence.md)) without opening the mask.
+Vortex and Lance store null flags apart from values and use the same split. A nullable column wraps non-nullable values with a boolean subplan for the flags, so `COUNT` and `IS NULL` read only the flags, for scalars and structs alike.
 
-Parquet row groups expose fields on demand through callbacks, so unused columns like `note` never build nodes. Below is one 1,000,000-row Parquet row group of `orders` beneath a delete mask, with dashed edges for optional finer layouts and unvisited fields.
+A deletion node pairs a file or table plan with a boolean delete mask that carries its own statistics. When a manifest reports zero deletes, that statistic settles the check without opening the mask ([The evidence lattice](evidence.md)).
 
-```mermaid
-flowchart TD
-    D["Deletes"] --> DM["deleted mask"]
-    D --> RG["orders row group"]
-    RG --> DAY["day: column chunk"]
-    DAY -. "refine" .-> DAYP["50 data pages"]
-    RG --> ST["status: dictionary"]
-    ST --> STV["values (deferred read)"]
-    ST --> STC["codes"]
-    RG --> CA["customer, amount"]
-    RG -. "unvisited" .-> NOTE["note"]
-```
+## Unread structure and refinements
 
-## Unread structure
+A format returns a plan before footers and page indexes are read. Parsing them up front would spend round trips and memory on unused metadata. Instead, the plan wraps any structure that can wait in a [cell](../reference/glossary.md#cell "A part of a plan that may still have to be read. Until then it holds the bytes it needs and the function that turns them into a value."), a placeholder for a value that ScanDAL resolves only when the query needs it.
 
-A plan tree can be built before all its metadata has been read. Any deferred parse, such as a footer or an offset index, is a *cell*: a stateless recipe naming the byte ranges or other cells it needs, paired with a pure function that turns them into a value. If a footer extends beyond the initial read at the end of the file, the function asks for the missing bytes instead of performing I/O itself ([I/O scheduling](io.md)). Copies of a cell share one identity within a scan, so an offset index needed by both page statistics and page layout is read and parsed once.
+A cell names the byte ranges or other cells it needs and gives a pure parser to build the value. ScanDAL stores the resolved result in the scan under the cell's identity. Copies of a cell share that identity, so an index used for both statistics and layout is read and parsed once. When the initial read falls short, as with a large Parquet footer, the parser asks for the missing range ([I/O scheduling](io.md)).
 
-Leaving structure unread is ordinary in the tree. An unopened node gives a schema, an upper bound on its row count and the cell that will expand it. A whole column chunk can sit in a single node whose internal page headers are parsed only if rows survive into it. A coarse column can also carry an optional *refinement*, a cell that reveals a finer layout, which ScanDAL's [cost model](cost.md) may take or decline.
+An unopened node gives a schema, a row-count upper bound, and the cell that expands it, so the tree is usable before the file opens.
 
-Because the tree exposes both the coarse chunk and its finer layout, one plan produces different read patterns as the query and the storage change. Consider a 600,000-row `Int64` Parquet column written in 50,000-row pages, with its offset index attached as a refinement. Table 1 shows the reads issued after the footer is loaded, with at most one read in flight at a time and an initial throughput of 3 GB/s.
+A coarse node, such as a Parquet column chunk, can attach a finer layout as an optional [refinement](../reference/glossary.md#refinement "A finer layout of rows that a plan already describes, such as the pages listed in a Parquet offset index."). The format never chooses; ScanDAL's [cost model](cost.md) decides from the query and measured storage speed.
+
+Table 1 shows the reads one plan produces for a 600,000-row 64-bit integer Parquet column in 50,000-row pages, at 3 GB/s throughput with one read in flight.
 
 | Selection | Latency | Refinement | Reads issued |
 | --- | ---: | --- | --- |
@@ -39,28 +30,30 @@ Because the tree exposes both the coarse chunk and its finer layout, one plan pr
 | 2 rows (2nd and last pages) | 0.1 ms | taken | 3 (offset index, 2 pages) |
 | 1 row | 30 ms | declined | 1 (whole chunk) |
 
-*Table 1. Three read patterns from one plan for a 600,000-row Parquet column in 50,000-row pages.*
+*Table 1. Reads after the footer loads for one refinable Parquet column.*
 
-When every row is needed, reading the chunk whole takes one request and skips the index. Selecting two rows at 0.1 ms latency buys the offset index instead, leaving intervening pages unread; on a repeat scan with a shared cache ([memory and caching](memory.md)), the parsed index is reused and only the needed pages are fetched. At 30 ms latency, an extra round trip costs more than transferring the whole chunk, so a single-row lookup declines the refinement. The format reader makes none of these choices; it only exposes both layouts.
+Selecting two rows at 0.1 ms latency buys the index to skip the other ten pages. On repeat scans, a shared [metadata cache](caching.md) reuses the parsed index. At 30 ms latency, an extra round trip costs more than the whole chunk, so a one-row lookup reads it whole.
 
 ## Row addresses with holes
 
-Without row counts, assigning contiguous row numbers across thousands of files would force planning to open every footer. In a directory we instead give each file a fixed slot of `2^40` row numbers in a 64-bit address space, so every file has a place before it is opened. When sampling a directory, ScanDAL takes the schema from the first file and estimates the total row count from the first and last files, leaving the rest unopened. When a file later opens with 1,000,000 rows, the first 1,000,000 addresses in its slot hold records and the rest are holes.
+Assigning contiguous row numbers across files requires every file's row count, which forces planning to open every footer. We instead reserve a `2^40`-row slot per file in a 64-bit address space. Partition values and catalog statistics can then attach to a file's slot before its footer opens. When the file opens with 1,000,000 rows, the remaining addresses are holes.
 
-Deletes work the same way, masking rows without renumbering what remains. Because addresses never shift, partition values and catalog statistics attach to a file's slot before its footer opens, and file statistics still describe the physical rows beneath deletes. Separate delete masks compose by set union in one address space, and a saved row position maps straight back to its file and offset ([row positions and Gather](positions.md)). Because an address range bounds live rows only from above, each plan node also records whether its addresses have no holes, so counts can combine hole-free subtrees, manifest counts and delete statistics.
+Deletes leave holes in the same space rather than renumbering surviving rows. Because addresses never shift, file statistics still describe the physical rows beneath deletes, delete masks compose by set union, and a saved position maps back to its file and offset ([Random access](positions.md)).
 
-## Schema evolution as a tree rewrite
+Because an address range bounds live rows only from above, each node records whether it has no holes. Row counts can then combine hole-free subtrees, manifest counts, and delete statistics without scanning.
 
-Tables outlive their initial schema, so files in one snapshot often disagree on column names and types ([table formats](../extend/table-format.md)). Rather than reshaping output *batches* (chunks of rows handed to the host) after decoding, we rewrite each file's plan tree into the target schema as it opens. Target fields with a field ID (as in Iceberg or Parquet) match strictly by ID, and others match by storage name. A reused name never overrides identity, so dropping field 1 and reusing its name for field 2 resolves field 2 as missing on older files. A missing column becomes a constant subplan yielding its default or, if nullable without one, `NULL`. Its statistics can decide filters without reading column data. A missing required column without a default fails schema matching.
+## Schema evolution
 
-Safe widenings, such as wider numeric types or added nullability, rewrite the tree rather than casting finished batches. Readers that accept a target type decode scalar columns straight into it, while others wrap the decoder to cast its result. Widening a dictionary column transforms its values cell once and leaves the code pages untouched. Errors on incompatible columns are deferred until use, so queries that ignore them still succeed.
+When a file's schema differs from the table's, we rewrite the file's plan into the target schema as it opens. Reshaping decoded batches afterwards would leave filters, encodings, and statistics on the wrong side of the conversion.
 
-Attached facts move with the rewrite so pruning survives schema change. Statistics remap to the file's physical columns, and sort order metadata updates its column positions or drops when its leading column is missing. Numeric widenings cast `min` and `max` bounds and clear stored `sum` values, whose accumulator type can change. Membership filters such as Parquet Bloom filters narrow each query literal to the physical type and probe only when casting back is lossless.
+A missing column becomes a constant subplan holding its default or `NULL`, whose statistics can settle filters without reading data. Safe widenings push into the tree: decoders that accept the target type produce it directly, and others wrap their output with a cast. Widening a dictionary column transforms its values cell once and leaves its code pages untouched. Incompatible columns fail only when read, so queries over other columns succeed.
 
-## Limitations
+Attached facts move with the rewrite, so pruning survives schema change. Statistics remap to the physical columns. On a numeric widening, we cast `min` and `max` bounds to the target type and clear stored `sum` values, because the accumulator type can change.
 
-Sharing a cell within a scan depends on which ancestor holds it: declared too low in the tree, another branch may read it again; declared too high, its memory stays in use longer than needed. Byte ranges use a 32-bit length, so a single read can cover at most 4 GiB minus one byte. A Parquet chunk whose data pages exceed that limit needs an offset index and a page decoder. Rewriting a plan for schema evolution drops external sidecar indexes tied to a snapshot, because their conditions reference the physical schema.
+## Limits
 
----
+Parquet stores null flags as definition levels inside each value page, so when statistics cannot settle `IS NULL` or `COUNT`, the scan still reads the page.
+
+Rewriting a plan for schema evolution drops external row indexes tied to a snapshot, because their conditions refer to the physical schema.
 
 Source: [`plan.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs), [`plan/schema_evolution.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/schema_evolution.rs), [`plan/project.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/project.rs), [`scandal-parquet/src/file.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-parquet/src/file.rs).

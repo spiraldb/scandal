@@ -231,7 +231,7 @@ Declines when:
 
 ### Projections
 
-Matches computed `SELECT` expressions directly above a scan ([`project.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/rules/project.cpp)), avoiding intermediate exports and evaluating expressions directly on encoded columns such as dictionaries ([Decoding](../internals/decoding.md)). DuckDB also pushes `strlen`, list `len` or `array_length`, widening integer casts, and struct fields per column even when other expressions stay in DuckDB.
+Matches computed `SELECT` expressions directly above a scan ([`project.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/rules/project.cpp)), avoiding intermediate exports and evaluating expressions directly on encoded columns such as dictionaries ([Staying encoded](../internals/encoded.md)). DuckDB also pushes `strlen`, list `len` or `array_length`, widening integer casts, and struct fields per column even when other expressions stay in DuckDB.
 
 ```text
 -- Four input columns
@@ -246,7 +246,7 @@ Declines when:
 
 ### Position joins
 
-Matches an `INNER JOIN` on equality between a scan's named `position` column and a `UBIGINT` column, with no extra conditions ([`table_scan.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/cpp/table_scan.cpp)). `SCANDAL_TAKE` looks up rows by position and shares page decodes across batches ([Row positions](../internals/positions.md)):
+Matches an `INNER JOIN` on equality between a scan's named `position` column and a `UBIGINT` column, with no extra conditions ([`table_scan.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/cpp/table_scan.cpp)). `SCANDAL_TAKE` looks up rows by position and shares page decodes across batches ([Random access](../internals/positions.md)):
 
 ```sql
 SELECT o.customer, o.note
@@ -287,7 +287,7 @@ ScanDAL reads file contents through DuckDB's file system with `httpfs`, secrets,
 
 By default, remote reads use DuckDB's external file cache with ScanDAL's [merged byte ranges](../internals/io.md), though cold opens still pay DuckDB's initial metadata request. A bounded cache per connection reuses parsed footers, page indexes, and dictionaries for unchanged files with stable versions.
 
-Decoded value buffers use DuckDB's allocator with a 32 MiB idle pool per database unless `VORTEX_DUCKDB_ALLOCATOR=0` is set. ScanDAL's working memory, the idle pool, and the 64 MiB per-scan vector conversion cache report under `EXTENSION` in `duckdb_memory()`. ScanDAL uses `memory_limit` as a soft memory budget to avoid deadlock ([Memory and caching](../internals/memory.md)).
+Decoded value buffers use DuckDB's allocator with a 32 MiB idle pool per database unless `VORTEX_DUCKDB_ALLOCATOR=0` is set. ScanDAL's working memory, the idle pool, and the 64 MiB per-scan vector conversion cache report under `EXTENSION` in `duckdb_memory()`. ScanDAL uses `memory_limit` as a soft memory budget to avoid deadlock ([Memory](../internals/memory.md)).
 
 Scans preserve insertion order when downstream operators need it and drop ordering under aggregates or Top-N. Batches export directly into DuckDB vectors without Arrow conversion, preserving supported dictionary, constant, and signed sequence encodings. Run-end arrays export as constant, dictionary, or flat vectors.
 

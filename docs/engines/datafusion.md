@@ -146,7 +146,7 @@ Declines when:
 
 ### `PositionJoin`
 
-Matches an inner join on one equality between a `ScandalTable`'s `UInt64` position column and a `UInt64` column from a bounded input ([`position.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/exec/position.rs)). It replaces the hash join with `PositionGather`, which looks up rows by position and returns matches in probe order ([Row positions and Gather](../internals/positions.md)).
+Matches an inner join on one equality between a `ScandalTable`'s `UInt64` position column and a `UInt64` column from a bounded input ([`position.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/exec/position.rs)). It replaces the hash join with `PositionGather`, which looks up rows by position and returns matches in probe order ([Random access](../internals/positions.md)).
 
 ```sql
 SELECT o.customer, o.amount
@@ -250,7 +250,7 @@ Declines when:
 
 ### `AggregatePushdownRule`
 
-Matches ungrouped and grouped `COUNT`, `MIN`, `MAX`, `SUM`, and `AVG` (with `FILTER` and `DISTINCT`), plus `SELECT DISTINCT`, over `ScandalExec` through optional projections, fully pushed filters, and unfiltered limits ([`rules/aggregate/mod.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/rules/aggregate/mod.rs)). Where file or row-group metadata suffices, the scan answers without reading data pages. With a single dictionary key, it can group by code before export. DataFusion keeps a final merge for grouped results, multi-partition partials, `Decimal` `AVG`, and `DISTINCT` ([Aggregates and UNNEST](../internals/aggregates.md)).
+Matches ungrouped and grouped `COUNT`, `MIN`, `MAX`, `SUM`, and `AVG` (with `FILTER` and `DISTINCT`), plus `SELECT DISTINCT`, over `ScandalExec` through optional projections, fully pushed filters, and unfiltered limits ([`rules/aggregate/mod.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/rules/aggregate/mod.rs)). Where file or row-group metadata suffices, the scan answers without reading data pages. With a single dictionary key, it can group by code before export. DataFusion keeps a final merge for grouped results, multi-partition partials, `Decimal` `AVG`, and `DISTINCT` ([Aggregates](../internals/aggregates.md)).
 
 ```sql
 SELECT status, COUNT(*), SUM(amount) FROM orders GROUP BY status;
@@ -335,7 +335,7 @@ All partitions of a `ScandalExec` share one scan, and ScanDAL spawns no worker t
 
 Local paths read straight from disk: on Linux `ext4` and `XFS`, the polling thread can serve pages already in the OS page cache from a shared file handle, while other local reads use Tokio's blocking pool. Remote URLs run on Tokio tasks through the session's `object_store`. Before scanning and at completion, ScanDAL checks local files whose versions it has recorded. Remote reads check the object version or ETag when available. Footers and manifests live in a shared metadata cache (`Store`), reusable with `open*_with_store` ([I/O scheduling](../internals/io.md), [Workers](../internals/workers.md)).
 
-Scans, `ScandalTable::take` streams, and metadata reads through the same `MemoryPool` share one soft memory budget under one non-spillable `"ScanDAL"` reservation. A scan may briefly exceed it to finish its oldest active work rather than deadlock, and exported Arrow buffers leave ScanDAL's counter ([Memory and caching](../internals/memory.md)).
+Scans, `ScandalTable::take` streams, and metadata reads through the same `MemoryPool` share one soft memory budget under one non-spillable `"ScanDAL"` reservation. A scan may briefly exceed it to finish its oldest active work rather than deadlock, and exported Arrow buffers leave ScanDAL's counter ([Memory](../internals/memory.md)).
 
 ScanDAL advertises per-partition sort order from metadata already loaded when the table opens and from `with_sort_order` or `WITH ORDER`, provided adjacent file bounds are known and agree. For a matching `ORDER BY`, DataFusion drops the sort and merges multiple ordered partitions with `SortPreservingMergeExec`.
 

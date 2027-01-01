@@ -1,58 +1,77 @@
 # Runtime filters
 
-Some filters do not exist when a scan opens. A hash join knows its full set of build keys only when its build side finishes, and a Top-N query learns its threshold only after reading enough rows. Either may arrive late or never appear, and a Top-N threshold can tighten while the scan runs. ScanDAL, a scanning library embedded in a query engine or other *host*, treats both as *runtime filters*. Because the scan cannot rely on them for correctness, we feed them into the [evidence lattice](evidence.md), which tracks whether each row is `in`, `out` or `maybe` per condition, and let the host recheck surviving rows.
+Most engines either wait for a [runtime filter](../reference/glossary.md#runtime-filter "A filter that a join or a Top-N produces while the scan is running.") or start without it and check it only at coarse boundaries such as row groups. Waiting leaves workers idle if the filter keeps most rows.
 
-## Only rejection is final
+We start at once and let the filter count from the moment it arrives. It produces the same [evidence](../reference/glossary.md#evidence "What we know about a row and a condition: it passes (in), it fails (out), or it has to be tested (maybe).") as a static `WHERE` clause, so arriving bounds prune open files and stretches directly.
 
-A static `WHERE` condition pushed down in full belongs to ScanDAL alone. When statistics prove every row in a *page* (Parquet's smallest independently decoded piece of a column; other formats use their own) satisfies it, the lattice marks those rows `in`, ScanDAL skips it, and the host never checks it again. The host always rechecks a runtime filter: a join probes its hash table, and Top-N sorts the candidates. In the Rust API a runtime filter is an [`Advice`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition.rs), for which only `out` is final. A row marked `in` has passed one version of the filter, by a test or because statistics cover its whole page, and needs no test against that version. A tighter version opens the question again ([Filters that tighten](evidence.md#filters-that-tighten)).
+## Why late rejection is safe
 
-Because the host rechecks the rows that survive, late or missing filters are harmless. If a join's build side is slow, or never publishes a filter, rows stay undecided and pass up to the host. Even after a filter arrives, ScanDAL can skip row-level evaluation when testing every row costs more than letting the host check them ([the cost model](cost.md)). For the same reason, a scan with a runtime filter never enforces a plain `LIMIT`: stopping after *K* candidates before the host filters them could return fewer than *K* real matches.
+The host tests every surviving row itself: a join probes its hash table, and Top-N sorts its inputs. A runtime filter can therefore arrive late, tighten mid-scan, or never appear. Even when present, we skip row-level tests whenever evaluating them costs more than leaving them to the host ([cost model](cost.md)).
 
-Rejecting rows with a runtime filter stays sound under two rules. First, updates may only tighten the condition, since widening it could lose matches already ruled `out`. At construction ScanDAL checks that changing parts take only static arguments and appear only under `AND` and `OR`, so tightening them cannot loosen the expression. Second, a runtime filter must be infallible, because raising an error on a row the host would have discarded would fail a valid query.
+Only `out` is final. For a pushed-down static [condition](../reference/glossary.md#condition "One of the parts of a filter that are joined by AND."), proving a page `in` settles it for good. For a runtime filter, `in` holds only for the version that produced it; a tighter version opens those rows again ([Filters that tighten](evidence.md#filters-that-tighten)).
 
-## Running ahead without waiting
+A row once ruled `out` is never looked at again, so updates may only tighten the filter. At open we check that its changing parts take static arguments and sit only under `AND` and `OR`.
 
-Waiting for a join's build side stalls the scan even when the filter keeps most rows. Reading the probe table at full speed risks the opposite: bytes fetched early are wasted when a selective filter arrives a moment later. We start scanning without waiting for the filter. While a static filter is ready to run on a *stretch* (a contiguous range of rows filtered together), a runtime filter whose selectivity has not yet been measured waits behind it if it needs a new read, since the static filter may empty the stretch first.
+A runtime filter must also be unable to fail. An error on a row the host would have discarded would abort a valid query.
 
-How far ahead to open stretches while waiting for a filter is controlled by a read-ahead window ([I/O scheduling](io.md)). For a join filter, the allowance starts at one stretch per *worker* (each host thread running the scan) and doubles as stretches complete. When a newly arrived runtime filter empties a stretch opened ahead of the pages needed for the oldest unfinished stretch, the scan has run too far ahead. Because memory or storage speed may have kept fewer stretches open than the allowance permits, we halve the smaller of the allowance and the number of open stretches, down to one per worker. With an unselective or absent filter, the allowance keeps growing.
+A scan with a runtime filter cannot stop at a plain `LIMIT`. Stopping after *K* candidates before the host checks them could return fewer than *K* matches.
 
-As files and stretches open, ScanDAL checks metadata in memory against updated bounds and drops excluded groups before requesting data pages. On open stretches, it considers updated join filters before decoding output pages and again before assembling output *batches* (rows handed to the host at once), provided the filter's inputs are already decoded. A page with no surviving rows at the first check needs no decoding.
+Rows read before the filter arrives may turn out unnecessary. We therefore start with a small read-ahead allowance that grows as stretches finish and shrinks when a late filter empties one ([I/O scheduling](io.md)).
 
-## Testing gaps between keys
+## Testing gaps between join keys
 
-A join often summarizes its build keys as a `[min, max]` range. For non-null keys, that bound skips a row group only when its statistics lie wholly below the smallest build key or wholly above the largest. Real key sets often have wide interior gaps: a few old keys and a few recent ones stretch `[min, max]` across the table while leaving most middle row groups empty of matches.
+A `[min, max]` summary of join build keys skips a row group only outside the extremes. A few old keys and a few new ones stretch `[min, max]` across the table, so interior row groups overlap it even when empty of matches.
 
-A *zone* is a range of rows such as a row group or page. ScanDAL checks those gaps against a zone’s statistics in two ways. For an integer `IN` list, we search the sorted keys against a zone's `[lo, hi]` bounds and mark the zone `out` if no key falls inside. For a single integer key, the host can also attach a range check (such as a build-side bitmap) via [`Advice::with_integer_lookup`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition.rs), answering whether `[lo, hi]` can contain a build key and marking zones with no possible match as `out`, provided `NULL` never matches.
-
-In one DuckDB test, a 589,824-row Parquet file in 288 row groups of 2,048 rows is joined against 256 keys split between `0..128` and `589,696..589,824`. Because the build range runs from `0` to `589,823`, `[min, max]` overlaps every row group in the file. The range check can rule out interior row groups from their metadata alone. The test verifies that the scan reads less than half the file.
+Testing a row group's or page's `[lo, hi]` bounds against the keys finds those gaps. For an `IN` list of ordered keys, we search the sorted keys against `[lo, hi]` and mark the range `out` if none fall inside. For a single integer key, the host can also attach a range check, such as a build-side bitmap, when `NULL` cannot match.
 
 ## Top-N and the order of visiting
 
-A pushed-down Top-N query (`ORDER BY ... LIMIT n`) generates its own runtime filter. For a positive limit, *K* is *n* plus any `OFFSET`. Each worker can publish its *K*-th best row as a runtime cutoff that tightens as better rows appear. Because the cutoff starts empty, the visit order decides how much of the table can be skipped. When physical output order is unneeded and there is no plain `LIMIT`, ScanDAL can visit the most promising files, row groups and runs of stretches first. It sorts consecutive runs with known bounds by their best possible keys when there are more runs than *K* or two ranges are disjoint.
+A pushed-down Top-N (`ORDER BY ... LIMIT n`) builds its own runtime filter, with *K* equal to *n* plus any `OFFSET`. Once a worker has *K* rows, it publishes its *K*-th key as a cutoff that tightens as better rows appear. The cutoff starts empty, so physical file order defeats pruning when values improve from file to file.
 
-Table 1 works through four daily Parquet files of an `orders` table, each holding one million rows, for `SELECT customer, amount, note FROM orders ORDER BY amount DESC LIMIT 10`. Suppose we visit one file at a time, with one worker, one stretch per file and bounds in the catalog metadata. The four files have tenth-largest amounts of 195, 440, 780 and 950.
+When physical output order is unneeded, we visit the most promising files, row groups and stretches first. Across consecutive runs with bounds in memory, we sort by best possible key so early reads set a tight cutoff.
 
-| File | `amount` `[min, max]` | File order (`1 -> 4`) | Promising-first (`4 -> 1`) |
+Table 1 compares both orders on four million-row `orders` files with catalog bounds, one worker, and tenth-largest amounts of 195, 440, 780 and 950.
+
+| File | `amount` | File order (`1 -> 4`) | Promising-first (`4 -> 1`) |
 | --- | --- | --- | --- |
-| File 1 | `[10, 200]` | decode `amount`, `>= 195` | `out` (`200 < 950`) |
-| File 2 | `[15, 450]` | decode `amount`, `>= 440` | `out` (`450 < 950`) |
-| File 3 | `[25, 800]` | decode `amount`, `>= 780` | `out` (`800 < 950`) |
-| File 4 | `[600, 1200]` | decode `amount`, `>= 950` | decode `amount`, `>= 950` |
+| 1 | `[10, 200]` | decode, `>= 195` | `out` (`200 < 950`) |
+| 2 | `[15, 450]` | decode, `>= 440` | `out` (`450 < 950`) |
+| 3 | `[25, 800]` | decode, `>= 780` | `out` (`800 < 950`) |
+| 4 | `[600, 1200]` | decode, `>= 950` | decode, `>= 950` |
 
-*Table 1. Worked example on four daily files of `orders` for `ORDER BY amount DESC LIMIT 10`.*
+*Table 1. `ORDER BY amount DESC LIMIT 10` on four files.*
 
-Physical order decodes all four million `amount` values because each successive file can beat the cutoff. File 4 has the highest maximum at 1,200. Visiting it first sets the cutoff to `amount >= 950` before the next file is considered. That cutoff rules out Files 1 and 2, and it also rules out File 3 even though File 3's `[25, 800]` overlaps File 4's `[600, 1200]`. Only one million `amount` values decode. We defer decoding output-only columns (`customer` and `note`) until the final Top-N merge, so evicted stretches are discarded without decoding them.
+Visiting File 4 first sets `amount >= 950`, which rules out Files 1, 2 and even File 3 despite its overlap with File 4.
 
-Cutoffs stay inclusive (`>=` for descending, `<=` for ascending) to preserve ties for trailing sort keys or, when ScanDAL sorts on only a prefix of the keys, for the host to finish sorting. On multi-key sorts, ScanDAL also publishes a bound on the leading key alone, so we can skip trailing sort columns on pages that cannot tie or beat it.
+Cutoffs stay inclusive (`>=` for descending, `<=` for ascending) because equal keys must survive. A tie on the leading key can win on a trailing key, and when ScanDAL sorts on only a prefix of the sort keys, the host needs all ties to finish sorting. For multi-key sorts we also publish a leading-key bound, so pages that cannot tie it skip trailing sort columns.
+
+Output-only columns are decoded only for winners after the final Top-N merge; evicted stretches are discarded without decoding them.
 
 ## Grouped Top-N
 
-For a grouped query, we observe the leading direct grouping fields of the sort in partial results after the scan filter. We keep the best *K* distinct tuples in that order across workers. Each tuple proves at least one qualifying group, even when many partials describe the same group. For example, with `LIMIT 2 OFFSET 1`, the ascending keys 1, 1, 2 give no cutoff. Seeing 4 permits us to reject keys above 4. Seeing 3 tightens the cutoff to 3.
+A grouped query that sorts by its grouping key can publish a cutoff too:
 
-We include equality so that every later contribution to a winning group survives. If the order continues with a measure, the host can still break ties after merging the groups. Workers that find the shared set busy skip encoding that batch. For variable-width fields we observe only the prefix whose encoded variable bytes fit within the partial batch’s storage footprint. This bounds the expansion of repeated dictionary values. We copy retained key values so the set can release the batch. Missing observations can only delay pruning. We decline the cutoff for a fallible filter or input expression, a reduction that requires ordered partials, or a floating-point leading field whose grouping equivalence may differ from its sort order.
+```sql
+SELECT customer, sum(amount) FROM orders
+GROUP BY customer ORDER BY customer LIMIT 2 OFFSET 1
+```
 
-## Limitations
+In a plain Top-N every row competes for a place in the result. Here only groups do, and a thousand rows for one customer are still one group. Workers therefore share a set of distinct keys and keep the best *K* of them. Once *K* groups exist, the *K*-th key becomes the cutoff.
 
-When a runtime filter arrives, ScanDAL can drop pages before decoding but cannot cancel reads already in flight. Top-N visit ordering uses bounds already in memory without waiting for more footers. If any static `WHERE` condition can fail, Top-N ranks surviving rows locally without publishing a cutoff, because skipping a losing file could hide an error. On grouped aggregates, runtime filters apply only to direct grouping keys, since dropping rows inside a surviving group would corrupt `COUNT` or `SUM`.
+We never need a finished sum to set a cutoff. One row is enough to prove that a group exists.
+
+Rows equal to the cutoff must still be read. Another row for a customer at the cutoff can't change which customers win, but it does change that customer's total. If we skipped it, the query would return the right customers with the wrong sums.
+
+A worker may fail to report a key, and the cutoff is then looser than it could be, never wrong. Workers skip a batch when the shared set is busy, and report only part of it when its strings would take too much space.
+
+Promising-first visits reorder the scan, so we decline a grouped cutoff for order-dependent aggregates. We also decline a leading floating-point key, where grouping and sorting may disagree about which values are equal.
+
+## Limits
+
+A late filter drops queued ranges and skips empty pages, while in-flight reads finish unless the host cancels them.
+
+Top-N visit ordering uses only bounds already in memory. We never wait for unread footers to pick a better order, so files without prior bounds open in file order.
+
+If any static `WHERE` condition can fail, plain Top-N ranks surviving rows locally without a cutoff, since skipping a losing file could hide an error. Grouped Top-N withholds its cutoff whenever a filter or aggregate input can fail.
 
 Source: [`condition.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition.rs), [`advice.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/advice.rs), [`order.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/order.rs), [`topn.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/topn.rs).
