@@ -666,3 +666,46 @@ fn recurring_counts_match_rows_in_first_occurrence_order() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn unsorted_short_runs_pay_below_half_adjacent_matches() -> VortexResult<()> {
+    // Two pairs and a singleton per five rows. The full sample observes
+    // 100 adjacent matches, with no recurrence across the 150 runs.
+    let rows = (0..150i32)
+        .flat_map(|i| std::iter::repeat_n((i * 7) % 151, if i % 3 == 2 { 1 } else { 2 }))
+        .collect::<Vec<_>>();
+    let key = PrimitiveArray::from_iter(rows.iter().copied()).into_array();
+    let batch = StructArray::from_fields(&[("k", key.clone())])?.into_array();
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let counts = [AggRequest::row_count()];
+    for aggs in [&counts[..0], &counts[..]] {
+        assert!(matches!(shape(1, 1, aggs, |_| 0), Shape::Singles));
+        assert!(matches!(
+            shape(rows.len(), 1, aggs, |i| rows[i]),
+            Shape::Runs
+        ));
+        let out = adaptive::runs(
+            &batch,
+            &mut [key.clone()],
+            aggs,
+            &mut GroupScratch::default(),
+            &mut ctx,
+        )?
+        .unwrap()
+        .execute::<StructArray>(&mut ctx)?;
+        assert_eq!(out.len(), 150);
+        for (i, run) in rows.chunk_by(|a, b| a == b).enumerate() {
+            assert_eq!(
+                out.unmasked_field(0).execute_scalar(i, &mut ctx)?,
+                Scalar::from(run[0])
+            );
+            if !aggs.is_empty() {
+                assert_eq!(
+                    out.unmasked_field(1).execute_scalar(i, &mut ctx)?,
+                    Scalar::from(run.len() as u64)
+                );
+            }
+        }
+    }
+    Ok(())
+}
