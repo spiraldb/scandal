@@ -204,7 +204,7 @@ impl File {
                 if let Some(groups) = &program.query.groups {
                     groups.observe(&array, &mut ctx)?;
                 }
-                if let Some(filter) = filter {
+                if let Some((_, filter)) = bins {
                     assembled = filter.rows;
                 }
                 d.grouping.observe_morsel(assembled, array.len() as u64);
