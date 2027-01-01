@@ -709,3 +709,80 @@ fn unsorted_short_runs_pay_below_half_adjacent_matches() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn scattered_pair_prefix_keeps_the_full_sample_decision() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    for recurring in [false, true] {
+        let rows = (0..4096i64)
+            .map(|i| {
+                let id = if i <= 256 { i } else { 257 + i / 8 };
+                if recurring {
+                    (id % 3, id % 2)
+                } else {
+                    (-id, id % 7)
+                }
+            })
+            .collect::<Vec<_>>();
+        let a = PrimitiveArray::from_iter(rows.iter().map(|r| r.0)).into_array();
+        let b = PrimitiveArray::from_iter(rows.iter().map(|r| r.1)).into_array();
+        let batch = StructArray::from_fields(&[("a", a), ("b", b)])?.into_array();
+        let keys = ["a", "b"].map(|name| get_item(name, root()).bind(batch.dtype()).unwrap());
+        let out = eval_grouped_partials(
+            &batch,
+            &keys,
+            &[AggRequest::row_count()],
+            &mut GroupScratch::default(),
+            &mut ctx,
+        )?
+        .execute::<StructArray>(&mut ctx)?;
+        let mut expected = std::collections::BTreeMap::new();
+        for pair in rows {
+            *expected.entry(pair).or_insert(0u64) += 1;
+        }
+        assert_eq!(out.len(), expected.len());
+        for i in 0..out.len() {
+            let mut value = |j| out.unmasked_field(j).execute_scalar(i, &mut ctx);
+            let pair = (
+                value(0)?.as_primitive().as_::<i64>().unwrap(),
+                value(1)?.as_primitive().as_::<i64>().unwrap(),
+            );
+            assert_eq!(value(2)?, Scalar::from(expected.remove(&pair).unwrap()));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sparse_dictionary_indexes_recurring_short_runs() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let rows = (0..4096u32)
+        .map(|i| (i * 3 / 5 % 3) * 2000)
+        .collect::<Vec<_>>();
+    let codes = PrimitiveArray::from_iter(rows.iter().copied());
+    let values = VarBinViewArray::from_iter_str((0..4096).map(|i| format!("label {i}")));
+    let key = DictArray::try_new(codes.into_array(), values.into_array())?.into_array();
+    let batch = StructArray::from_fields(&[("k", key)])?.into_array();
+    let expr = get_item("k", root()).bind(batch.dtype())?;
+    let out = eval_grouped_partials(
+        &batch,
+        &[expr],
+        &[AggRequest::row_count()],
+        &mut GroupScratch::default(),
+        &mut ctx,
+    )?
+    .execute::<StructArray>(&mut ctx)?;
+    assert_eq!(out.len(), 3);
+    for (i, code) in [0, 2000, 4000].into_iter().enumerate() {
+        let count = rows.iter().filter(|&&r| r == code).count() as u64;
+        assert_eq!(
+            out.unmasked_field(0).execute_scalar(i, &mut ctx)?,
+            Scalar::from(["label 0", "label 2000", "label 4000"][i])
+        );
+        assert_eq!(
+            out.unmasked_field(1).execute_scalar(i, &mut ctx)?,
+            Scalar::from(count)
+        );
+    }
+    Ok(())
+}
