@@ -358,7 +358,10 @@ static int64_t load_plan(local *h, bool schema) {
         h->plan = scandal_load_finish(h->load, &h->error);
         h->load = NULL;
         if (!h->plan) return -1;
-        if (schema) return 0;
+        if (schema) {
+            h->whole = scandal_plan_count(h->plan).physical;
+            return 0;
+        }
         if (h->offer && !h->place_slot && ibq_can_sum(h->builder, h->plan, h->rows_only) &&
             (h->whole = scandal_plan_count(h->plan).physical)) return -3;
         return start(h) ? -1 : -2;
