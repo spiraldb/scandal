@@ -10,9 +10,6 @@ use scandal::plan::SumWidth;
 use tracing::debug;
 use vortex::aggregate_fn::AggregateFnVTableExt;
 use vortex::aggregate_fn::NumericalAggregateOpts;
-use vortex::aggregate_fn::combined::PairOptions;
-use vortex::aggregate_fn::fns::count::Count;
-use vortex::aggregate_fn::fns::mean::Mean;
 use vortex::dtype::DType;
 use vortex::dtype::PType;
 use vortex::error::VortexResult;
@@ -146,18 +143,17 @@ impl GroupedMeasure {
             return Ok(AggRequest::row_count());
         };
         let bound = optimize_and_bind(expr.clone(), scope)?;
-        let opts = if bound.dtype().is_float() {
-            NumericalAggregateOpts::include_nans()
-        } else {
-            NumericalAggregateOpts::default()
-        };
         let func = match self {
             Self::CountStar => unreachable!(),
-            Self::Count(_) => Count.bind(opts),
-            Self::Min(_) => PushedAggregate::Min.to_vortex_fn(bound.dtype()),
-            Self::Max(_) => PushedAggregate::Max.to_vortex_fn(bound.dtype()),
-            Self::Sum(_) | Self::DecimalSum(_) => NullableSum.bind(opts),
-            Self::Mean(_) => Mean::combined().bind(PairOptions(opts, opts)),
+            Self::Count(_) => return Ok(PushedAggregate::Count.bind(bound)),
+            Self::Min(_) => return Ok(PushedAggregate::Min.bind(bound)),
+            Self::Max(_) => return Ok(PushedAggregate::Max.bind(bound)),
+            Self::Mean(_) => return Ok(PushedAggregate::Mean.bind(bound)),
+            Self::Sum(_) | Self::DecimalSum(_) => NullableSum.bind(if bound.dtype().is_float() {
+                NumericalAggregateOpts::include_nans()
+            } else {
+                NumericalAggregateOpts::default()
+            }),
             Self::WideSum(_) => IntegerSum.bind(SumWidth::Wide),
         };
         Ok(AggRequest::expr(bound, func).with_float_reassociation())

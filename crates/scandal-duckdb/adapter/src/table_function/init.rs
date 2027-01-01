@@ -65,8 +65,6 @@ use super::ColumnAggregate;
 #[cfg(feature = "_extension")]
 use super::GlobalState;
 use super::UnnestPushdown;
-#[cfg(feature = "_extension")]
-use super::aggregate::aggregate_input_dtype;
 use super::optimize_and_bind;
 
 #[cfg(feature = "_extension")]
@@ -167,8 +165,7 @@ pub(super) fn bind_aggregates(bind_data: &BindState) -> VortexResult<Emit> {
                 let column: usize = projection_id.as_();
                 let field = &bind_data.columns[column];
                 let bound = optimize_and_bind(field.expression(), &bind_data.dtype)?;
-                let func = aggregate.to_vortex_fn(bound.dtype());
-                agg_reqs.push(AggRequest::expr(bound, func).with_float_reassociation());
+                agg_reqs.push(aggregate.bind(bound));
             }
         }
     }
@@ -419,9 +416,9 @@ pub fn build_partials(
         let next = seen.len();
         let field_pos = *seen.entry(*projection_id).or_insert(next);
         let column: usize = projection_id.as_();
-        let dtype = aggregate_input_dtype(&fields[column], scope)?;
-        let func = aggregate.to_vortex_fn(&dtype);
-        partials.push((field_pos, func.accumulator(&dtype)?));
+        let input = optimize_and_bind(fields[column].expression(), scope)?;
+        let request = aggregate.bind(input);
+        partials.push((field_pos, request.func().accumulator(&request.input_dtype())?));
     }
     Ok(partials)
 }

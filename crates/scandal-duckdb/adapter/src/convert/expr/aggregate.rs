@@ -6,14 +6,13 @@ use std::fmt::Formatter;
 use std::fmt::Result;
 use std::str::FromStr;
 
+use scandal::plan::AggRequest;
 use scandal::plan::NullableSum;
 use scandal::plan::SumWidth;
 use scandal::plan::{CanonicalFloatExtremum, IntegerSum, TotalOrderFloatOpts};
-use vortex::aggregate_fn::AggregateFnRef;
 use vortex::aggregate_fn::AggregateFnVTableExt;
 use vortex::aggregate_fn::EmptyOptions as AggregateEmptyOptions;
 use vortex::aggregate_fn::NumericalAggregateOpts;
-use vortex::aggregate_fn::combined::Combined;
 use vortex::aggregate_fn::combined::PairOptions;
 use vortex::aggregate_fn::fns::count::Count;
 use vortex::aggregate_fn::fns::first::First;
@@ -25,6 +24,7 @@ use vortex::dtype::DType;
 use vortex::error::VortexError;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
+use vortex::expr::BoundExpression;
 
 use crate::convert::integer_mean::IntegerMean;
 use crate::duckdb::ExpressionClass;
@@ -72,13 +72,14 @@ impl FromStr for PushedAggregate {
 }
 
 impl PushedAggregate {
-    pub fn to_vortex_fn(self, dtype: &DType) -> AggregateFnRef {
+    pub fn bind(self, input: BoundExpression) -> AggRequest {
+        let dtype = input.dtype();
         let opts = if dtype.is_float() {
             NumericalAggregateOpts::include_nans()
         } else {
             NumericalAggregateOpts::default()
         };
-        match self {
+        let func = match self {
             Self::Min | Self::Max if dtype.is_float() => {
                 CanonicalFloatExtremum.bind(TotalOrderFloatOpts {
                     is_max: self == Self::Max,
@@ -91,12 +92,13 @@ impl PushedAggregate {
             Self::Sum if dtype.is_decimal() => NullableSum.bind(opts),
             Self::Sum => SumV2.bind(opts),
             Self::Mean if dtype.is_signed_int() => {
-                Combined(IntegerMean).bind(PairOptions(SumWidth::Wide, opts))
+                return AggRequest::combined(input, IntegerMean, PairOptions(SumWidth::Wide, opts));
             }
             Self::Mean => Mean::combined().bind(PairOptions(opts, opts)),
             Self::AnyValue => First.bind(AggregateEmptyOptions),
             Self::Count => Count.bind(opts),
-        }
+        };
+        AggRequest::expr(input, func).with_float_reassociation()
     }
 }
 

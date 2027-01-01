@@ -8,10 +8,8 @@ use scandal::plan::IntegerSum;
 use scandal::plan::SumWidth;
 use vortex::aggregate_fn::AggregateArgs;
 use vortex::aggregate_fn::AggregateFnId;
-use vortex::aggregate_fn::NumericalAggregateOpts;
 use vortex::aggregate_fn::combined::BinaryCombined;
 use vortex::aggregate_fn::combined::CombinedOptions;
-use vortex::aggregate_fn::combined::PairOptions;
 use vortex::aggregate_fn::fns::count::Count;
 use vortex::array::ArrayRef;
 use vortex::dtype::DType;
@@ -21,7 +19,6 @@ use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_err;
 use vortex::scalar::Scalar;
-use vortex::session::VortexSession;
 use vortex::session::registry::CachedId;
 
 use crate::cpp;
@@ -36,27 +33,6 @@ impl BinaryCombined for IntegerMean {
     fn id(&self) -> AggregateFnId {
         static ID: CachedId = CachedId::new("scandal.duckdb.integer_mean");
         *ID
-    }
-
-    fn serialize(&self, options: &CombinedOptions<Self>) -> VortexResult<Option<Vec<u8>>> {
-        Ok(
-            (*options == PairOptions(SumWidth::Wide, NumericalAggregateOpts::default()))
-                .then(Vec::new),
-        )
-    }
-
-    fn deserialize(
-        &self,
-        metadata: &[u8],
-        _: &VortexSession,
-    ) -> VortexResult<CombinedOptions<Self>> {
-        if !metadata.is_empty() {
-            vortex_bail!("unexpected integer mean options");
-        }
-        Ok(PairOptions(
-            SumWidth::Wide,
-            NumericalAggregateOpts::default(),
-        ))
     }
 
     fn left(&self) -> IntegerSum {
