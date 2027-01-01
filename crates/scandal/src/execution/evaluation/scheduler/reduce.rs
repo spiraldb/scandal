@@ -132,7 +132,7 @@ impl File {
         match out {
             Output::Aggregate { keys, requests, .. } if keys.is_empty() => {
                 let mut accumulate = |acc: &mut AccumulatorSet| -> VortexResult<()> {
-                    if let Some(filter) = self.strip(index).bins.get() {
+                    if let Some((_, filter)) = self.strip(index).bins.get() {
                         debug_assert!(spans.is_empty());
                         assembled = filter.rows;
                         acc.add_row_count(filter.rows)?;
@@ -159,18 +159,23 @@ impl File {
             }
             Output::Aggregate { keys, requests, .. } => {
                 let started = now();
-                let filter = self.strip(index).bins.get();
+                let bins = self.strip(index).bins.get();
                 let array = if let Some(counts) = histogram
                     && let Some(partial) = crate::kernel::group_by::count_partial(
-                        &batch, &keys[0], requests, &counts, filter, &mut ctx,
+                        &batch,
+                        &keys[0],
+                        requests,
+                        &counts,
+                        bins.map(|(_, filter)| filter),
+                        &mut ctx,
                     )? {
                     partial
                 } else {
                     // If evaluating the key changed its encoding, the batch
                     // still contains the original rows. Apply the exact test.
                     let selected;
-                    let batch = if filter.is_some() {
-                        let test = program.query.conditions.get(ConditionId(0));
+                    let batch = if let Some((id, _)) = bins {
+                        let test = program.query.conditions.get(*id);
                         let mask = test.filter(&batch, &mut ctx)?;
                         Event::values_tested.add(batch.len() as u64);
                         selected = batch.filter(mask)?;
