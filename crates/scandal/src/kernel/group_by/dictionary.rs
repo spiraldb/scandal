@@ -358,6 +358,7 @@ pub(crate) fn count_partial(
         && filter.is_none_or(|f| f.entries.all_true())
         && !counts[..entries].contains(&0);
     let mut shared = dense;
+    let need_counts = !requests.is_empty();
     let (keys, counts) = if dense {
         let mut keys = dict.values().clone();
         if keys.dtype() != key.dtype() {
@@ -366,8 +367,10 @@ pub(crate) fn count_partial(
                 .execute::<VarBinViewArray>(ctx)?
                 .into_array();
         }
-        let counts = PrimitiveArray::new(counts.slice(0..entries), Validity::NonNullable);
-        (keys, counts.into_array())
+        let counts = need_counts.then(|| {
+            PrimitiveArray::new(counts.slice(0..entries), Validity::NonNullable).into_array()
+        });
+        (keys, counts)
     } else {
         // Omitting inline values releases no payload. Gather only the views
         // when every out-of-line string still belongs to the result.
@@ -412,18 +415,22 @@ pub(crate) fn count_partial(
         } else {
             materialize_dict_hit_keys(dict.values(), &hits, saw_null, key.dtype(), ctx.allocator())?
         };
-        let counts = output::primitive(
-            ctx.allocator(),
-            hits.iter()
-                .map(|&i| counts[i as usize])
-                .chain(saw_null.then_some(counts[entries])),
-        )
-        .into_array();
+        let counts = need_counts.then(|| {
+            output::primitive(
+                ctx.allocator(),
+                hits.iter()
+                    .map(|&i| counts[i as usize])
+                    .chain(saw_null.then_some(counts[entries])),
+            )
+            .into_array()
+        });
         (keys, counts)
     };
     let n = keys.len();
     let mut fields = vec![keys];
-    fields.resize(requests.len() + 1, counts);
+    if let Some(counts) = counts {
+        fields.resize(requests.len() + 1, counts);
+    }
     let out = StructArray::try_new(
         group_by_field_names(1, requests.len()),
         fields,

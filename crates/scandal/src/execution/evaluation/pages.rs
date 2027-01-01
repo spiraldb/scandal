@@ -741,7 +741,7 @@ impl Program {
         if self.query.rows.is_some()
             || self.limit != u64::MAX
             || self.query.top.is_some()
-            || requests.is_empty()
+            || (keys.is_empty() && requests.is_empty())
             || !requests.iter().all(AggRequest::is_row_count)
         {
             return None;
