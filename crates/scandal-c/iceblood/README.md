@@ -16,7 +16,7 @@ The matcher projects integer and Boolean results over flat columns. It handles c
 
 Iceblood accepts ungrouped totals for row counts, column counts and signed integer sums, minima and maxima when ScanDAL enforces every filter exactly. For `SELECT SUM("SearchEngineID") FROM hits WHERE "SearchPhrase" <> ''`, ScanDAL filters the phrases without exporting them. Each scan contributes its qualifying row count and a non-NULL count for each measure. A sum with no non-NULL inputs remains NULL. Computed inputs such as `SUM(STRLEN(s))` can also supply totals. Shared scans, joins, residual checks, per-row validation, scan limits, row selections and deletes rule out this path.
 
-For eligible totals over two or more simulated S3 files, one worker submits the full listing to ScanDAL. The adapter opens every occurrence eagerly, including duplicates, and resolves all file plans before scanning their union. The host’s connection limit bounds concurrent requests. A malformed file fails the listing. Local files, mixed storage, grouped queries, ordered delivery and requests for file positions or row subsets use separate file scans.
+For a multi-file relation on local disk or simulated S3, one worker submits the full listing to ScanDAL. The adapter opens every occurrence, including duplicates, and resolves the file plans before scanning their union. The host’s connection limit bounds concurrent requests. A malformed file fails the listing.
 
 Each simulated S3 open requests the suffix length chosen by ScanDAL. The adapter requires HTTP 206, obtains the object size from `Content-Range`, checks the exact range and body length, and supplies the bytes to ScanDAL. This also handles objects shorter than the requested suffix. An unknown total size fails the open. No HEAD request is needed.
 
@@ -26,7 +26,7 @@ ScanDAL applies `WHERE k <> 0` before grouping by integer `k`. Iceblood uses the
 
 For a single text key, Iceblood can also use partial key counts when it needs only the keys. In a direct `COUNT(DISTINCT s)` with no grouping keys or remaining pipeline steps, Iceblood ignores the weights and merges keys across batches and files. NULL contributes nothing and the empty string counts once. Adding `WHERE s <> ''` excludes both before ScanDAL emits keys.
 
-When the sink confirms that dropping identical input rows preserves the result, Iceblood can request partial DISTINCT over the complete tuple of projected values. For `SELECT RegionID, COUNT(DISTINCT UserID) FROM hits GROUP BY RegionID`, ScanDAL emits pairs of region and user IDs without weights. A pair can recur across batches or files. Iceblood finishes the grouping and counts each non-NULL user once per region, retaining regions with only NULL users. With `SCANDAL_TRACE=1`, `distinct_rows` reports the number of partial tuples emitted by each completed file scan.
+When the sink confirms that dropping identical input rows preserves the result, Iceblood can request partial DISTINCT over the complete tuple of projected values. For `SELECT RegionID, COUNT(DISTINCT UserID) FROM hits GROUP BY RegionID`, ScanDAL emits pairs of region and user IDs without weights. A pair can recur across batches or files. Iceblood finishes the grouping and counts each non-NULL user once per region, retaining regions with only NULL users. With `SCANDAL_TRACE=1`, `distinct_rows` reports the number of partial tuples emitted by each completed scan.
 
 Shared sinks, position requests, scan ordering, limits and row subsets rule out partial DISTINCT. Adding `COUNT(*)` also requires preserving multiplicity. When no aggregate delivery applies, ScanDAL emits ordinary rows.
 
@@ -58,7 +58,7 @@ C0 and C6 use `read_scandal` and require scan statistics for every file. Native 
 
 The C integration test uses three distinct search phrases from a full scan. It projects the zero-based file row with `ibsc_place` between two physical columns and checks sparse reads against the original user IDs. Repeated `ibsc_member` calls on the phrase column form an exact IN list. An empty `ibsc_only` selection returns no rows.
 
-For C23 the check counts each file once and includes both passes in the work totals. The second pass must fetch exactly ten winning rows across all files. The original unordered C17 runs separately from the ordered benchmark. Any ten distinct groups qualify, and native Iceblood recounts all phrases for the selected users across the input to verify each group's full count.
+For C23 the check requires one execution over the full input and an ascending Top-N request for ten rows. ScanDAL evaluates the literal substring predicate. Iceblood uses source position to break ties on event time. The original unordered C17 runs separately from the ordered benchmark. Any ten distinct groups qualify, and native Iceblood recounts all phrases for the selected users across the input to verify each group's full count.
 
 ## ClickBench
 
@@ -70,6 +70,14 @@ Use Python 3.11 or newer. Set `HITS` to the full partitioned dataset. Alongside 
 mirror="$HITS/iceblood-mirror"
 mkdir -p "$mirror/bench"
 cp -al "$HITS/parquet" "$HITS/vortex-file-compressed" "$mirror/bench/"
+python3 -B "$adapter/check_clickbench.py" "$IB_WORK/iceblood-scandal" --data "$HITS" --mirror "$mirror"
+```
+
+The validator compares ordered CSV records with native answers in `benchmarks/iceblood.json`. It checks all 43 queries on Parquet and compressed Vortex, locally and on simulated S3. Each process must emit exactly one `scandal scan start objects=100` line with `SCANDAL_TRACE=1`. Use `--storage local` or `--storage s3` and `--arm parquet` or `--arm vortex` to run subsets independently. Add `--queries C23 C24` to retry selected queries.
+
+Run timings separately with tracing disabled.
+
+```sh
 results=/tmp/iceblood-clickbench
 python3 -B "$adapter/clickbench.py" "$IB_NATIVE" "$IB_WORK/iceblood-scandal" "$results" \
     --data "$HITS" --mirror "$mirror" --workers 8 --storage both
