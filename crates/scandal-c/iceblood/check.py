@@ -175,6 +175,22 @@ def check_distinct_text(directory):
         raise AssertionError(f"expected one non-null histogram key: {actual!r}, {counts}")
 
 
+def check_integer_groups(directory):
+    path = pathlib.Path(directory) / "integer_groups.parquet"
+    rows = "(-3), (-3), (0), (4), (4), (4), (NULL), (NULL)"
+    query(args.native, f"COPY (SELECT * FROM (VALUES {rows}) t(k)) TO '{path}' (FORMAT PARQUET)")
+    for aggregates, predicate, weight in [
+        ("COUNT(*), COUNT(k), SUM(k)", "", 8),
+        ("COUNT(*)", "WHERE k <> 0", 5),
+        ("COUNT(*), COUNT(DISTINCT k)", "", 0),
+    ]:
+        sql = f'SELECT k, {aggregates} FROM "{path}" {predicate} GROUP BY k ORDER BY k'
+        expected = query(args.native, sql)
+        actual, counts = query(args.patched, sql, sql, expected_files=[path.name])
+        if actual != expected or counts["weighted_rows"] != weight:
+            raise AssertionError(f"{sql}: {actual!r} != {expected!r}, {counts}")
+
+
 def check_distinct_tuples(directory):
     # The same user occurs in two groups. NULL must survive as a key even
     # in a group where COUNT(DISTINCT uid) has no non-null input.
@@ -312,6 +328,7 @@ def check_filtered_files(directory):
 
 with tempfile.TemporaryDirectory() as directory:
     check_distinct_text(directory)
+    check_integer_groups(directory)
     check_distinct_tuples(directory)
     check_expressions(directory)
     check_scalar_subqueries(directory)
