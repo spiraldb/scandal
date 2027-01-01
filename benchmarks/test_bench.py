@@ -165,7 +165,6 @@ def _sample_payload(*, include_delta: bool = False, include_polars: bool = False
             "revision": "abcdef123456",
             "hardware": "Test Xeon, local NVMe",
             "workers": 8,
-            "notes": ["Synthetic test data only.", "Simulated S3 note from run.notes."],
         },
         "not_applicable": [
             {
@@ -315,7 +314,7 @@ class RenderingAndStaleCheck(unittest.TestCase):
             index = out / "reference/benchmarks.md"
             suites = index.with_suffix("")
             tpch = suites / "tpch-sf10.md"
-            self.assertIn("Simulated S3 note from run.notes.", rendered[index])
+            self.assertIn("Test Xeon, local NVMe", rendered[index])
             self.assertIn("| TPC-H SF10 | 1 | 1 | 1 |", rendered[index])
             self.assertIn("| Q18 | 0.80× | Join-heavy query with extra decode overhead |", rendered[index])
             self.assertIn("| Q18 | 200.0 | 250.0 | 0.80× | 1,400 | 1,600 | 0.88× |", rendered[tpch])
@@ -359,14 +358,14 @@ class RenderingAndStaleCheck(unittest.TestCase):
         for source in suites | {index}:
             targets = set()
             for href in re.findall(r"\]\(([^)]+)\)", files[source]):
-                url = urlsplit(href)
-                if not url.scheme:
-                    self.assertFalse(url.fragment, href)
+                url = urlsplit(href.split()[0])
+                if not url.scheme and url.path:
                     targets.add((source.parent / url.path).resolve())
-            self.assertEqual(targets, suites if source == index else {index})
-        slow = files[index].split("## Ten lowest")[1].split("## Method")[0]
+            self.assertLessEqual(suites if source == index else {index}, targets)
+            self.assertTrue(all(target.is_file() for target in targets), targets)
+        slow = files[index].split("## Where ScanDAL loses")[1].split("## Query counts")[0]
         self.assertEqual(slow.count("× |"), 10)
-        self.assertEqual(slow.count("join order"), 4)
+        self.assertEqual(slow.count("worse join order"), 4)
         self.assertRegex(slow, r"\| DuckDB \| Vortex \| Q72 \| [0-9.]+× \| — \|")
 
     def test_cli_render_check_and_validate(self) -> None:

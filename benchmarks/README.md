@@ -1,7 +1,7 @@
 # Reproduce a comparison
 
 Run from the repository root on Linux with Python 3.11 or newer. The runner uses
-only the standard library. Build with the [repository prerequisites](../README.md#prerequisites),
+only the standard library. Build with the [repository prerequisites](../docs/reference/contributing.md#clone-build-and-test),
 including Git, a C++20 compiler, libclang, CMake, Ninja and protoc.
 
 ```sh
@@ -224,13 +224,13 @@ retried on resume. Mismatches stop publication and remain visible on resume.
 run and measures only ScanDAL, still comparing the answers. The baselines stay
 valid until their version, the data or the machine changes. Measure one suite
 with both sides again to see how far the machine has drifted, and name the date
-of the baselines in the run notes.
+of the baselines in [summary.md](summary.md).
 
 `--records FILE` writes a standalone results document, replacing FILE.
 It also works on a completed log without rerunning queries. Vortex prints
 both comparisons and exports V2 because the site accepts one baseline per
-query. Copy verified records into [results.json](results.json) and fill in
-run details. Publish only SF10 TPC suites and the full 100M ClickBench set,
+query. Copy verified records into [results.json](results.json), fill in the
+run details, and update the method text in [summary.md](summary.md). Publish only SF10 TPC suites and the full 100M ClickBench set,
 with several files per large table. The runner trusts the input scale.
 
 Each record names `suite`, `host`, `format`, `query`, `baseline_wall_ms`,

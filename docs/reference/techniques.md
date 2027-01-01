@@ -1,104 +1,91 @@
 # Techniques
 
-ScanDAL shares these optimizations across formats and query engines (hosts); which ones run depends on the format and host.
+Most techniques below are shared across formats and [hosts](glossary.md#host "The program that ScanDAL runs inside: a query engine such as DuckDB, or an application such as a training loop."), while a few belong to a single decoder or storage adapter. Each technique name links to its explanation or source, and [Supported engines and formats](../support.md) lists availability by format and host.
 
 ## Avoiding reads
 
-| Technique | What it does | When it doesn't help | Where |
-| --- | --- | --- | --- |
-| Projection pushdown | Attaches only referenced columns so unused columns need no separate reads. | Queries reading every column. | [Plans](../internals/plans.md) |
-| Zone-map pruning | Checks comparisons, null tests, and string prefixes against stats to skip excluded ranges and drop proved conditions. | Overlapping bounds or fallible filters. | [Evidence](../internals/evidence.md), [`prefix.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition/prefix.rs) |
-| Dictionary pruning | Tests infallible filters on dictionary values to drop empty row groups or skip all-matching code pages. | Mixed matches or multi-column filters. | [Evidence](../internals/evidence.md) |
-| Bloom-filter pruning | Probes column Bloom filters on equality, `IN`, and same-column `OR` literals when savings beat probe cost. | Ranges or high match rates. | [Evidence](../internals/evidence.md) |
-| Sidecar index pruning | Uses snapshot-verified bitmap indexes to exclude non-matches and skip testing the indexed condition on exact hits. | Unversioned, evolved, or lossy high-hit indexes. | [Evidence](../internals/evidence.md) |
-| Separate validity reads | Reads only the separate null flags for null tests and scalar `COUNT(col)` on non-floats. | Interleaved nulls or value reads. | [Plans](../internals/plans.md) |
-| Zero-delete short-circuit | Skips reading deletion vectors when file or group statistics report zero deletes. | Active deletes or missing counts. | [Evidence](../internals/evidence.md) |
-| Cost-based refinement | Fetches a finer layout (such as Parquet's offset index) when the index plus selected pages beats the whole chunk. | Unfiltered or scattered scans. | [Cost](../internals/cost.md) |
-| Cost-based filter order | Orders `AND` conditions by how cheaply they eliminate whole ranges and individual rows, keeping fallible filters behind their guards. | Single conditions or correlated columns. | [Cost](../internals/cost.md) |
-| Prefix `LIMIT` cutoff | Counts surviving rows in file order, dropping trailing row ranges and files once `LIMIT n` is filled. | Late matches. | [Overview](../internals/overview.md) |
-| List offset pruning | Reads parent list offsets to prune element pages, and skips later pages for lists already matched in a non-null, single-column `list_contains` projection. | Full-list projections or late matches. | [Lists and UNNEST](../internals/lists.md) |
+| Technique | What ScanDAL does |
+| --- | --- |
+| [Projection pushdown](../internals/plans.md) | Requests only the fields the query references instead of reading every column in the plan. |
+| [Zone maps](../internals/evidence.md) | Uses column statistics to skip excluded ranges and drop conditions already proved for a range. |
+| [Dictionary pruning](../internals/encoded.md) | Tests single-column filters that cannot fail against dictionary entries to skip code pages with no matches. |
+| [Bloom filters](../internals/evidence.md) | Probes column Bloom filters on literal lookups when expected savings beat their cost. |
+| [Secondary bitmap indexes](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/index.rs) | Within its coverage, a format-supplied index rules out noncandidates and can prove exact matches. |
+| [Separate validity bitmaps](../internals/plans.md) | Reads only separate null flags when nothing else needs the values, such as for a single scalar `COUNT(col)` on a non-float column. |
+| [Page indexes](../internals/plans.md) | Treats a page index as an optional [refinement](glossary.md#refinement "A finer layout of rows that a plan already describes, such as the pages listed in a Parquet offset index."), fetching it only when finer reads are expected to save time. |
+| [Predicate ordering](../internals/cost.md) | Orders `AND` conditions per [stretch](glossary.md#stretch "A range of rows in a file that is filtered together.") by the work each is expected to eliminate per unit of cost, keeping fallible conditions behind their guards. |
+| [`LIMIT` pushdown](../internals/workers.md) | Stops opening stretches and withdraws queued reads once enough surviving rows are found. |
+| [List predicate pushdown](../internals/lists.md) | Filters list elements in element space so non-matching element pages and dropped parent pages stay unread. |
 
 ## Scheduling reads
 
-| Technique | What it does | When it doesn't help | Where |
-| --- | --- | --- | --- |
-| Pull-based late binding | Forms reads when the host asks for the next read, dropping byte ranges cleared by filters or `LIMIT`. | Reads already in flight. | [I/O](../internals/io.md) |
-| Online storage speed estimation | Fits storage latency, throughput, and concurrency from completed read timestamps, weighting recent reads more heavily. | Mixed tiers or one-read scans. | [I/O](../internals/io.md) |
-| Adaptive coalescing | Merges nearby byte ranges of one file version into one read, discounting round-trip savings for concurrency and gap bytes. | High concurrency or wider gaps. | [I/O](../internals/io.md) |
-| Speculative column prefetch | Queues output columns alongside filters when the expected wait saved outweighs the transfer wasted on pages with no matches. | Local disks or wide columns. | [I/O](../internals/io.md) |
-| Adaptive read-ahead | For filters or `LIMIT`, doubles the window as ranges reach output or contribute Top-N candidates and cuts it on waste, down to one range per worker. | Memory-limited or single-range scans. | [I/O](../internals/io.md) |
-| Single-trip suffix opens | Reads the last 65,535 bytes (or small files whole) for length, version, and trailer. | Large footers or a `HEAD` request to check for reuse. | [I/O](../internals/io.md) |
-| Live-buffer reuse | Slices byte ranges still in memory from recent reads (including coalesced gaps) before issuing reads. | Buffers already freed. | [Memory](../internals/memory.md) |
-| Page-cache fast path | Tries Linux `preadv2` (`RWF_NOWAIT`) before dispatching local reads to blocking threads. | Cold disk or object storage. | [I/O](../internals/io.md) |
-| Multi-batch [`Gather`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/gather/mod.rs) | Batches row-position lookups (`Gather`) together to share page reads and decodes. | Small windows over many pages. | [Random access](../internals/positions.md) |
+| Technique | What ScanDAL does |
+| --- | --- |
+| [Late read binding](../internals/overview.md) | Forms each read only when the host can start one, dropping ranges eliminated by filters or `LIMIT` beforehand. |
+| [Online storage modeling](../internals/io.md) | Estimates storage latency, throughput and useful concurrency online from completed reads. |
+| [Read coalescing](../internals/io.md) | Merges nearby byte ranges of a file when bridging the gap costs less than another round trip. |
+| [Speculative prefetching](../internals/io.md) | Fetches output columns alongside filter columns when the expected wait saved outweighs transfer wasted on empty stretches. |
+| [Adaptive read-ahead](../internals/io.md) | Adjusts read-ahead under `LIMIT` or runtime filters, growing on useful output and shrinking on wasted stretches. |
+| [Object-store suffix reads](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-store/src/lib.rs) | On a cold open, fetches a file's tail to discover its revision and trailer together, issuing another read if the footer is larger. |
+| [Batched random access](../internals/positions.md) | Groups lookahead batches of row positions to share page reads and decodes before returning each batch in request order. |
 
 ## Avoiding decoding
 
-| Technique | What it does | When it doesn't help | Where |
-| --- | --- | --- | --- |
-| Misaligned late materialization | Decodes misaligned output pages once across overlapping filtered ranges and reuses filter pages. | Unfiltered or aligned scans. | [Decoding](../internals/decoding.md) |
-| Dictionary expression pushdown | Evaluates infallible filters and size-reducing expressions on dictionary entries once, reusing codes for output values. | Fewer survivors than entries. | [Staying encoded](../internals/encoded.md), [`dict_projection.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/kernel/dict_projection.rs) |
-| Bit-pack block skipping | Skips unselected Parquet dictionary blocks when fewer than one row per 32 codes is selected from the page start through the end of the slice. | Higher selectivity. | [Decoding](../internals/decoding.md) |
-| Cross-batch `Gather` page cache | Caches decoded pages across row-position (`Gather`) batches while later batches need them and memory permits. | Unshared pages or tight memory. | [Random access](../internals/positions.md) |
-| Shared aggregate expressions | Reuses shared batch aggregate inputs and conditional masks across measures. | Single or disjoint measures. | [`agg.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/kernel/agg.rs) |
-| Run-end `UNNEST` parents | Wraps parent columns emitted by `UNNEST` in run-end arrays instead of copying per element. | Single-element lists. | [Lists and UNNEST](../internals/lists.md) |
+| Technique | What ScanDAL does |
+| --- | --- |
+| [Late materialization](../internals/decoding.md) | Decodes each output-only page once for the surviving rows across all stretches that touch it, skipping empty pages. |
+| [Compressed execution](../internals/encoded.md) | Runs eligible filters, functions and aggregates on encoded columns such as dictionaries and runs, expanding only when plain values are needed. |
+| [Run-end `UNNEST` expansion](../internals/lists.md) | Stores each parent value once per list in `UNNEST` output as a run instead of copying it for every element. |
 
 ## Faster decoding
 
-| Technique | What it does | When it doesn't help | Where |
-| --- | --- | --- | --- |
-| Direct host-buffer decode | Writes selected row runs, dictionary lookups, and widened decimals directly into host-allocated buffers. | Incompatible host layouts. | [Decoding](../internals/decoding.md) |
-| Direct Zstd inflation | Inflates whole non-nullable Zstd `PLAIN` Parquet pages directly into 4- or 8-byte values or string-view buffers. | Filtered or nullable pages. | [Decoding](../internals/decoding.md) |
-| Adaptive dictionary filtering | Can compare codes directly for a single match or miss. Otherwise the ratio of codes to entries decides between a bitset and a byte table. Integer comparisons between columns look up values by code. | Non-dictionary or fallible filters. | [Staying encoded](../internals/encoded.md), [`dict_filter.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/kernel/dict_filter.rs) |
-| SIMD bit-pack unpacking | Unpacks Parquet dictionary codes with AVX2 (1–24 bits) or NEON (7–24 bits), tracking the maximum code. | Other widths. | [Decoding](../internals/decoding.md) |
-| Sorted key search | Gallops and binary-searches `IN` and `NOT IN` over sorted min/max bounds, runs, and value sequences. | Unsorted columns or tiny sets. | [`keys.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition/keys.rs) |
-| Inline ASCII prefix `IN` | Matches ASCII `SUBSTRING(col, 1, k) IN (...)` on 4-byte string-view prefixes. | Non-ASCII or `k > 4`. | [`utf8_prefix_in.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/expr/utf8_prefix_in.rs) |
-| Widened and fused sums | Sums `CAST(int AS f64)` directly in up to 16 interleaved lanes and fuses grouped arithmetic in 512-row blocks. | Checked-overflow fallbacks. | [`widen.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/kernel/agg/widen.rs), [`fused.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/kernel/group_by/fused.rs) |
+| Technique | What ScanDAL does |
+| --- | --- |
+| [Direct-to-buffer decoding](../internals/decoding.md) | Expands compatible non-null plain and dictionary pages straight into host-allocated output buffers in one pass. |
+| [Selective SIMD bit-pack unpacking](../internals/decoding.md) | Unpacks Parquet dictionary codes with SIMD, skipping untouched RLE runs and empty bit-packed blocks on sparse selections. |
 
 ## Dividing work
 
-| Technique | What it does | When it doesn't help | Where |
-| --- | --- | --- | --- |
-| Cost-based range splitting | Splits a range of rows across available workers when CPU savings exceed dispatch and handoff. | Small ranges or busy queues. | [Workers](../internals/workers.md) |
-| Sticky worker roles | Favors each worker's last role (feeding files/ranges vs draining CPU work) by read demand and drain times. | Single-worker scans. | [Workers](../internals/workers.md) |
-| Parallel ordered scans | Runs ordered projections in parallel, releasing batches in file order as earlier ranges finish. | Slow early row ranges. | [Workers](../internals/workers.md) |
+| Technique | What ScanDAL does |
+| --- | --- |
+| [Dynamic work splitting](../internals/workers.md) | Splits a stretch across workers before and after filtering only while the parallelism gained outweighs coordination cost. |
+| [Order-preserving parallel scans](../internals/workers.md) | Runs filtering, decoding and batch assembly in parallel while releasing batches in file order when ordered output is requested. |
 
 ## Aggregates
 
-| Technique | What it does | When it doesn't help | Where |
-| --- | --- | --- | --- |
-| Metadata-answered aggregates | Answers `COUNT`, `MIN`, `MAX`, and overflow-safe integer `SUM` from file stats when every row passes the filter. | Partial deletes for value aggregates, or float sums. | [Aggregates](../internals/aggregates.md) |
-| Cross-worker extremum pruning | Shares current scalar integer `MIN`/`MAX` across workers atomically so peers can skip reading that column in groups with worse bounds. | Filters, grouping, or `LIMIT`. | [Aggregates](../internals/aggregates.md) |
-| Conditional filter hoisting | Hoists the `OR` of infallible `FILTER`/`CASE` guards into `WHERE` when they cover every scalar measure. | Grouped aggregates, `ELSE 0`, or `LIMIT`. | [Aggregates](../internals/aggregates.md) |
-| Adaptive pre-aggregation | Drops batch grouping for single-row partials once workers have seen 16,384 rows and emitted over 75% as many partials. | High cardinality under 16,384 rows. | [Aggregates](../internals/aggregates.md) |
-| Specialized group-by kernels | Uses direct-indexed arrays (boolean, dense integer, dictionary, timestamp minute) or sampled runs before hashing. | Wide or unsorted high-cardinality keys. | [Aggregates](../internals/aggregates.md), [`group_by.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/kernel/group_by.rs) |
-| Dictionary `DISTINCT` | Emits the dictionary of a single key directly when every entry is used and the codes are known to be non-null and in range. | Unreferenced entries or nulls. | [Aggregates](../internals/aggregates.md) |
+| Technique | What ScanDAL does |
+| --- | --- |
+| [Metadata-only aggregation](../internals/aggregates.md) | Emits partial `COUNT`, `MIN`, `MAX` and overflow-safe integer `SUM` states from exact statistics when every row passes. |
+| [Min/max group pruning](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/pages.rs) | For a scalar integer aggregate over all rows with one use of the column, such as unfiltered `MIN(x)`, shares the running extremum to skip worse groups. |
+| [Conditional aggregate pruning](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/query.rs) | Derives a scan filter from eligible scalar aggregate guards to skip rows that contribute to no measure. |
+| [Adaptive partial aggregation](../internals/aggregates.md) | Turns off local grouping and streams one-row partials to the host once partial aggregation barely reduces the row count. |
+| [Direct-indexed and run-based grouping](../internals/encoded.md) | Groups directly by dictionary codes, booleans, dense integers or consecutive runs before falling back to hashing. |
 
 ## Joins and Top-N
 
-| Technique | What it does | When it doesn't help | Where |
-| --- | --- | --- | --- |
-| Runtime join filters | Lets a scan start before a join filter arrives and checks updated bounds against available statistics and decoded inputs. | Late builds or non-key grouped columns. | [Runtime filters](../internals/runtime-filters.md) |
-| Integer gap pruning | Prunes pages whose bounds fall in a gap between integer join keys via sorted `IN` or bitmap probes. | Dense ranges or `NULL` matches. | [Runtime filters](../internals/runtime-filters.md) |
-| Cost-based runtime filter checks | Measures runtime filter pruning, skipping per-row probes (retrying quadratically) when savings fall short. | Selectivity shifts between retries. | [Runtime filters](../internals/runtime-filters.md) |
-| Late materialization across joins | Looks up output columns by row position (`Gather`) for an inner join on a position column. | High join selectivity or narrow rows. | [Random access](../internals/positions.md) |
-| Promising-first Top-N | Uses sort-key bounds to prioritize promising files and row ranges so `ORDER BY ... LIMIT` tightens cutoffs early. | Missing stats or ordered scans. | [Runtime filters](../internals/runtime-filters.md) |
-| Lock-free Top-N cutoffs | Shares an atomic Top-N threshold across workers so leading sort keys can rule out later files. Only winners need output-only columns decoded. | Fallible filters or large `K`. | [Runtime filters](../internals/runtime-filters.md) |
+| Technique | What ScanDAL does |
+| --- | --- |
+| [Runtime join filters](../internals/runtime-filters.md) | Starts scanning before the join build arrives and applies tightening bounds to open files and pages as soon as they appear. |
+| [Join-key gap pruning](../internals/runtime-filters.md) | Tests page bounds against sorted join keys or an integer bitmap to skip ranges falling in gaps between keys. |
+| [Galloping search](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition/keys.rs) | Uses exponential and binary search for `IN` and `NOT IN` tests over sorted bounds, runs and values. |
+| [Late materialization across joins](../internals/positions.md) | Carries a row position through an inner join and fetches wide payload columns only for matching rows. |
+| [Top-N pushdown](../internals/runtime-filters.md) | Visits ranges in best-bound order to prune worse candidates for the host to sort and slice, keeping boundary ties when the key prefix is incomplete. Eligible top-level output fields wait until ranking settles. |
+| [Grouped Top-N pruning](../internals/runtime-filters.md) | Shares a bounded set of grouping keys across workers so ordered grouped `LIMIT` queries prune worse ranges before aggregates finish. |
 
 ## Metadata and planning
 
-| Technique | What it does | When it doesn't help | Where |
-| --- | --- | --- | --- |
-| Lazy directory opening | Gives each file a `2^40`-row address slot so unopened files prune, and samples only the first and last files on open. | Single files or exact pre-scan counts. | [Plans](../internals/plans.md) |
-| Cost-based optional metadata | Prices optional metadata against scanning data in nanoseconds, spacing retries quadratically in trials without hits. | Short scans finishing on initial estimates. | [Cost](../internals/cost.md) |
-| Zero-I/O cardinality estimates | Estimates surviving rows and distinctness from already-loaded footers, dictionary sizes, and geometric-mean `AND` combinations. | Skewed columns or unsampled middle files. | [Planner estimates](../internals/estimates.md) |
-| Cross-scan metadata cache ([`Store`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/values.rs)) | Caches parsed metadata via sharded GreedyDual-Size-Frequency eviction, waiting for reuse if the added memory for a value from a shared read exceeds both its byte range and the [gap budget](../internals/io.md#coalescing). | Missing file version or local timestamps under one second old. | [Metadata cache](../internals/caching.md) |
-| Schema-evolution fast paths | Turns missing columns into constants, widens min/max bounds, narrows Bloom literals, and converts dictionaries once. | Incompatible types or sidecar indexes. | [Plans](../internals/plans.md) |
+| Technique | What ScanDAL does |
+| --- | --- |
+| [Lazy footer loading](../internals/plans.md) | Prunes unopened files using partition values and catalog statistics before reading their footers. |
+| [Adaptive metadata fetching](../internals/cost.md) | Prices optional metadata such as Bloom filters and page indexes in time, fetching them only when expected savings beat scanning. |
+| [Cardinality estimation](../internals/estimates.md) | Estimates surviving rows and distinct counts from already-loaded metadata, sampling only the first and last files of a directory. |
+| [Metadata caching](../internals/caching.md) | Scans share no metadata store by default. A host can supply one to reuse parsed footers, page indexes, dictionaries and Bloom filters across scans. |
+| [Schema evolution pushdown](../internals/plans.md) | Rewrites file plans and their statistics into the target schema on open so pruning survives schema change. |
 
 ## Memory
 
-| Technique | What it does | When it doesn't help | Where |
-| --- | --- | --- | --- |
-| Deadlock-free memory borrowing | Lets scans share a memory budget while each scan's oldest unfinished row range can borrow past it to avoid deadlock. | Oversized pages or post-handoff queues. | [Memory](../internals/memory.md) |
-| Session allocation | Allocates pages, codes and values together so compatible output can borrow page storage. The host may reuse idle blocks by size and alignment. | Buffers allocated by outside decoders pass through unchanged and count against the scan budget. | [Memory](../internals/memory.md) |
-| Buffer compaction | Compacts sparse post-filter pages, out-of-line string-view buffers, and coalesced gaps once a row-position (`Gather`) stream closes. | High selectivity or open `Gather` streams. | [Random access](../internals/positions.md), [`prepare.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/decode/prepare.rs) |
+| Technique | What ScanDAL does |
+| --- | --- |
+| [Shared memory budgets](../internals/memory.md) | Each scan defaults to a private budget. A host can instead share one soft budget across concurrent scans and lookups to pause speculative work without deadlocking. |
+| [Zero-copy page borrowing](../internals/decoding.md) | Allocates pages, codes and output buffers through the host's allocator so compatible output can borrow aligned uncompressed pages without copying. |
+| [Sparse-slice buffer compaction](../internals/decoding.md) | Copies surviving rows out of a sparse page or string buffer when copying frees more retained memory than it uses. |

@@ -5,29 +5,48 @@
   </picture>
 </h1>
 
-ScanDAL, the **scan**ning **d**ata **a**ccess **l**ayer, is [Vortex](https://github.com/vortex-data/vortex)’s sans-I/O columnar scan engine.
+ScanDAL, the **scan**ning **d**ata **a**ccess **l**ayer, is [Vortex](https://github.com/vortex-data/vortex)’s sans-I/O columnar scan engine. Vortex is a framework for computing on compressed columns.
 
-Many people know Vortex as a file format. Really, Vortex has always been a framework for late-materialized compute over compressed columnar data; the file format exists to use all of its features.
+Deciding which pages to skip and which reads to combine is the same across file formats. With N engines and M formats, each pair normally rebuilds that work, creating N × M readers. ScanDAL puts one core in the middle, reducing that to N + M integrations:
 
-Query engines put a lot of effort into joins and optimizers, yet table scanning — the interplay between I/O and CPU work — has a large impact on query performance. And very little of what makes a columnar scan fast is specific to one file format: zone-map and Bloom pruning, predicate reordering, dictionary and list pushdown, late materialization, range coalescing, dynamic filter feedback, and read-ahead bounded by memory.
+- **File formats** describe layout, dependencies and [facts](https://spiraldb.github.io/scandal/reference/glossary/#fact "Something known about stored values without reading them, such as statistics, a dictionary or a Bloom filter.") about values, and supply synchronous decoders. [`crates/scandal-tablet`](crates/scandal-tablet) is a 550-line example reader with lists and deletes.
+- **Hosts** supply threads or async tasks, share a memory budget and push down operators. Because ScanDAL is sans-I/O, the host performs the reads ScanDAL requests.
+- **Table formats** use the registered file readers. An Iceberg table can therefore hold Vortex files or mix formats.
 
-Normally those tricks get rebuilt for every engine and format pair (N × M), and secondary readers in each engine end up missing most of them. ScanDAL puts one sans-I/O scan core in the middle (N + M):
+The core lives in `crates/scandal` and `crates/scandal-core`, with readers and adapters in `crates/` and `python/scandal`.
 
-- **Formats** describe physical layout, dependencies, known facts about the values, legal split points, and pure synchronous decoding.
-- **Hosts** supply workers or async tasks, run the requested reads through their own storage layer, share a memory budget, lower expressions, and push down every operator they can.
-- **Table formats compose over file formats.** Delta Lake, Iceberg and Lance tables open data files through the same `Formats` registry — which means you can read Vortex files inside an Iceberg table (or mix formats in one table) through the same engine.
-
-The engine lives in `crates/scandal` and `crates/scandal-core`, with format readers and host adapters alongside them in `crates/` and `python/scandal`.
+ScanDAL is built from source, and its interfaces still change. The [Quickstart](https://spiraldb.github.io/scandal/quickstart/) has a buildable program for DuckDB, DataFusion and Polars. See [Contributing](https://spiraldb.github.io/scandal/reference/contributing/#clone-build-and-test) for build prerequisites.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg">
-  <img alt="A host gives ScanDAL a query, threads, memory and bytes and receives read requests and batches. Formats give it plans, statistics and decoders." src="docs/assets/architecture-light.svg">
+  <img alt="ScanDAL architecture turning N by M bespoke readers into N + M adapters over one sans-I/O scan core" src="docs/assets/architecture-light.svg">
 </picture>
+
+## Try it
+
+ScanDAL runs in DuckDB, DataFusion and Polars. It reads Parquet, Vortex, Lance, DuckDB and Arrow IPC files, plus Iceberg, Delta Lake and Lance tables. It does not write data. [What is supported](https://spiraldb.github.io/scandal/support/) lists what each format and engine supports.
+
+- **[DuckDB](https://spiraldb.github.io/scandal/engines/duckdb/):** call `scandal_duckdb::initialize(&db)` to register the table functions and optimizer rules.
+- **[Polars](https://spiraldb.github.io/scandal/engines/polars/):** call `scandal.scan_parquet` or a sibling `scan_*` function and collect with `engine="streaming"`.
+- **[DataFusion](https://spiraldb.github.io/scandal/engines/datafusion/):** call `register_rules` and `register_table_functions` on a multi-threaded Tokio runtime.
+
+With `orders.parquet` from the Quickstart, a DataFusion query looks like this:
+
+```rust
+let state = register_rules(SessionStateBuilder::new().with_default_features()).build();
+let ctx = SessionContext::new_with_state(state);
+register_table_functions(&ctx, Formats::new().file(Parquet))?;
+
+ctx.sql("SELECT status, count(*) FROM scandal_parquet('orders.parquet') GROUP BY status")
+    .await?
+    .show()
+    .await?;
+```
 
 ## Results
 
-Speedup of whole queries over the reader that each engine already has, as the geometric mean over a suite. Files are in the local page cache, with 8 workers, and all reported answers were compared. Iceberg Rust, Lance and delta-rs run on the DataFusion versions they support, which are older than ours.
+Each cell is the geometric mean of whole-query wall-time speedups over the engine's existing reader, with 8 workers on cached local files.
 
 <!-- BEGIN:BENCHMARKS -->
 | Existing reader | TPC-H SF10 | TPC-DS SF10 | ClickBench |
@@ -43,33 +62,16 @@ Speedup of whole queries over the reader that each engine already has, as the ge
 | Delta, DataFusion (delta-rs) | 2.90× | – | – |
 <!-- END:BENCHMARKS -->
 
-Polars' own Parquet reader is still faster than ours on local files, and a few queries on DuckDB are slower with ScanDAL because DuckDB picks another join order. We have measured remote storage only in simulation. [Benchmarks](docs/reference/benchmarks.md) has every reported query, including the slow ones, and the method.
+Polars' own Parquet reader is faster on the local TPC-H SF10 suite mean. Several DuckDB Parquet queries on TPC-DS slow down when DuckDB picks a worse join order from our estimates.
 
-## Try it
-
-ScanDAL reads Parquet, Vortex, Lance, DuckDB and Arrow IPC files, and Iceberg, Delta Lake and Lance tables, from DuckDB, DataFusion and Polars. In DataFusion, on a multi-threaded Tokio runtime:
-
-```rust
-let state = register_rules(SessionStateBuilder::new().with_default_features()).build();
-let ctx = SessionContext::new_with_state(state);
-register_table_functions(&ctx, scandal_formats::defaults())?;
-
-ctx.sql("SELECT status, count(*) FROM scandal_parquet('orders/*.parquet') GROUP BY status")
-    .await?
-    .show()
-    .await?;
-```
-
-DuckDB gets the same functions from `scandal_duckdb::initialize(&db)`, and Polars gets `scandal.scan_parquet` and its siblings. The [Quickstart](docs/quickstart.md) has a complete program for each, with everything needed to build it.
-
-ScanDAL is young. It is built from source, its interfaces still change, and it doesn't write data. [What is supported](docs/support.md) lists the features of each format and engine, and what is missing.
+The DataFusion baselines for Iceberg Rust, Lance and `delta-rs` run on older DataFusion versions, while DuckDB Lance uses its own extension. Remote storage has been measured only in simulation. [Benchmarks](https://spiraldb.github.io/scandal/reference/benchmarks/) has every query and the method.
 
 ## Read on
 
-- **[How a scan runs](docs/internals/overview.md)** follows a query from the first footer to the last batch. From there, read about [the evidence lattice](docs/internals/evidence.md), [the cost model](docs/internals/cost.md), [I/O scheduling](docs/internals/io.md) or [computing on encoded data](docs/internals/encoded.md).
-- **[Add a file format](docs/extend/file-format.md)** builds a reader in five steps, and the last one queries it from SQL. An [example reader](crates/scandal-tablet) with dictionaries, lists, deletes and page indexes is about 550 lines.
-- **[Embed ScanDAL in an engine](docs/extend/engine.md)** starts from a loop on one thread.
-- **[Contributing](docs/reference/contributing.md)** covers the layout of the repository, the tests and the benchmarks.
+- **[How a scan runs](https://spiraldb.github.io/scandal/internals/overview/)** explains how ScanDAL schedules tasks and reads from a format's plan.
+- **[Add a file format](https://spiraldb.github.io/scandal/extend/file-format/)** builds a reader for a small format with a footer, statistics, a dictionary and pages, queried from SQL.
+- **[Embed ScanDAL in an engine](https://spiraldb.github.io/scandal/extend/engine/)** builds a host that drives a scan and exports batches.
+- **[Contributing](https://spiraldb.github.io/scandal/reference/contributing/)** covers build prerequisites, tests and benchmarks.
 
 ## A note on AI
 

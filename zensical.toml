@@ -49,7 +49,15 @@ nav = [
   { "Reference" = [
     { "Glossary" = "reference/glossary.md" },
     { "Techniques" = "reference/techniques.md" },
-    { "Benchmarks" = "reference/benchmarks.md" },
+    { "DataFusion pushdown" = "reference/datafusion-pushdown.md" },
+    { "DuckDB pushdown" = "reference/duckdb-pushdown.md" },
+    { "Polars pushdown" = "reference/polars-pushdown.md" },
+    { "File formats" = "reference/file-format-api.md" },
+    { "Table formats" = "reference/table-format-api.md" },
+    { "Hosts" = "reference/host-api.md" },
+  ] },
+  { "Benchmarks" = [
+    { "Summary and method" = "reference/benchmarks.md" },
     { "TPC-H SF10" = "reference/benchmarks/tpch-sf10.md" },
     { "ClickBench (100M rows)" = "reference/benchmarks/clickbench.md" },
     { "TPC-DS SF10" = "reference/benchmarks/tpcds-sf10.md" },
@@ -58,8 +66,8 @@ nav = [
     { "Iceberg (simulated)" = "reference/benchmarks/iceberg-object-store.md" },
     { "Delta (local)" = "reference/benchmarks/delta-local.md" },
     { "Delta (simulated)" = "reference/benchmarks/delta-object-store.md" },
-    { "Contributing" = "reference/contributing.md" },
   ] },
+  { "Contributing" = "reference/contributing.md" },
 ]
 
 [project.theme]

@@ -1,49 +1,42 @@
 # ScanDAL in Polars
 
-The `scandal` Python package is the Polars adapter for ScanDAL, a library that reads columnar files and tables. It adds lazy scan functions to Polars 2.2 for Parquet, Vortex, Arrow IPC, Lance, DuckDB files, Iceberg, and Delta Lake. Scans run on both Polars' streaming and in-memory engines without changing Polars' defaults.
+Building `scandal` requires Rust 1.95+, `protoc`, `maturin>=1.10,<2`, Python 3.10+, and `polars>=2.2` ([Quickstart](../quickstart.md)). Run the build from the checkout root inside an active virtual environment:
 
-## Install and first query
-
-Build from `python/scandal` with Rust, `protoc`, `maturin` (`>=1.10,<2`), Python 3.10+, and Polars 2.2:
-
-```sh
-cd python/scandal
-maturin develop --release
+```bash
+(cd python/scandal && maturin develop --release)
 ```
 
-Replace `pl.scan_parquet` with `scandal.scan_parquet` and write normal Polars queries:
+Create a five-column `orders.parquet` file, inspect the plan, and run the scan:
 
 ```python
 from datetime import date
 import polars as pl
 import scandal
 
-orders = scandal.scan_parquet("s3://warehouse/orders/*.parquet")
+pl.DataFrame({
+    "day": [date(2026, 3, 14)] * 3,
+    "status": ["refunded", "paid", "refunded"],
+    "customer": ["alice", "bob", "carol"],
+    "amount": [42, 80, 19],
+    "note": ["damaged", "ok", "late"],
+}).write_parquet("orders.parquet")
 
-refunds = (
+orders = scandal.scan_parquet("orders.parquet")
+q = (
     orders.filter((pl.col("day") == date(2026, 3, 14)) & (pl.col("status") == "refunded"))
     .select("customer", "amount")
-    .collect(engine="streaming")
 )
+print(q.explain())
+print(q.collect(engine="streaming"))
 ```
 
-Plain `.collect()` pushes filters, column pruning, unfiltered `head`, Top-N, and integer join key pruning. Use `scandal.collect(query, engine="streaming")` or `pl.Config(engine_affinity=scandal.StreamingEngine())` for the remaining pushdown rules.
+Pass a directory or glob such as `"orders/*.parquet"` to scan multiple files. An empty glob raises `FileNotFoundError`.
 
-| Rule | What moves into the scan |
-| --- | --- |
-| [Filters](#filters) | Row-local `&` filter conditions |
-| [Projections](#projections) | Filter-only column omission, or `select` / `with_columns` |
-| [Slices and gather](#slices-and-gather) | `head`, `slice`, and literal `gather` |
-| [Explode](#explode) | Single-column list `explode` |
-| [Top-N](#top-n) | `sort(...).head(n)`, `sort(...).slice(...)`, `top_k`, `bottom_k` |
-| [Aggregates](#aggregates) | Scalar reductions and unordered partial `group_by` aggregates |
-| [Integer join key transfer](#integer-join-key-transfer) | Matching integer join keys between scans |
-| [Semi-join build bounds](#semi-join-build-bounds) | Min/max bounds from a semi-join build side |
-| [Semi-join push-through](#semi-join-push-through) | Semi-join on a non-key column moved below an inner join |
+To enable ScanDAL's opt-in plan rewrites, switch collection to `scandal.collect(q, engine="streaming")`.
 
 ## Seeing what was pushed down
 
-Call `.explain()` to see what Polars hands to ScanDAL. For the five-column `orders` query above (`day`, `status`, `customer`, `amount`, `note`), `explain()` prints:
+For the five-column `orders.parquet` query above, `q.explain()` prints:
 
 ```text
 simple π 2/2 ["customer", "amount"]
@@ -53,243 +46,162 @@ simple π 2/2 ["customer", "amount"]
   INFO: parquet
 ```
 
-`PYTHON[ScanDAL] SCAN []` and `INFO: parquet` confirm ScanDAL owns the scan and name the format. Per-file schema alignment, where files are scanned one at a time, prints plain `PYTHON SCAN []`.
+| Plan marker | Meaning |
+| --- | --- |
+| `PYTHON[ScanDAL] SCAN []` with `INFO: parquet` | ScanDAL owns the scan |
+| `PYTHON SCAN []` | Per-file schema alignment |
+| `PROJECT 4/6 COLUMNS` | Four requested fields of six |
+| `SELECTION: ...` | Filter handed off to ScanDAL |
+| `FILTER` above scan | Filter kept in Polars |
+| `SLICE: Positive { offset: 0, len: 20 }` | Unfiltered `.head(20)` |
+| `hint.sorted(...)` | Proven global file order |
+| `SEMI JOIN` below `INNER JOIN` | Semi-join push-through |
 
-`SELECTION:` is the filter Polars pushed; anything it cannot push stays above as a `FILTER` node (such as `col("amount") > col("amount").mean()`). At collection time, ScanDAL splits a row-local `SELECTION:` on `&`, runs supported conditions in the scan, and leaves the rest for Polars.
+Plain `PYTHON SCAN []` means `scan_parquet` switched to per-file schema alignment. It scans one file at a time with no plan rewrites.
 
-`PROJECT 4/6 COLUMNS` counts four requested columns out of six: your five columns plus an internal null column so `select(pl.len())` projects no physical columns (`PROJECT 1/6 COLUMNS`). With `simple π` right above this scan, ScanDAL omits `day` and `status` when you collect.
+In `PROJECT 4/6 COLUMNS`, the four requested fields are the two outputs (`customer`, `amount`) and the two filter inputs (`day`, `status`). The six available fields are your five data columns plus a private null height column. Only an unfiltered row count, such as `orders.select(pl.len())`, requests that height column alone and prints `PROJECT 1/6 COLUMNS`. That query reads zero data columns.
 
-An unfiltered `.head(20)` prints `SLICE: Positive { offset: 0, len: 20 }`, a global order passed to Polars prints `hint.sorted(...)`, and [semi-join push-through](#semi-join-push-through) appears in `explain()`. Other rewrites run during `collect()`, so `.explain()` still prints Polars' original nodes for Top-N, aggregates, and joins.
+`SELECTION:` is the filter Polars hands off to ScanDAL. At collection time, ScanDAL evaluates supported `&` terms and leaves the rest for Polars.
+
+`hint.sorted(...)` appears only on eligible file scans whose bound plan proves a global leading order. Semi-join push-through appears in `explain()` because it rewrites inside `.join()`.
+
+`explain()` cannot verify collection-time work. It hides residual filter splits, filter-only column omission, Top-N, integer join key transfer, and `scandal.collect` rewrites. The `scandal` package exposes no public scan counters or logging.
+
+## What reaches the scan
+
+Operators reach ScanDAL through Polars' scan request, automatic adapter work on `q.collect(...)` or `.join()`, or explicit calls to `scandal.collect` ([`_engine.py`](https://github.com/spiraldb/scandal/blob/develop/python/scandal/scandal/_engine.py)). See [Polars pushdown reference](../reference/polars-pushdown.md) for conditions and supported expressions.
+
+| Operator | Path |
+| --- | --- |
+| Row-local `&` filters | Polars scan request |
+| Column pruning | Polars scan request |
+| Unfiltered `head(n)` | Polars scan request |
+| Filter-only column omission | Automatic (`q.collect`) |
+| Top-N and grouped Top-N | Automatic (`q.collect`) |
+| Integer join key [runtime filter](../reference/glossary.md#runtime-filter "A filter that a join or a Top-N produces while the scan is running.") | Automatic (`q.collect`) |
+| Semi-join push-through below inner join | Automatic (`.join()`) |
+| Computed `select` and `with_columns` | `scandal.collect` |
+| `slice` with a filter or nonzero offset | `scandal.collect` |
+| Literal `gather` | `scandal.collect` |
+| Single-column `explode` | `scandal.collect` |
+| Scalar and partial `group_by` aggregates | `scandal.collect` |
+| Semi-join build bounds | `scandal.collect` |
+
+Automatic Top-N skips plans with joins. Literal `gather` requires unfiltered file scans and known row positions. Semi-join build bounds cover integer, float, and string keys when integer key transfer does not already link the scans. See [Runtime filters](../internals/runtime-filters.md) and [Aggregates](../internals/aggregates.md) for execution details.
+
+Use `scandal.collect(q, engine="streaming")` or `scandal.StreamingEngine()` for streaming execution. Opt-in replacements under streaming rewrite only whole plans rooted at a matching operator. Automatic integer join filters can still reach scan inputs inside streaming plans.
+
+Use `scandal.collect(q, engine="in-memory")` or `scandal.InMemoryEngine()` to also replace matching subtrees under joins or other operators. In-memory execution can materialize each matching branch.
+
+Collection-time rewrites check Polars' internal IR visitor version `(16, 2)`, not the package version. Polars 2.2 provides visitor `(16, 2)`. On another visitor version, collection-time rewrites turn off silently. Polars scan requests and semi-join push-through in `.join()` still run.
+
+Automatic Top-N and integer join key transfer skip `background=True`, `post_opt_callback`, and custom engines. Collect synchronously on Polars' local engines or with `scandal.collect`.
+
+`pl.align_frames` rejects a mix of ScanDAL and plain Polars lazy frames. Call `q.as_polars()` first to unwrap a ScanDAL frame. Unwrapping skips automatic rewrites on `.collect()`, while `scandal.collect` still runs opt-in rewrites on matching plans.
+
+## When a query gets slower
+
+Build identical queries from `pl.scan_parquet(...)` and `scandal.scan_parquet(...)` over the same files. Compare their `explain()` output and timings across native `pl.scan_parquet`, ScanDAL `q.collect(engine="streaming")`, and `scandal.collect(q, engine="streaming")`.
+
+Check the scan label and any `FILTER` node above the scan first.
+
+| Symptom | Next check |
+| --- | --- |
+| Plan shows `PYTHON SCAN []` | Remove unneeded schema overrides |
+| Plan shows `FILTER` above scan | Simplify or move the unpushed filter |
+| `q._ldf.visit().version() != (16, 2)` | Check the Polars version |
+| `scandal.collect` beats `q.collect` | Check for an opt-in operator |
+| Join is slower on both ScanDAL runs | Compare join order with `pl.scan_parquet` |
+| Filtered scan or Top-N is slower | Check for a pushdown blocker |
+
+Passing `schema`, `missing_columns="insert"`, or `extra_columns="ignore"` forces `PYTHON SCAN []` alignment even when all files have the same schema. Remove unnecessary overrides when files already match. If schemas genuinely differ, unify them or use Iceberg, Delta, or Lance.
+
+Polars' plugin hook has no statistics callback, so Polars orders joins without ScanDAL row estimates. Compare join order against `pl.scan_parquet(...).explain()`. Check the integer key transfer conditions in [Polars pushdown reference](../reference/polars-pushdown.md).
+
+When `scandal.collect` is faster than `q.collect`, check [What reaches the scan](#what-reaches-the-scan) to confirm an opt-in operator applies. If a matching branch sits under a join, test `scandal.collect(q, engine="in-memory")` when materializing that branch fits.
+
+An unsupported filter before a rewrite can block pushdown. For example, a `str.contains` filter before `.sort(...).head(...)` blocks Top-N pushdown. Setting `POLARS_REGEX_SIZE_LIMIT` also keeps `str.contains` in Polars. Check that `.as_polars()`, `background=True`, `post_opt_callback`, or a custom engine did not bypass ScanDAL's hook.
+
+## Tables on object storage
+
+All scans accept local paths and `file://`, `s3://`, `gs://`, `az://`, or `http(s)://` URLs. URLs reject embedded credentials, `?`, and `#`. Remote tables require metadata, manifests, and data files under one storage authority, meaning the same scheme and bucket or host. They cannot reference local paths.
+
+Pass lowercased `object_store` keys and `max_retries` in `storage_options` ([`files.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/files.rs)). Cloud clients read `AWS_*`, `GOOGLE_*`, and `AZURE_*` environment variables when not overridden. `credential_provider` defaults to `"auto"`, which uses Polars' cloud credential builder for S3, GCS, and Azure. Pass `None` to disable it, or a callable returning `(dict, expiry_unix_secs)`.
+
+End remote file directories with `/`. Set `glob=False` to match literal `*` or `[` characters. HTTP listings require WebDAV.
+
+ScanDAL has no catalog client, so pass a table storage location directly. See [Supported formats, tables and engines](../support.md) for Iceberg, Delta, and Lance version and delete limits.
+
+```python
+import polars as pl
+import scandal
+
+remote_orders = scandal.scan_iceberg(
+    "s3://warehouse/orders",
+    ref="main",
+    storage_options={"aws_region": "us-east-1"},
+)
+totals = (
+    remote_orders.filter(pl.col("status") == "refunded")
+    .group_by("customer")
+    .agg(pl.col("amount").sum())
+)
+print(scandal.collect(totals, engine="streaming"))
+```
+
+`scan_iceberg` discovers the metadata file under `metadata/`, then selects the snapshot for `ref="main"`. `print` displays the customer totals returned by `scandal.collect`.
+
+For S3-compatible endpoints, set `"aws_endpoint"` inside `storage_options`. Add `"aws_allow_http": "true"` only for an `http://` endpoint, as in `storage_options={"aws_endpoint": "http://localhost:9000", "aws_allow_http": "true", "aws_region": "us-east-1"}`.
+
+| Table format | Accepted location | Example |
+| --- | --- | --- |
+| Iceberg | Root with `metadata/` | `s3://warehouse/orders` |
+| Iceberg | Exact `.json` or `.json.gz` file | `s3://warehouse/orders/metadata/v2.metadata.json` |
+| Delta Lake | Root with `_delta_log/` | `s3://warehouse/orders` |
+| Lance | Root with `_versions/` | `s3://warehouse/orders.lance` |
+
+When opening an Iceberg root, `version-hint.text` selects a version that must still have one matching `*.metadata.json[.gz]` file. Without a hint file, the highest numeric version must be unique. Pass the exact metadata file path when discovery is ambiguous.
 
 ## Settings
 
-| Function | Format | Format arguments |
+All `scan_*` functions ([`__init__.py`](https://github.com/spiraldb/scandal/blob/develop/python/scandal/scandal/__init__.py)) return a lazy frame. File scans expand directories and globs lexically. Table scans take one path and never expand globs. They accept at most one snapshot selector.
+
+| Function | Format | Main arguments |
 | --- | --- | --- |
-| `scan_parquet(source, ...)` | Parquet | File options below |
+| `scan_parquet` | Parquet | `glob=True`, file options below |
 | `scan_vortex`, `scan_arrow`, `scan_lance_file` | Vortex, Arrow IPC, Lance file | `glob=True` |
-| `scan_duckdb(path, table, ...)` | DuckDB file | `table`, `glob` (`False` for a single existing local file path) |
-| `scan_lance(path, ...)` | Lance table | `version` |
-| `scan_iceberg(path, ...)` | Iceberg | `snapshot_id`, `ref`, or `timestamp` (Unix ms) |
-| `scan_delta(path, ...)` | Delta Lake | `version` or `timestamp` (Unix ms) |
+| `scan_duckdb` | DuckDB file | `table`, `glob=None` |
+| `scan_iceberg` | Iceberg | `snapshot_id`, `ref`, `timestamp` (ms) |
+| `scan_delta` | Delta Lake | `version`, `timestamp` (ms) |
+| `scan_lance` | Lance table | `version` |
 
-All scans accept local paths and `file://`, `s3://`, `gs://`, `az://`, or `http(s)://` URLs. Remote sources accept `storage_options`. For S3, GCS, and Azure, `credential_provider` accepts `"auto"`, `None`, or a callable returning `(dict, expiry_unix_secs)` with `None` for no expiry. File scans expand directories and globs lexically. Use a trailing `/` for remote directories and `glob=False` for literal wildcards. Remote URLs reject credentials, `?`, and `#`. HTTP listings need WebDAV.
-
-| `scan_parquet` option | Default | Effect |
+| Setting | Default | Effect |
 | --- | --- | --- |
-| `n_rows`, `row_index_name`, `row_index_offset` | `None`, `None`, `0` | Pre-filter row cap, or row index |
-| `hive_partitioning`, `hive_schema` | Auto on a single directory or `hive_schema` | Hive path columns |
-| `include_file_paths` | `None` | File path column |
-| `schema`, `missing_columns`, `extra_columns` | `None`, `"raise"`, `"raise"` | Override schema, `"insert"` nulls, `"ignore"` extras |
+| `glob` (file scans) | `True` | Expand wildcards |
+| `storage_options` (`scan_*`) | `None` | `object_store` keys and `max_retries` |
+| `credential_provider` (`scan_*`) | `"auto"` | `"auto"`, `None`, or callable |
+| `n_rows` (`scan_parquet`) | `None` | Pre-filter row cap |
+| `row_index_name`, `row_index_offset` (`scan_parquet`) | `None`, `0` | Global row index column |
+| `hive_partitioning`, `hive_schema` (`scan_parquet`) | `None`, `None` | Auto-detect Hive path columns |
+| `include_file_paths` (`scan_parquet`) | `None` | Source path column |
+| `schema`, `missing_columns`, `extra_columns` (`scan_parquet`) | `None`, `"raise"`, `"raise"` | Override schema, fill, or ignore |
+| `scandal.collect(q, engine=...)` | `"auto"` | `"auto"`, `"streaming"`, `"in-memory"` |
+| `pl.Config(engine_affinity=...)` | Polars default | Default ScanDAL engine |
+| `POLARS_MAX_THREADS` (env) | Unset | Cap worker pools |
+| `POLARS_REGEX_SIZE_LIMIT` (env) | Unset | Keep `str.contains` in Polars |
 
-Hive partitions and paths bind as per-file constants; `schema`, `missing_columns="insert"`, `extra_columns="ignore"`, different schemas in the first and last files, or Hive columns in the expected schema switch to per-file schema alignment. `allow_missing_columns` raises `ArgumentRemovedError`.
+`glob=False` disables wildcard matching on file scans, while directories still expand. `scan_duckdb` defaults `glob` to `None`, which infers `False` for a single existing local file path and `True` otherwise.
 
-| Collection call | Rules enabled | Scope |
-| --- | --- | --- |
-| `lf.collect(...)` | Filters, filter-only column omission, Top-N, integer join keys, semi-join push-through | `auto`, `streaming`, `in-memory` |
-| `scandal.collect(lf, engine="streaming")` / `StreamingEngine()` | All rules | Whole queries rooted at a matching node |
-| `scandal.collect(lf, engine="in-memory")` / `InMemoryEngine()` | All rules | Matching subtrees; materializes each subtree |
-| `scandal.collect(lf)` (`engine="auto"`) | All rules | Wires integer join keys, rewrites the root query, runs `lf.collect()` |
+When `hive_partitioning` is `None`, `scan_parquet` enables Hive parsing for a single directory or when `hive_schema` is set. `missing_columns="insert"` fills missing columns with nulls, and `extra_columns="ignore"` drops unlisted columns. Pass `scandal.StreamingEngine()` or `scandal.InMemoryEngine()` to `pl.Config(engine_affinity=...)`. Set `POLARS_MAX_THREADS` before importing Polars.
 
-Use `with pl.Config(engine_affinity=scandal.StreamingEngine()):` for a block of queries. Set `POLARS_MAX_THREADS` before importing Polars to cap worker threads; `POLARS_REGEX_SIZE_LIMIT` keeps `str.contains` in Polars.
+**Threads.** ScanDAL sizes separate local and remote Tokio [worker](../reference/glossary.md#worker "One of the host's threads while it works for a scan.") pools once on first use ([`lib.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/lib.rs)). Each pool uses `min(pl.thread_pool_size(), available CPUs)` threads.
 
-## Pushdown rules
+**Working memory.** Scans share a soft 1 GiB working memory budget that cannot be configured from Python ([Memory](../internals/memory.md)). Value buffers come from Polars' allocator and export compatible Arrow buffers zero-copy. Dropping one `DataFrame` need not release buffers still shared by other slices or views.
 
-ScanDAL evaluates pushed filters and runtime filters from joins by combining statistics, dictionaries, and Bloom filters into in/out/maybe verdicts ([The evidence lattice](../internals/evidence.md)) and ordering filters and reads from measured storage speed ([One price for every decision](../internals/cost.md)). Plan rewrites beyond basic filters accept columns, string and boolean literals, integer literals up to 64 bits, finite floats, same-type integer or float `+`/`-`/`*`, comparisons, `&`/`|`, and unary `is_null`, `is_not_null`, `is_nan`, `is_not_nan`, and boolean `~`.
-
-### Filters
-
-Matches top-level `&` conditions in row-local filters passed to the scan ([`predicate.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/predicate.rs)). Supported conditions cover comparisons (including exact decimals through precision 38), boolean and null/`NaN` checks, `is_between`, literal `is_in`, `struct.field`, safe casts, same-type integer or float `+`/`-`/`*`, literal `starts_with`/`ends_with`, `contains` with a literal or a Rust regex within the size limit, calendar parts, timezone conversions, and coarser timestamp casts.
-
-```python
-orders.filter((pl.col("day") == date(2026, 3, 14)) & (pl.col("note").str.len_bytes() > 50))
-```
-
-```text
-Before: Filter(day == 2026-03-14 AND note.str.len_bytes() > 50) -> Scan(orders)
-After:  Filter(mask) -> Filter(note.str.len_bytes() > 50) -> Scan(orders, mask: day == 2026-03-14)
-```
-
-When it doesn't apply:
-- Unsupported expressions stay in Polars. Supported sibling `&` conditions still push down in row-local filters.
-- Window or reduction filters (`.over(...)`, `.mean()`) run over the full output in Polars.
-- Setting `POLARS_REGEX_SIZE_LIMIT` keeps `str.contains` in Polars.
-- When ScanDAL cannot prove an unpushed condition cannot fail, it returns the pushed conditions as a mask. Polars checks the remaining conditions before applying the mask.
-
-### Projections
-
-On `.collect()`, a simple column selection right above a single-use filtered scan omits filter-only columns. Under `scandal.collect` or a ScanDAL engine, `.select(...)` and `.with_columns(...)` run in the scan when all expressions are supported ([`_optimizer.py`](https://github.com/spiraldb/scandal/blob/develop/python/scandal/scandal/_optimizer.py)).
-
-```python
-orders.filter(pl.col("status") == "refunded").select("customer", "amount")
-orders.select("customer", (pl.col("amount") * 2).alias("doubled"))
-```
-
-```text
-Before: Select(customer, amount) -> Scan(orders: customer, amount, status; filter)
-After:  Scan(orders: customer, amount; status omitted from output)
-
-Before: Select(customer, amount * 2) -> Scan(orders: customer, amount)
-After:  Scan(orders, project: customer, amount * 2)
-```
-
-When it doesn't apply:
-- Filter-only column omission skips shared scans, scans with a row cap or unpushed filters, and frames unwrapped to a plain Polars `LazyFrame` with `as_polars()`.
-- Computed projections require `scandal.collect` or a ScanDAL engine and stay in Polars if any expression is unsupported.
-- Literal-only `.select(...)` stays in Polars.
-
-### Slices and gather
-
-Unfiltered `.head(n)` pushes down on every scan. Under `scandal.collect` or a ScanDAL engine, `.slice(offset, length)` and literal `.gather(...)` jump to needed row positions or stop after enough matches ([`pushdown.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/pushdown.rs); [Random access](../internals/positions.md)).
-
-```python
-orders.filter(pl.col("status") == "refunded").slice(50, 20)
-orders.gather([42, 7, 42])
-```
-
-```text
-Before: Slice(50, 20) -> Filter(status == "refunded") -> Scan(orders)
-After:  Slice(50, 20) -> Scan(orders, filter: status == "refunded", stop after 70 rows)
-
-Before: Gather([42, 7, 42]) -> Scan(orders)
-After:  Scan(orders, take positions: [42, 7, 42])
-```
-
-When it doesn't apply:
-- Negative offsets (`.slice(-100, 20)`) require an unfiltered file scan with a known row count and no row-address gaps or deleted rows.
-- `gather` stays in Polars on table formats (Iceberg, Delta, Lance), filtered scans, columns gathered with different index lists, or positions outside the initial range of rows known to have no gaps or deletes. Negative indices require a known row count and no row-address gaps or deleted rows.
-
-### Explode
-
-Matches single-column `.explode("items")` over a scan under `scandal.collect` or a ScanDAL engine ([`pushdown.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/pushdown.rs)).
-
-```python
-orders.select("customer", "items").explode("items")
-```
-
-```text
-Before: Explode(items) -> Scan(orders: customer, items)
-After:  Scan(orders, explode: items, project: customer, items)
-```
-
-When it doesn't apply:
-- Multi-column `.explode(["a", "b"])` or unpushed filters.
-- `empty_as_null=True, keep_nulls=False`; the other three flag pairs push down.
-
-### Top-N
-
-A sliced sort directly over an unordered `group_by` can pass leading grouping column names to the scan. An intervening filter on aggregate results or a computed sort expression prevents this rewrite. The [grouped cutoff](../internals/runtime-filters.md#grouped-top-n) keeps boundary ties for the final merge, sort and slice.
-
-Matches `.sort(...).head(n)`, `.sort(...).slice(offset, n)`, `.top_k(...)`, and `.bottom_k(...)` over a scan, with an optional simple column selection above ([`_optimizer.py`](https://github.com/spiraldb/scandal/blob/develop/python/scandal/scandal/_optimizer.py)). Runs on `.collect()` without joins and under ScanDAL engines; ScanDAL skips files, row groups, and pages outside the top-N cutoff while Polars runs the final sort and slice (`maintain_order=True` preserves tie order).
-
-```python
-orders.filter(pl.col("amount") > 0).sort("amount", descending=True).head(20)
-```
-
-```text
-Before: Sort(amount DESC, slice 0..20) -> Scan(orders, filter: amount > 0)
-After:  Sort(amount DESC, slice 0..20) -> Scan(orders, filter: amount > 0, top 20 by amount DESC)
-```
-
-When it doesn't apply:
-- Negative offsets, or `head`/`slice` below `.sort(...)`.
-- Unsupported or nested sort keys, or unsupported filters.
-- On plain `.collect()`, `as_polars()`, `background=True`, custom engines, or joins.
-
-### Aggregates
-
-Matches scalar `.select(...)` reductions and unordered `.group_by(...).agg(...)` over a scan under `scandal.collect` or a ScanDAL engine ([`_optimizer.py`](https://github.com/spiraldb/scandal/blob/develop/python/scandal/scandal/_optimizer.py); [aggregates](../internals/aggregates.md)). Pushes partial `pl.len()`, `count`, wrapping integer `sum`, and non-nested `min`/`max`, including `.filter(...)` and `when(...).then(...)` with null default (or `0` for integer `sum`).
-
-```python
-orders.group_by("customer").agg(
-    pl.len().alias("n"),
-    pl.col("amount").filter(pl.col("status") == "refunded").max().alias("max_refund"),
-)
-```
-
-```text
-Before: Aggregate(by customer: len, max(amount where status == "refunded")) -> Scan(orders)
-After:  Aggregate(merge by k0: sum(a0), max(a1)) -> Scan(orders, partial aggregate by customer)
-```
-
-When it doesn't apply:
-- `maintain_order=True`, `group_by_dynamic`, `rolling`, or sliced `group_by`.
-- Float or decimal `sum`.
-- Nested keys or `min`/`max`, `apply`, constant-only measures (`pl.lit(1).sum()`), or conditional `count` with non-null `otherwise`.
-
-### Integer join key transfer
-
-Matches joins between ScanDAL scans on unchanged, same-type integer keys up to 64 bits on `.collect()` and ScanDAL engines ([`_joins.py`](https://github.com/spiraldb/scandal/blob/develop/python/scandal/scandal/_joins.py); [runtime filters](../internals/runtime-filters.md)). Keys trace through row-local filters, plain selects and renames, caches, unsliced sorts on row-local expressions, `set_sorted`, and ordinary `group_by` with local `len`, `count`, `n_unique`, `min`, `max`, or non-decimal `sum`. When a scan finishes without error, it publishes its key set or range as a runtime filter without blocking the other side. Inner and semi joins share keys in both directions, left and anti joins prune the right scan, right joins prune the left scan, and only the preserved side passes keys across an outer join.
-
-```python
-orders.join(customers.filter(pl.col("region") == "EU"), left_on="customer", right_on="cust_id")
-```
-
-```text
-Before: InnerJoin(customer == cust_id) -> [Scan(orders), Scan(customers, region == "EU")]
-After:  InnerJoin(customer == cust_id) -> [Scan(orders, publish customer at EOF, prune by cust_id keys), Scan(customers, region == "EU", publish cust_id at EOF, prune by customer keys)]
-```
-
-When it doesn't apply:
-- `validate != "m:m"`, `full`, `cross`, `join_asof`, or `join_where`.
-- Slices, `with_row_index`, windows, `with_columns`, `pl.concat`, or schema callbacks.
-- A shared scan cannot publish keys. It can use a runtime filter that applies to every use of that scan.
-- `n_rows`, unpushed filters, or `as_polars()`.
-
-### Semi-join build bounds
-
-Matches unsliced `semi` joins (`maintain_order` `"none"` or `"left"`) on same-type integer, float, or string keys under `scandal.collect` or a ScanDAL engine, from a `DataFrame` or ScanDAL build scan ([`_optimizer.py`](https://github.com/spiraldb/scandal/blob/develop/python/scandal/scandal/_optimizer.py)). ScanDAL reads the build keys first and attaches min/max bounds to the left scan when both are available and finite. Polars runs the semi-join.
-
-```python
-orders.join(refunded_ids.lazy(), left_on="customer", right_on="id", how="semi")
-```
-
-```text
-Before: SemiJoin(customer == id) -> [Scan(orders), DataFrame(refunded_ids)]
-After:  SemiJoin(customer == id) -> [Scan(orders, prune by min..max of id), DataFrame(refunded_ids)]
-```
-
-When it doesn't apply:
-- Non-`semi` joins, extra conditions, or other `maintain_order` values.
-- Other or mismatched key types, or repeated column names in `right_on`.
-- Scans already wired by integer join key transfer.
-
-### Semi-join push-through
-
-Matches two direct ScanDAL scans with disjoint columns in an unordered, unvalidated single-column same-type inner join, followed by a single-column `semi` join on a non-key column ([`_frame.py`](https://github.com/spiraldb/scandal/blob/develop/python/scandal/scandal/_frame.py)). Rewrites inside `.join(...)` to filter the scan that supplies that column first.
-
-```python
-orders.join(customers, left_on="customer", right_on="cust_id").join(
-    eu_regions, left_on="region", right_on="r", how="semi"
-)
-```
-
-```text
-Before: SemiJoin(region == r) -> InnerJoin(customer == cust_id) -> [Scan(orders), Scan(customers)]
-After:  InnerJoin(customer == cust_id) -> [Scan(orders), SemiJoin(region == r) -> Scan(customers)]
-```
-
-When it doesn't apply:
-- Overlapping column names between the two scans.
-- Multi-column or wildcard keys, `validate != "m:m"`, or `maintain_order` other than `None` or `"none"`.
-- A semi-join on an inner join key.
-
-## How the scan runs
-
-ScanDAL keeps separate worker pools for local files and remote storage. Each pool uses `min(pl.thread_pool_size(), available CPUs)` threads (`POLARS_MAX_THREADS` caps it). Polars pulls batches from one Python iterator per scan, releasing the GIL while it waits for I/O and decoding.
-
-Local-only scans run positional reads up to the worker count; remote URLs merge nearby byte ranges and tune concurrency from measured storage latency and throughput ([I/O scheduling](../internals/io.md)). Local scans share a 1 GiB metadata cache for footers, indexes, and dictionaries, while each remote source opened by `scandal.scan_*` keeps its own 1 GiB cache so credentials and endpoints stay isolated.
-
-Scans share a soft 1 GiB working memory budget ([Memory](../internals/memory.md)). ScanDAL allocates decoded values with Polars' allocator and shares compatible Arrow buffers without copying.
-
-Plain scans preserve file and row-group order. File scans set Polars' sorted flag for a compatible global order. Before reading and at EOF, ScanDAL checks local files whose versions it has recorded. Closing the iterator cancels the scan, aborts worker tasks and drops buffered batches.
+**Metadata cache.** Local scans share one 1 GiB cache for footers, indexes, and dictionaries ([Caching](../internals/caching.md)). Each remote binding keeps its own 1 GiB cache to isolate credentials and endpoints. Per-file schema alignment can bind each file separately.
 
 ## Limits
 
-- Polars exposes no public hook for parent plans, join keys, ranking, or filter-only columns, so plan rewrites inspect the internal IR through `PyLazyFrame.visit()` and require visitor version `(16, 2)`, skipping other versions.
-- `scandal.StreamingEngine()` rewrites whole queries only because streaming has no callback to replace an arbitrary subtree (`post_opt_callback` / `NodeTraverser::set_udf` runs on the in-memory executor); use `scandal.InMemoryEngine()` for subtrees under joins when materializing them is acceptable.
-- Per-file schema alignment scans one file at a time without plan rewrites; unify schemas or use Iceberg, Delta, or Lance for schema evolution.
-- `pl.align_frames` rejects a mix of ScanDAL and plain Polars frames. Call `frame.as_polars()`, then `scandal.collect(plan)` for whole-plan rewrites.
-- `polars.io.plugins.register_io_source` (and `LazyFrame._scan_python_function`) has no row-estimate, statistics, runtime join filter, or parallel sequenced Arrow pull hook, so Polars orders joins without ScanDAL's statistics and only integer keys up to 64 bits transfer automatically; use `scandal.collect` for string or float semi-join bounds.
-- Automatic Top-N and join key transfer skip `background=True`, `post_opt_callback`, and custom engines; collect synchronously on local engines or with `scandal.collect`.
-- ScanDAL is read-only; use Polars' `sink_*` or `write_*` methods to write output.
-- Replacing a local file after ScanDAL records its version fails the next validation. Open a new scan after updates, or use Iceberg, Delta, or Lance snapshots.
+ScanDAL checks local files whose versions it has pinned before reading and at EOF. Modifying a pinned local file after opening a scan fails the next read or validation, while unopened middle files are not pinned yet. Open a new scan after local updates, or use Iceberg, Delta, or Lance snapshots.
+
+ScanDAL is read-only. Write output with Polars' `write_*` or `sink_*` methods. See [Supported formats, tables and engines](../support.md) for format limits.

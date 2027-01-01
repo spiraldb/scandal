@@ -32,7 +32,7 @@ RECORD_REQUIRED = frozenset(
     }
 )
 RECORD_OPTIONAL = frozenset({"baseline", "group", "note"})
-RUN_ALLOWED = frozenset({"date", "revision", "hardware", "workers", "notes"})
+RUN_ALLOWED = frozenset({"date", "revision", "hardware", "workers"})
 TOP_ALLOWED = frozenset({"schema_version", "run", "not_applicable", "records"})
 NA_ALLOWED = frozenset({"suite", "host", "format", "reason"})
 
@@ -110,7 +110,6 @@ class RunMeta:
     revision: str | None
     hardware: str | None
     workers: int | None
-    notes: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -171,18 +170,11 @@ def validate(raw: object) -> BenchmarkData:
     _require(not extra_run, f"unexpected run keys: {sorted(extra_run)}")
     workers_raw = run_raw.get("workers")
     workers = None if workers_raw is None else _positive_int(workers_raw, "run.workers")
-    notes_raw = run_raw.get("notes", [])
-    _require(isinstance(notes_raw, list), "run.notes must be a list of strings")
-    notes = []
-    for i, note in enumerate(notes_raw):
-        _require(isinstance(note, str) and bool(note.strip()), f"run.notes[{i}] must be a non-empty string")
-        notes.append(note.strip())
     run = RunMeta(
         date=_optional_str(run_raw.get("date"), "run.date"),
         revision=_optional_str(run_raw.get("revision"), "run.revision"),
         hardware=_optional_str(run_raw.get("hardware"), "run.hardware"),
         workers=workers,
-        notes=tuple(notes),
     )
 
     na_raw = raw.get("not_applicable", [])
@@ -304,42 +296,8 @@ def _group_records(records: tuple[Record, ...]) -> GroupedRecords:
     return grouped
 
 
-INDEX = """# Benchmarks
-
-{measurement}
-
-Speedup is the baseline time divided by the ScanDAL time. Each cell is the
-geometric mean of the query speedups for one suite and layout. A dash means
-there was no measurement.
-
-## Wall time speedup
-
-{wall}
-
-## CPU time speedup
-
-{cpu}
-
-## Query counts
-
-Wall time speedups from 0.97× through 1.03× count as within 3%.
-
-{counts}
-
-## Ten lowest wall time speedups
-
-{slow}
-
-## Method
-
-{notes}
-
-[Reproduce a comparison](https://github.com/spiraldb/scandal/blob/develop/benchmarks/README.md)
-
-## Per-query results
-
-{links}
-"""
+# The page around the tables. Its text describes one run, so new results need new text.
+SUMMARY = Path(__file__).resolve().parent / "summary.md"
 
 
 def table(headers, rows, numeric):
@@ -402,13 +360,12 @@ def index(data, grouped):
     for r in sorted(data.records, key=lambda r: r.wall_speedup)[:10]:
         suite = SUITE_BY_ID[r.suite].title + (f" · {r.group}" if r.group else "")
         slow.append([suite, r.host, r.format, r.query, fmt_speedup(r.wall_speedup), reason(r)])
-    return INDEX.format(
+    return SUMMARY.read_text(encoding="utf-8").format(
         measurement=" · ".join(d for d in details if d),
         wall=summary(grouped, lambda r: r.wall_speedup),
         cpu=summary(grouped, lambda r: r.cpu_speedup),
         counts=counts(data.records),
         slow=table(["Suite", "Engine", "Format", "Query", "Wall speedup", "Reason"], slow, [4]),
-        notes="\n\n".join(run.notes),
         links="\n".join(f"- [{spec.title}](benchmarks/{key}.md)" for key, spec in SUITE_BY_ID.items()),
     )
 
