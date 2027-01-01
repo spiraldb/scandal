@@ -7,7 +7,7 @@ use super::*;
 use crate::kernel::cost::{GATHER_NS, host_row_ns};
 use rustc_hash::FxBuildHasher;
 use vortex_array::arrays::{DictArray, Primitive, VarBinViewArray};
-use vortex_buffer::BitBuffer;
+use vortex_buffer::{BitBuffer, BitBufferMut};
 use vortex_mask::Mask;
 
 impl AtomicGroupByCardinalityPolicy {
@@ -263,7 +263,7 @@ pub(super) fn runs(
     emit_runs(batch, keys, aggs, scratch, first, ctx).map(Some)
 }
 
-/// With no states to reduce, the run heads are the entire partial.
+/// With no states to reduce, the last row represents the entire run.
 /// Pack each column directly and combine boundaries in batch coordinates.
 pub(super) fn distinct_runs(
     batch: &ArrayRef,
@@ -276,7 +276,10 @@ pub(super) fn distinct_runs(
         }
     }
     let n = batch.len();
-    let starts = keys
+    if n == 0 {
+        return singleton_groups(batch, keys.to_vec(), &[], ctx).map(Some);
+    }
+    let ends = keys
         .iter()
         .map(|key| {
             let prim = key.as_::<Primitive>().into_owned();
@@ -284,16 +287,18 @@ pub(super) fn distinct_runs(
                 let input = prim.as_slice::<T>();
                 let prev = &input[..n - 1];
                 let curr = &input[1..];
-                BitBuffer::collect_bool_multiversioned_in(
-                    n,
-                    |i| i == 0 || prev[i - 1] != curr[i - 1],
+                let mut ends = BitBufferMut::collect_bool_multiversioned_in(
+                    n - 1,
+                    |i| prev[i] != curr[i],
                     ctx.allocator().clone(),
-                )
+                );
+                ends.append_true();
+                ends.freeze()
             })
         })
         .reduce(|a, b| a | b)
         .expect("at least one grouping key");
-    let mask = Mask::from_buffer(starts);
+    let mask = Mask::from_buffer(ends);
     if !pays(n, mask.true_count(), keys.len(), 0) {
         return singleton_groups(batch, keys.to_vec(), &[], ctx).map(Some);
     }
