@@ -280,12 +280,12 @@ ScandalExec: partitions=1, projection=[count(*), min(orders.amount), sum(orders.
 | `COUNT`, `MIN`, `MAX`, `GROUP BY` keys | `Boolean`, integers, `Float32`/`Float64`, `Decimal32`/`64`/`128`, `Date32`/`Date64`, `Timestamp`, UTF-8, binary |
 | `SUM`, `AVG` | Integers, `Float32`/`Float64`, `Decimal32`/`64`/`128` |
 
-`COUNT(*)` is always supported. `SUM` widens signed integers to `Int64`, unsigned integers to `UInt64`, floats to `Float64`, and decimals within the same bit width.
+`COUNT(*)` is always supported. `SUM` widens signed integers to `Int64`, unsigned integers to `UInt64`, floats to `Float64`, and decimals within the same bit width. Unordered `Float32` and `Float64` `SUM` and `AVG`, plus integer `AVG` widened to `Float64`, bind with permission to regroup additions.
 
 Pushing ungrouped aggregates requires:
 
 - Aggregate rules are installed.
-- Every aggregate is `COUNT`, `MIN`, `MAX`, `SUM`, or `AVG` with non-volatile inputs from the table above, no `ORDER BY`, and no `IGNORE NULLS`.
+- Every aggregate is built-in `COUNT`, `MIN`, `MAX`, `SUM`, or `AVG` with non-volatile inputs from the table above, no `ORDER BY`, and no `IGNORE NULLS`. Aggregates with `ORDER BY` stay in DataFusion.
 - Any `DISTINCT` `COUNT`, `SUM`, or `AVG` aggregates share one `FILTER` clause.
 - Neither `AggregateExec` nor a coalescer directly above partial states carries `fetch`.
 - **Filters.** Any `FilterExec` between `AggregateExec` and `ScandalExec` has no `fetch` and translates as exact. Filters cannot be combined with an input `LIMIT` or `OFFSET`.
@@ -320,7 +320,7 @@ Pushing grouped aggregates or `SELECT DISTINCT` requires:
 - `AggregateExec` is in non-hash-partitioned `Partial` mode or `Single` mode, with no `fetch` and no `output_ordering`.
 - The query uses plain `GROUP BY` or `SELECT DISTINCT`, with no `GROUPING SETS`, `ROLLUP`, or `CUBE`.
 - Every grouping key and aggregate function converts to Vortex with non-volatile inputs and a supported type from the [aggregate type table](#ungrouped-aggregates).
-- Aggregates have no `ORDER BY` or `IGNORE NULLS`, and any `DISTINCT` counts, sums, or averages share one `FILTER` clause.
+- Aggregates have no `ORDER BY` or `IGNORE NULLS`, and any `DISTINCT` counts, sums, or averages share one `FILTER` clause. Unordered floating-point `SUM` and `AVG` bind with permission to regroup additions, while aggregates with `ORDER BY` stay in DataFusion.
 - Filters, input limits, and scan state pass the same checks as [ungrouped aggregates](#ungrouped-aggregates).
 
 On single-partition `Single` mode, the rule wraps `ScandalExec` in `AggregateExec(Final)` so repeated partial keys merge. Runtime join filters on plain grouping keys stay attached to `ScandalExec` when there is no input row limit.
@@ -353,7 +353,7 @@ Attaching `top_n` in the plan requires:
 - Every `ORDER BY` key at the merge is a plain column, and the leading key is a grouping key of a supported order type. A trailing aggregate column is allowed, but a computed sort expression at the merge blocks the rule.
 - `ScandalExec` emits `emit=group_by(...)` with no input row slice, `position`, `limit`, `skip`, `top_n`, or inexact filter.
 
-Seeing `top_n` on `ScandalExec` does not guarantee that ScanDAL publishes a grouped pruning cutoff. Only the leading run of direct, non-float grouping fields can drive pruning. Any fallible filter, grouping key, or aggregate input disables the cutoff, as does an aggregate whose partial states are unsafe to reorder (such as floating-point `SUM`, decimal `SUM`, or `AVG`).
+Seeing `top_n` on `ScandalExec` does not guarantee that ScanDAL publishes a grouped pruning cutoff. Only the leading run of direct, non-float grouping fields can drive pruning. Any fallible filter, grouping key, or aggregate input disables the cutoff. Every grouped aggregate that DataFusion pushes down permits reordered partials, including floating-point `SUM`, decimal `SUM`, and `AVG`.
 
 Pushing grouped `top_n` clears any dynamic filter already attached to `ScandalExec` so only the scan's grouped cutoff prunes partial groups.
 

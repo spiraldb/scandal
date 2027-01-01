@@ -10,7 +10,7 @@ Five file formats ship in `scandal_formats::defaults()`. All five support random
 | --- | --- | --- | --- | --- | --- |
 | Requirements | — | — | — | Checkpointed file, `table` name required | Little-endian files only |
 | Projection | Columns, struct subfields | Columns, struct subfields | Columns, struct subfields | Columns only | Columns, struct subfields |
-| Statistics | Row-group and page min/max, null counts | File and zone min/max, null counts, non-float sums | Constant pages only | Table and segment min/max, null presence | Batch null counts |
+| Statistics | Row-group and page min/max, null counts | File and zone min/max, null counts, stored sums | Constant pages only | Table and segment min/max, null presence | Batch null counts |
 | Finer read units | Pages (offset index) | `Zoned`, `Chunked` layouts | Mini-block chunks, full-zip rows | Row-group segments | Record batches |
 | Bloom / dict pruning | Split-block Bloom filters, all-dict chunks | `vortex.dict` | Page dictionaries | String `Dictionary`, `DictFsst` | Shared IPC dictionaries |
 | Nested types | Struct, list, fixed-size list, map, Variant | Struct, list, list view, flat nested arrays | Struct, list, fixed-size list, map, blob | — | Struct, list, list view, flat fixed-size list |

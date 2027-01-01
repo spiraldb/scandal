@@ -239,7 +239,7 @@ Conditions:
 - Grouped aggregates, not scalar `.select(...)` aggregates, also push on ordinary `.collect(...)` directly beneath a sliced column-name sort as in [Top-N](#top-n).
 - A scalar `.select(...)` must contain only aggregate expressions or `pl.len()`.
 - A `group_by` must be unordered (`maintain_order=False`), with no `group_by_dynamic`, `rolling`, slice, or `map_groups`/`apply`. Every grouping key must be non-nested and reference at least one column.
-- Supported reductions are `pl.len()`, `count()`, integer `sum()` on signed or unsigned integers up to 64 bits, and non-nested `min()` or `max()`. Float and decimal `sum()` stay in Polars.
+- Supported reductions are `pl.len()`, `count()`, integer `sum()` on signed or unsigned integers up to 64 bits, and non-nested `min()` or `max()`. Float `sum()`, decimal `sum()`, and `mean()` stay in Polars.
 - Filtering a reduction's input expression is supported with `.filter(cond)` or `pl.when(cond).then(expr)` with a null default. Filtering the aggregate result after `.agg(...)` does not push down.
 - Conditional row counts are supported as `pl.col("x").filter(cond).len()`.
 - Conditional integer sums also accept `pl.when(cond).then(expr).otherwise(0)` with a literal integer `0` default.

@@ -26,7 +26,7 @@ Sort order is a layout fact and produces no evidence on its own. Knowing that ro
 
 ## Proving rows `in`
 
-Proving a condition `in` skips reading and decoding that filter column. When every condition is `in` across a file and every physical row belongs to the result, exact metadata can answer [aggregates](aggregates.md) such as `COUNT`, `MIN`, `MAX` and exact integer `SUM` without decoding a page.
+Proving a condition `in` skips reading and decoding that filter column. When every condition is `in` across a file and every physical row belongs to the result, stored statistics can answer [aggregates](aggregates.md) such as `COUNT`, `MIN`, `MAX`, `SUM` and `AVG` without decoding a page.
 
 Table 1 shows page-index verdicts for `WHERE day = DATE '2026-03-14' AND status = 'refunded'` on a 50-page row group of `orders` sorted by non-null `day`. Every row in pages 16–32 has that date, pages 15 and 33 mix dates, and the `status` index rules out `'refunded'` on pages 16–27.
 

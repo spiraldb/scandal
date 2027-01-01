@@ -55,7 +55,7 @@ Most techniques below are shared across formats and [hosts](glossary.md#host "Th
 
 | Technique | What ScanDAL does |
 | --- | --- |
-| [Metadata-only aggregation](../internals/aggregates.md) | Emits partial `COUNT`, `MIN`, `MAX` and overflow-safe integer `SUM` states from exact statistics when every row passes. |
+| [Metadata-only aggregation](../internals/aggregates.md) | Emits partial `COUNT`, `MIN`, `MAX`, overflow-safe integer `SUM` and reassociable floating-point `SUM` and `AVG` from statistics when every row passes. |
 | [Min/max group pruning](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/pages.rs) | For a scalar integer aggregate over all rows with one use of the column, such as unfiltered `MIN(x)`, shares the running extremum to skip worse groups. |
 | [Conditional aggregate pruning](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/query.rs) | Derives a scan filter from eligible scalar aggregate guards to skip rows that contribute to no measure. |
 | [Adaptive partial aggregation](../internals/aggregates.md) | Turns off local grouping and streams one-row partials to the host once partial aggregation barely reduces the row count. |

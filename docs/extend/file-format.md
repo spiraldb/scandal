@@ -313,6 +313,8 @@ impl File {
 
 `min_exact` and `max_exact` take a Vortex `Mask` promising that each bound occurs in its group, which enables metadata `MIN` and `MAX` ([Aggregates](../internals/aggregates.md)). Setting a bit for an unattained bound can return a wrong extremum. Clearing a bit withholds that promise.
 
+If a format also publishes per-zone totals in `sum`, each non-null entry promises a complete total in its accumulator type, neither approximate nor overflowed. Ordinary `f64` rounding is allowed for floating-point totals. A published floating-point sum promises NaN propagation by default, so set `sum_skips_nans` when the writer skipped NaNs. Omit the sum if that policy is unknown and NaNs are possible.
+
 ```sh
 cargo run -p tutorial-file-format --bin statistics
 ```

@@ -242,13 +242,13 @@ Grouped Top-N conditions:
 Cutoff sharing across workers has stricter rules than ranking eligibility:
 
 - Plain Top-N still ranks surviving rows when a pushed `WHERE` predicate can throw, but shares no cutoff and skips no files.
-- Grouped Top-N withholds its cutoff when any pushed filter, grouping key, or measure input can throw, when a measure cannot merge reordered partials, or when the leading key is floating-point.
+- Grouped Top-N withholds its cutoff when any pushed filter, grouping key, or measure input can throw, when a measure cannot merge reordered partials, or when the leading key is floating-point. Checked `TINYINT` and `SMALLINT` `sum` or `avg`, and checked `INTEGER` `sum`, withhold the cutoff. Ordinary unordered `FLOAT` and `DOUBLE` `sum` and `avg` permit reordered partials.
 
 To disable grouped Top-N, set `SET scandal_aggregate_pushdown = false`, which disables the grouped aggregate rewrite underneath it. Plain Top-N has no adapter setting.
 
 ## Ungrouped aggregates
 
-Aggregates with no `GROUP BY` move into the scan and remove DuckDB's `UNGROUPED_AGGREGATE` operator. ScanDAL can answer counts and extrema directly from file metadata without decoding pages ([Aggregates](../internals/aggregates.md)).
+Aggregates with no `GROUP BY` move into the scan and remove DuckDB's `UNGROUPED_AGGREGATE` operator. ScanDAL can answer counts, extrema, and eligible sums and averages directly from file metadata without decoding pages ([Aggregates](../internals/aggregates.md)).
 
 ```sql
 SELECT count(*), max(amount)
@@ -261,7 +261,7 @@ SCANDAL_PARQUET
                 max($.amount)
 ```
 
-- Every aggregate must be a built-in `count(*)`, `count`, `min`, `max`, `sum`, `sum_no_overflow`, `avg`, `mean`, or `any_value`, with no `ORDER BY` inside the aggregate and no state export mode.
+- Every aggregate must be a built-in `count(*)`, `count`, `min`, `max`, `sum`, `sum_no_overflow`, `avg`, `mean`, or `any_value`, with no `ORDER BY` inside the aggregate and no state export mode. Compensated floating-point aggregates such as `fsum` and `favg`, and aggregates with `ORDER BY`, stay in DuckDB.
 - Only projections, `WHERE` filters, or constant `LIMIT`/`OFFSET` may sit between `UNGROUPED_AGGREGATE` and the scan.
 - The scan must be a `scandal_*` scan with no `WITH ORDINALITY`, `SAMPLE`, `UNNEST`, or explicit row-group ordering.
 - Every intervening `WHERE` filter must push into the scan.
@@ -278,7 +278,7 @@ SCANDAL_PARQUET
 | `min`, `max` | Most types, no `LIST` or `ARRAY` |
 | `any_value` | Most types |
 
-Signed integers cover `TINYINT` through `BIGINT`, excluding unsigned integers and `HUGEINT`. `DECIMAL` sums require a `DECIMAL(38, scale)` output type. `BOOLEAN` sums push only on a direct scan column without `FILTER` or a computed argument. `min`, `max`, and `any_value` exclude `UNION`, `VARIANT`, `UUID`, fixed-size binary, and native geometry, including inside nested structs, lists, and maps.
+Signed integers cover `TINYINT` through `BIGINT`, excluding unsigned integers and `HUGEINT`. `DECIMAL` sums require a `DECIMAL(38, scale)` output type. Ordinary unordered `FLOAT` and `DOUBLE` `sum`, `sum_no_overflow`, `avg`, and `mean` bind with permission to regroup additions. `BOOLEAN` sums push only on a direct scan column without `FILTER` or a computed argument. `min`, `max`, and `any_value` exclude `UNION`, `VARIANT`, `UUID`, fixed-size binary, and native geometry, including inside nested structs, lists, and maps.
 
 Two ungrouped shapes keep `UNGROUPED_AGGREGATE` above the scan so DuckDB performs the final merge or division:
 
@@ -327,7 +327,7 @@ HASH_GROUP_BY
 ```
 
 - The query must use a single grouping set covering all `GROUP BY` keys (no `ROLLUP`, `CUBE`, multiple `GROUPING SETS`, or `GROUPING()`).
-- Every aggregate must be a built-in `count(*)`, `count`, `min`, `max`, `sum`, `sum_no_overflow`, `avg`, or `mean`, excluding `any_value`, with no `ORDER BY` inside the aggregate and no state export mode.
+- Every aggregate must be a built-in `count(*)`, `count`, `min`, `max`, `sum`, `sum_no_overflow`, `avg`, or `mean`, excluding `any_value`, with no `ORDER BY` inside the aggregate and no state export mode. Compensated floating-point aggregates such as `fsum` and `favg`, and aggregates with `ORDER BY`, stay in DuckDB.
 - Any `DISTINCT` aggregate must be `count(DISTINCT ...)`. Multiple `count(DISTINCT ...)` aggregates must share the same `FILTER (WHERE ...)` clause.
 - Only projections, `WHERE` filters, or constant `LIMIT`/`OFFSET` may sit between `HASH_GROUP_BY` and the scan.
 - The scan must be a `scandal_*` scan with no `WITH ORDINALITY`, `SAMPLE`, `UNNEST`, or explicit row-group ordering.
@@ -344,7 +344,7 @@ HASH_GROUP_BY
 | `sum`, `sum_no_overflow`, `avg`, `mean` | Signed integers, `FLOAT`, `DOUBLE`, `DECIMAL` |
 | `min`, `max` | Most types, no `LIST` or `ARRAY` |
 
-Signed integers cover `TINYINT` through `BIGINT`, excluding unsigned integers and `HUGEINT`. `DECIMAL` sums require a `DECIMAL(38, scale)` output type. Grouping keys, `min`, and `max` exclude `UNION`, `VARIANT`, `UUID`, fixed-size binary, and native geometry, including inside nested structs, lists, and maps.
+Signed integers cover `TINYINT` through `BIGINT`, excluding unsigned integers and `HUGEINT`. `DECIMAL` sums require a `DECIMAL(38, scale)` output type. Ordinary unordered `FLOAT` and `DOUBLE` `sum`, `sum_no_overflow`, `avg`, and `mean` bind with permission to regroup additions. Grouping keys, `min`, and `max` exclude `UNION`, `VARIANT`, `UUID`, fixed-size binary, and native geometry, including inside nested structs, lists, and maps.
 
 Switch off with `SET scandal_aggregate_pushdown = false`. The default is `true`.
 

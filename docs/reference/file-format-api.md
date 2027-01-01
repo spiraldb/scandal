@@ -42,7 +42,8 @@ Every [`Span`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/s
 | `null_count` | `Option<ArrayRef>` (`u64`) | Exact nulls per zone (`<= zone_len`) |
 | `nan_count` | `Option<ArrayRef>` (`u64`) | Exact NaNs per zone (`null_count + nan_count <= zone_len`) |
 | `min_exact`, `max_exact` | `Option<Mask>` | Set bits certify an attained non-null bound |
-| `sum` | `Option<ArrayRef>` | Exact per-zone sum without overflow or rounding |
+| `sum` | `Option<ArrayRef>` | Complete per-zone total in accumulator type, `f64` rounding allowed |
+| `sum_skips_nans` | `bool` | `true` when a published float sum skips NaNs |
 | `distinct_count` | `Option<ArrayRef>` (`u64`) | Exact distinct non-null values (`<= zone_len - null_count`) |
 | `estimated_distinct` | `Option<ArrayRef>` (`u64`) | Planning estimate of distinct non-null values |
 
@@ -177,12 +178,12 @@ ScanDAL answers unfiltered and per-zone aggregates from plan density and [`ZoneT
 | `ZoneColumns::null_count` | `COUNT(col)`, `NULL_COUNT(col)`, all-null `MIN`/`MAX`/`SUM` | [`scandal-parquet/src/stats.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-parquet/src/stats.rs) |
 | `ZoneColumns::nan_count` | `NAN_COUNT(col)`, NaN-skipping `COUNT(col)`, NaN-propagating float `MIN`/`MAX` | [`scandal-vortex/src/stats/zone_table.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-vortex/src/stats/zone_table.rs) |
 | `ZoneColumns::min_exact`, `max_exact` (`Option<Mask>`) | `MIN(col)` and `MAX(col)` | [`scandal-vortex/src/stats/zone_table.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-vortex/src/stats/zone_table.rs) |
-| `ZoneColumns::sum` | `SUM(col)` when accumulator cannot overflow | [`scandal-vortex/src/stats/zone_table.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-vortex/src/stats/zone_table.rs) |
+| `ZoneColumns::sum`, `sum_skips_nans` | Overflow-safe integer `SUM(col)` and reassociable float `SUM(col)`/`AVG(col)` | [`scandal-vortex/src/stats/zone_table.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-vortex/src/stats/zone_table.rs) |
 | `ZoneColumns::distinct_count` | `SELECT DISTINCT col` over non-null `ColumnPlan::dict` | [`scandal-parquet/src/stats.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-parquet/src/stats.rs) |
 
 **Floats and exact bounds.** On float columns, `ZoneTable::claim` clears `min_exact` and `max_exact` unless `nan_count == Some(0)` and the bound is nonzero. NaN-skipping `COUNT(col)` requires `nan_count` in addition to `null_count`. Setting `min_exact` or `max_exact` on an unattained bound silently returns a wrong `MIN` or `MAX`.
 
-**Sums.** `ZoneTable::try_new` accepts integer-to-integer, bool-to-integer, integer-to-scale-0 decimal, and same-scale decimal-to-decimal sums, and rejects float sums. A zero sum also requires proof that the zone is not all-null (such as `null_count < rows` or an attained extremum). An inaccurate or overflowed `sum` silently returns a wrong `SUM`.
+**Sums.** `ZoneTable::try_new` accepts integer-to-integer, bool-to-integer, integer-to-scale-0 decimal, same-scale decimal-to-decimal, and float-to-`f64` sums. Publishing a sum promises a complete total in its accumulator type, neither approximate nor overflowed, with ordinary `f64` rounding allowed for floats. A published float sum propagates NaNs by default, so set `sum_skips_nans` to `true` when the writer skipped NaNs. Omit the sum if that policy is unknown and NaNs are possible. `ZoneTable::from_zones` rejects zones that mix `sum_skips_nans` policies. ScanDAL folds a float sum only when the host permits reassociation and NaN handling agrees. Floating-point `AVG` also needs `null_count`, plus `nan_count` when counts skip NaNs. A zero sum also needs proof that the zone is not all-null, from `null_count < rows`, an attained extremum, or for floats a non-zero `nan_count` or `distinct_count`. An approximate, overflowed, or mislabeled `sum` silently returns a wrong `SUM` or `AVG`.
 
 **Constant zones.** When a nonempty zone (`rows > 0`) has `min == upper` and zero nulls (from `null_count == Some(0)` or a non-nullable type), ScanDAL treats it as a single constant even without `min_exact` or `max_exact`. It then folds arbitrary aggregates through the accumulator's constant path. For float columns, this also requires `nan_count == Some(0)` and a nonzero bound.
 

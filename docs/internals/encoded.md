@@ -54,11 +54,11 @@ For a returned column, we keep the transformed entries with the dictionary and s
 
 ## Aggregates
 
-An integer sum avoids plain values whenever file statistics settle it under the host's overflow rules or the encoding has a direct sum. Vortex multiplies a run's value by its length and a constant by its row count. We expand and add only when no direct path exists or the sum could overflow. `MIN` and `MAX` also run on dictionaries, runs and several other encodings.
+A sum avoids plain values whenever file statistics settle it or the encoding has a direct kernel. Vortex's `Sum` and `SumV2` kernels multiply a run's value by its length and a constant by its row count for both integers and floats. For checked 64-bit integers, we expand and add when the sum could overflow. `MIN` and `MAX` also run on dictionaries, runs and several other encodings.
 
 Grouping by one dictionary column indexes accumulators by code instead of hashing values. On Parquet without a filter, `SELECT status, count(*) … GROUP BY status` counts codes without writing them out as a column. A run of repeated codes adds its length to one counter. [Aggregates](aggregates.md) covers when to group in the scan.
 
-Floating-point sums depend on the order of additions, so a total stored in the file can't replace adding the values.
+A floating-point sum uses a stored total only when the host permits regrouping additions and the statistic's `NaN` handling agrees. That same permission enables direct dictionary-indexed float sums in grouped scans and constant folding of integer-to-float casts. Without it, grouped float sums gather per-group lists and fall back to the aggregate function directly.
 
 ## Handing over to the host
 
