@@ -557,16 +557,28 @@
 +    }
 +    if multi && (!p.counts || p.screen > 0) { return (.None, false) }
      if p.sets_of.len() + p.grouping.len() + p.joins.len() + p.trees.len() + p.spreads.len() + p.lambdas.len() + p.heaps.len() > 0 { return (.None, false) }
-@@ -2228,2 +2234,3 @@
+@@ -2228,2 +2234,6 @@
      }
++    // A text copy and separate fetches for an aggregate and its key can
++    // use different registers for the same scan column.
++    let source: Vec<Option<u64>> = Vec.filled<Option<u64>>(if multi { p.meta.len() } else { 0 }, .None)
 +    let several: bool = false
      let fetched: Vec<u32> = []
-@@ -2236,3 +2243,3 @@
+@@ -2236,4 +2246,5 @@
                  if x.cond is .Some(_) || x.args[0] != p.rows { return (.None, false) }
 -                if col is .Some(prev) && prev != c { return (.None, false) }
 +                if col is .Some(prev) && prev != c { several = true }
                  col = .Some(c)
-@@ -2248,5 +2255,8 @@
++                if multi { source[x.dst.to_u64()] = .Some(c) }
+                 fetched.push(x.dst)
+@@ -2242,2 +2253,6 @@
+                 if x.cond is .Some(_) || p.calls[t].op != .Copy || x.args.len() != 1 || !fetched.contains(x.args[0]) { return (.None, false) }
++                if multi {
++                    let origin: Option<u64> = source[x.args[0].to_u64()]
++                    source[x.dst.to_u64()] = origin
++                }
+                 copied.push(x.dst)
+@@ -2248,5 +2263,14 @@
      let .Some(c) = col else { return (.None, false) }
 -    let key_reg: u32 = p.grouped_by()[0]
 -    if !fetched.contains(key_reg) && !copied.contains(key_reg) { return (.None, false) }
@@ -577,6 +589,12 @@
 +        if !fetched.contains(key_reg) && !copied.contains(key_reg) { return (.None, false) }
 +        if p.meta[key_reg.to_u64()].typ is .Nested(_) | .Interval { return (.None, false) }
 +    }
++    if multi {
++        let keys: Vec<Option<u64>> = [source[r.to_u64()] for r in p.grouped_by()]
++        for r in fetched {
++            if !keys.contains(source[r.to_u64()]) { return (.None, false) }
++        }
++    }
      for s in p.states {
 --- a/pkg/exec/weighted.blood
 +++ b/pkg/exec/weighted.blood
@@ -585,7 +603,14 @@
 -/// Answers [[scan.Sink.weighted]] / [[scan.Sink.weighted_mapped]] for a single-column `GROUP BY`
 +/// Answers [[scan.Sink.weighted]] / [[scan.Sink.weighted_mapped]] for a `GROUP BY`
  /// worker where each row `i` of `b` represents `weights[i]` identical rows.
-@@ -62,3 +62,3 @@
+@@ -32,3 +32,5 @@
+ ) -> bool {
+-    if s.error is .Some(_) || shared.outlet is .Some(_) { return false }
++    // Decline a probe, but preserve an earlier failure during delivery.
++    if s.error is .Some(_) { return weights.len() > 0 }
++    if shared.outlet is .Some(_) { return false }
+     let p: view Prog = shared.cx.progs[s.branch]
+@@ -62,3 +64,3 @@
      let by: view Vec<u32> = p.grouped_by()
 -    s.check_key(by[0], n)
 +    for key in by { s.check_key(key, n) }
