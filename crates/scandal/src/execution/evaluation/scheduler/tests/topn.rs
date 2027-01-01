@@ -1081,7 +1081,7 @@ fn grouped_mixed_order_matches_final_merge_with_nulls() {
 fn nested_resident_bounds_rank_reads_and_keep_cross_file_ties() {
     let keys = [9i64, 2, 1, 2];
     let mut files = vec![];
-    for (file, pair) in keys.chunks_exact(2).enumerate() {
+    for (file, pair) in keys.as_chunks::<2>().0.iter().enumerate() {
         let groups: Vec<_> = pair
             .iter()
             .enumerate()
