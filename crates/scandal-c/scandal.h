@@ -467,17 +467,23 @@ typedef struct scandal_unnest {
     scandal_bytes element_filter; /* optional, over the element alone as the root */
     scandal_bytes post_filter;    /* optional, over that row */
     scandal_bytes projection;     /* over that row */
-    /* Expand additional lists side by side to each parent's longest length.
-     * All elements become nullable. Use post_filter for the padded row and
-     * leave element_filter empty when zip_paths_len is nonzero. */
+} scandal_unnest;
+
+/* Set emit.kind to SCANDAL_ZIPPED_UNNEST and emit.unnest to &request.first.
+ * Expand additional lists side by side to each parent's longest length.
+ * All elements become nullable. Use post_filter for the padded row and
+ * leave element_filter empty when zip_paths_len is nonzero. */
+typedef struct scandal_zipped_unnest {
+    scandal_unnest first;
     const scandal_list_path *zip_paths;
     size_t zip_paths_len;
-} scandal_unnest;
+} scandal_zipped_unnest;
 
 typedef int32_t scandal_emit_kind;
 #define SCANDAL_PROJECT   ((scandal_emit_kind)0)
 #define SCANDAL_AGGREGATE ((scandal_emit_kind)1)
 #define SCANDAL_UNNEST    ((scandal_emit_kind)2)
+#define SCANDAL_ZIPPED_UNNEST ((scandal_emit_kind)3)
 
 /* PROJECT evaluates projection on passing rows. UNNEST expands a list as above.
  * AGGREGATE emits keys k0, k1, ... and partials a0, a1, ... in request order.
@@ -491,7 +497,7 @@ typedef struct scandal_emit {
     size_t keys_len;
     const scandal_agg_request *measures;
     size_t measures_len;
-    const scandal_unnest *unnest; /* UNNEST */
+    const scandal_unnest *unnest; /* UNNEST or ZIPPED_UNNEST */
 } scandal_emit;
 
 /* Use the host's float order. ZEROS_EQUAL uses total order except for signed

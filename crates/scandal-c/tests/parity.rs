@@ -265,20 +265,22 @@ fn zipped_unnest_preserves_parent_positions_and_padding() {
         names: &sibling,
         len: 1,
     };
-    let spec = scandal_unnest {
-        list_path: &name,
-        list_path_len: 1,
-        projection: other.as_slice().into(),
+    let spec = scandal_zipped_unnest {
+        first: scandal_unnest {
+            list_path: &name,
+            list_path_len: 1,
+            projection: other.as_slice().into(),
+            ..Default::default()
+        },
         zip_paths: &additional,
         zip_paths_len: 1,
-        ..Default::default()
     };
     compare(
         &plan,
         Emit::unnest(unnest),
         scandal_emit {
-            kind: SCANDAL_UNNEST,
-            unnest: &spec,
+            kind: SCANDAL_ZIPPED_UNNEST,
+            unnest: std::ptr::from_ref(&spec).cast(),
             ..Default::default()
         },
     );

@@ -89,7 +89,13 @@ impl scandal_emit {
                         .map(|req| req.bind(decoder, root, ordered))
                         .collect::<VortexResult<_>>()?,
                 }),
-                SCANDAL_UNNEST => Ok(Emit::unnest(get(self.unnest).bind(decoder, root)?)),
+                SCANDAL_UNNEST => Ok(Emit::unnest(get(self.unnest).bind(decoder, root, &[])?)),
+                SCANDAL_ZIPPED_UNNEST => {
+                    // The first field of the extended descriptor has the original layout.
+                    let spec = get(self.unnest.cast::<scandal_zipped_unnest>());
+                    let paths = slice(spec.zip_paths, spec.zip_paths_len);
+                    Ok(Emit::unnest(spec.first.bind(decoder, root, paths)?))
+                }
                 kind => vortex_bail!("invalid emit kind {kind}"),
             }
         }
@@ -127,7 +133,12 @@ impl scandal_agg_request {
 }
 
 impl scandal_unnest {
-    unsafe fn bind(&self, decoder: &mut Decoder<'_>, root: &DType) -> VortexResult<UnnestSpec> {
+    unsafe fn bind(
+        &self,
+        decoder: &mut Decoder<'_>,
+        root: &DType,
+        siblings: &[scandal_list_path],
+    ) -> VortexResult<UnnestSpec> {
         let null_handling = match self.null_handling {
             SCANDAL_DROP => UnnestNullHandling::Drop,
             SCANDAL_PRESERVE_NULLS => UnnestNullHandling::PreserveNulls,
@@ -143,7 +154,7 @@ impl scandal_unnest {
                     .collect::<VortexResult<FieldPath>>()
             };
             let list_path = path(self.list_path, self.list_path_len)?;
-            let zip_paths = slice(self.zip_paths, self.zip_paths_len)
+            let zip_paths = siblings
                 .iter()
                 .map(|p| path(p.names, p.len))
                 .collect::<VortexResult<Vec<_>>>()?;
