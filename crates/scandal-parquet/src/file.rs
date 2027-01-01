@@ -10,8 +10,7 @@ use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema_by_columns};
 use parquet::basic::{ConvertedType, Repetition};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::Type;
-use scandal::condition::MembershipClause;
-use scandal::condition::{Membership, ZoneColumns, ZoneTable};
+use scandal::condition::{ZoneColumns, ZoneTable};
 use scandal::plan::FieldOrdinal;
 use scandal::plan::{
     Cell, Children, FieldIds, FieldPath, FloatOrder, NullsOrder, Order, Plan, SortDirection,
@@ -469,18 +468,6 @@ fn column_chunk(
     Ok(plan)
 }
 
-#[derive(Debug)]
-struct Bloom(Arc<Option<ParquetBloom>>);
-
-impl Membership for Bloom {
-    fn excludes(&self, clause: &MembershipClause) -> bool {
-        self.0
-            .as_ref()
-            .as_ref()
-            .is_some_and(|filter| filter.excludes(clause))
-    }
-}
-
 /// One independently priced range covers the header and bitset.
 pub(crate) fn bloom(
     footer: &Arc<Footer>,
@@ -500,18 +487,33 @@ pub(crate) fn bloom(
         return None;
     }
     let span = footer.need(&(start..end)).ok()?;
-    let owner = Arc::clone(footer);
+    let parsed = Cell::keyed_range(
+        span,
+        column.bloom_filter_length().is_some(),
+        |bytes, &exact| {
+            Ok(Step::Ready(
+                ParquetBloom::decode(bytes, exact)?,
+                bytes.len(),
+            ))
+        },
+    );
+    let descriptor = column.column_descr_ptr();
     let physical = dtype.clone();
     let session = footer.session.clone();
-    let cell = Cell::read(Cell::bytes(span), move |bytes| {
-        let filter = Arc::new(ParquetBloom::decode(&bytes, owner.column(group, leaf)?)?);
+    let cell = Cell::read(parsed, move |filter| {
         let table = ZoneTable::try_new(
             physical.clone(),
             [rows].into(),
             ZoneColumns::default(),
             &mut session.create_execution_ctx(),
         )?;
-        Ok(Step::Ready(table.with_membership(Bloom(filter)), 0))
+        Ok(Step::Ready(
+            table.with_membership(ParquetBloom {
+                filter,
+                descriptor: Arc::clone(&descriptor),
+            }),
+            0,
+        ))
     });
     Some(cell.promote(dtype, output))
 }

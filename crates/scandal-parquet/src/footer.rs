@@ -1,6 +1,6 @@
 //! From the end of a file to its plan.
 
-mod compact;
+pub(crate) mod compact;
 mod groups;
 mod index;
 #[cfg(test)]
