@@ -38,7 +38,7 @@ static void remote_close(local *h) {
         transfer_free(r, t);
     }
     if (r->multi) curl_multi_cleanup(r->multi);
-    free(r->url);
+    curl_free(r->url);
     free(r);
     h->remote = NULL;
 }
@@ -62,7 +62,7 @@ static bool remote_open(local *h) {
     const char *origin = getenv("SCANDAL_S3_ENDPOINT");
     const char *key = h->name + 5;
     const char *slash = strchr(key, '/');
-    if (!slash || slash == key || !slash[1] || strpbrk(key, "?#")) return false;
+    if (!slash || slash == key || !slash[1]) return false;
     if (!origin) origin = "";
     const char *hosts[] = {"http://127.0.0.1:", "http://localhost:", "http://[::1]:"};
     const char *port = NULL;
@@ -75,9 +75,15 @@ static bool remote_open(local *h) {
 
     remote *r = h->remote = calloc(1, sizeof(*r));
     if (!r || !(r->multi = curl_multi_init())) return false;
-    size_t n = strlen(origin) + strlen(key) + 2;
-    if (!(r->url = malloc(n))) return false;
-    snprintf(r->url, n, "%s/%s", origin, key);
+    // Blood strips occurrence tags with plain_url. The remaining S3 key is
+    // raw text. Encode it once, preserving path separators and numeric names.
+    CURLU *url = curl_url();
+    if (!url) return false;
+    bool valid = !curl_url_set(url, CURLUPART_URL, origin, 0) &&
+                 !curl_url_set(url, CURLUPART_PATH, key - 1, CURLU_URLENCODE) &&
+                 !curl_url_get(url, CURLUPART_URL, &r->url, 0);
+    curl_url_cleanup(url);
+    if (!valid) return false;
     CURL *e = request(r);
     if (!e) return false;
     long status = 0;

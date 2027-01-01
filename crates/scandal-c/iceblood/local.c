@@ -1,5 +1,5 @@
 // Linux host for Iceblood's worker threads. All filesystem and clock calls
-// stay here. The Blood side consumes slices of at most parquet.BATCH rows.
+// stay here. Blood supplies the maximum slice length.
 #define _POSIX_C_SOURCE 200809L
 #include "scandal_table.h"
 #include "scandal_iceblood.h"
@@ -206,8 +206,10 @@ local *ibsc_open(ib_session *s, const char *path, size_t len) {
     if (!h->name || strlen(h->name) != len) goto fail;
     h->object.name = bytes(h->name);
     h->format = scandal_formats_of(s->formats, h->object.name);
-    if (!h->format) h->format = scandal_formats_named(s->formats, bytes("Parquet"), &h->error);
-    if (!h->format) goto fail;
+    if (!h->format) {
+        fprintf(stderr, "ScanDAL: no registered file reader matches the path extension\n");
+        goto fail;
+    }
     h->alignment = scandal_format_alignment(h->format);
     if (!strncmp(h->name, "s3://", 5)) {
 #ifdef IBSC_S3
@@ -331,7 +333,7 @@ static bool fetch(local *h, bool idle) {
     }
     if (done != span.len) {
         free(buf);
-        scandal_read_fail(read, &sent, bytes("incomplete Parquet read"));
+        scandal_read_fail(read, &sent, bytes("incomplete local file read"));
         return true;
     }
     scandal_buffer buffer = {.data = buf, .len = done, .release = free, .owner = buf};
@@ -382,18 +384,6 @@ int32_t ibsc_field(uint64_t handle, uint64_t index, uint8_t *buf, size_t cap) {
     memcpy(buf, name, len);
     buf[len] = 0;
     return kind;
-}
-
-int64_t ibsc_file_rows(uint64_t handle) {
-    local *h = (local *)(uintptr_t)handle;
-    if (!discover(h)) return -1;
-    uint64_t rows = scandal_plan_count(h->plan).physical;
-    return rows <= INT64_MAX ? (int64_t)rows : -1;
-}
-
-int64_t ibsc_file_size(uint64_t handle) {
-    local *h = (local *)(uintptr_t)handle;
-    return h && h->size <= INT64_MAX ? (int64_t)h->size : -1;
 }
 
 static bool positions(local *h, const scandal_batch *batch) {
