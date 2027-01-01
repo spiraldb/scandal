@@ -3,7 +3,6 @@
 use scandal_list::Resolved;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::builtins::ArrayBuiltins;
-use vortex_array::dtype::Field;
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_err};
@@ -61,18 +60,7 @@ impl Expansion {
         let input = self.input_dtype(counts.is_some());
         let mut elements = Vec::new();
         for ((path, list), map) in self.paths().zip(&inputs).zip(&maps) {
-            if input.is_some_and(|dtype| {
-                path.parts()
-                    .iter()
-                    .try_fold(dtype.clone(), |ty, field| {
-                        let Field::Name(name) = field else {
-                            return None;
-                        };
-                        let fields = ty.as_struct_fields_opt()?;
-                        fields.field_by_index(fields.find(name)?)
-                    })
-                    .is_some()
-            }) {
+            if input.is_some_and(|dtype| path.resolve(dtype.clone()).is_some()) {
                 elements.push((
                     path.parts(),
                     padded(&list.elements, map, &widths, len, ctx)?,

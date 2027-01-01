@@ -277,6 +277,21 @@ fn zipped_lists_pad_before_filtering_and_counting_the_limit() {
             vec![Some(4), Some(4), Some(3)],
         ]
     );
+    // The unprojected sibling can extend the result, but only its offsets matter.
+    let mut only_a = spec.clone();
+    only_a.projection = pack([("a", col("a"))], NonNullable).bind(&row).unwrap();
+    let (rows, reads) = Ask {
+        workers: 1,
+        plan: plan.clone(),
+        filter: None,
+        rows: None,
+        wanted: Wanted::All,
+        emit: Some(Emit::unnest(only_a)),
+    }
+    .reads(None)
+    .unwrap();
+    assert_eq!(rows.len(), 6);
+    assert_eq!(reads, [0, 20, 100]);
     let spec = spec.with_post_filter(gt(col("a"), lit(1i64)).bind(&row).unwrap());
     assert_eq!(run(spec, Wanted::First(1)), [vec![Some(2), None, Some(2)]]);
 }

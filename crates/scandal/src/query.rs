@@ -292,12 +292,14 @@ impl BoundQuery {
                 let (masks, paths) = ScanMasks::split_unnest_masks(&spec);
                 let dependencies = fields.read(
                     paths
-                        .into_iter()
+                        .iter()
+                        .cloned()
                         .chain(spec.paths().cloned().map(FieldMask::Exact)),
                 )?;
                 let root_expr = BoundExpression::new_root(root.clone());
                 let input = fields.input(&dependencies, &root_expr)?;
-                let expansion = Expansion::bind(*spec, masks, &row, &element, &mut fields, &list)?;
+                let expansion =
+                    Expansion::bind(*spec, masks, &paths, &row, &element, &mut fields, &list)?;
                 (input, Output::Unnest(Arc::new(expansion)))
             }
             Emit::Aggregate {

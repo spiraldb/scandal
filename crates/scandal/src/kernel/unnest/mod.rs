@@ -35,13 +35,20 @@ use vortex_array::dtype::{FieldMask, FieldPath};
 use vortex_array::expr::BoundExpression;
 use vortex_functions::list_transform::ListTransform;
 
+/// Siblings need their own field masks but share the same expanded rows.
+#[derive(Clone)]
+pub(crate) struct Sibling {
+    pub column: usize,
+    path: FieldPath,
+    pub masks: Vec<FieldMask>,
+}
+
 /// The predicate and output share the same element coordinates. Only the
 /// parent fields needed to decide a post-filter are required before a limit.
 #[derive(Clone)]
 pub(crate) struct Expansion {
     pub list_path: FieldPath,
-    pub zip_paths: Vec<FieldPath>,
-    pub zip_columns: Vec<usize>,
+    pub siblings: Vec<Sibling>,
     pub null_handling: crate::plan::UnnestNullHandling,
     pub element_filter: Option<BoundExpression>,
     pub post_filter: Option<VortexResult<BoundExpression>>,
@@ -57,12 +64,13 @@ pub(crate) struct Expansion {
 
 impl Expansion {
     fn paths(&self) -> impl Iterator<Item = &FieldPath> {
-        std::iter::once(&self.list_path).chain(&self.zip_paths)
+        std::iter::once(&self.list_path).chain(self.siblings.iter().map(|s| &s.path))
     }
 
     pub fn bind(
         mut spec: UnnestSpec,
         masks: UnnestMaskSplit,
+        references: &[FieldMask],
         row: &DType,
         element: &DType,
         fields: &mut Fields,
@@ -95,14 +103,21 @@ impl Expansion {
             &dependencies,
             &BoundExpression::new_root(fields.root.dtype.clone()),
         )?;
-        let mut zip_columns = Vec::with_capacity(spec.zip_paths.len());
-        for path in &spec.zip_paths {
+        let mut siblings = Vec::with_capacity(spec.zip_paths.len());
+        for path in spec.zip_paths {
             let field = fields.named(path.parts())?;
-            zip_columns.push(fields.take_list(&field));
+            let masks = path
+                .parts()
+                .iter()
+                .fold(references.to_vec(), |masks, part| masks.step(part));
+            siblings.push(Sibling {
+                column: fields.take_list(&field),
+                path,
+                masks,
+            });
         }
         Ok(Self {
-            zip_columns,
-            zip_paths: spec.zip_paths,
+            siblings,
             count,
             column: fields.take_list(list),
             element: element.clone(),
@@ -229,7 +244,7 @@ impl Expansion {
         if m == 0 {
             return Ok(None);
         }
-        if !self.zip_paths.is_empty() {
+        if !self.siblings.is_empty() {
             return self.zip(decoded, counts, exec_ctx);
         }
         let input = ListInput::read(&decoded.array, &self.list_path, exec_ctx)?;

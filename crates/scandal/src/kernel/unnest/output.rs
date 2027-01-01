@@ -144,7 +144,7 @@ impl Expansion {
         let ends_arr = build_ends_array(&ends, total, ctx.allocator());
         let mut parent = (self.masks.project_parent
             || self.null_handling.preserves_nulls()
-            || !self.zip_paths.is_empty())
+            || !self.siblings.is_empty())
         .then(|| decoded.array.clone());
         if parents.len() != decoded.array.len() {
             let mask =
