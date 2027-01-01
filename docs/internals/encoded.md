@@ -58,7 +58,7 @@ A sum avoids plain values whenever file statistics settle it or the encoding has
 
 Grouping by one dictionary column indexes accumulators by code instead of hashing values. On Parquet without a filter, `SELECT status, count(*) ... GROUP BY status` counts codes straight from RLE headers without unpacking a column of codes: a run of repeated codes adds its length to one counter, and bit-packed blocks unpack a few codes at a time. [Aggregates](aggregates.md) covers when to group in the scan.
 
-When the host permits regrouping floating-point additions ([Aggregates](aggregates.md)), grouped scans accumulate float sums directly in dictionary-indexed slots and fold integer-to-float casts over constants. Without that permission, grouped float sums gather per-group lists and call the aggregate function directly.
+When the host permits regrouping floating-point additions ([Aggregates](aggregates.md)), grouped scans accumulate float sums directly in dictionary-indexed slots and fold integer-to-float casts over constants. Without that permission, we emit one partial per row so the host can add each group’s values in order.
 
 ## Handing over to the host
 
