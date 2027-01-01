@@ -202,15 +202,40 @@ int main(int argc, char **argv) {
     // still yields filtered slices, as does an ineligible filtered sum.
     const uint64_t survivors = stats[3];
     const uint8_t empty[] = "eq col 12:SearchPhrase str 0:";
+    // Every surviving row has a null flag, but still contributes to COUNT(*)
+    // and the sum of projected phrase lengths plus one.
+    const uint8_t nullable[] = "case ne col 12:SearchPhrase str 0: nullint int 1";
+    for (int none = 0; none <= 1; ++none) {
+        h = ibsc_open(session, argv[1], strlen(argv[1]));
+        assert(h && !ibsc_project(h, (const uint8_t *)"flag", 4, nullable, sizeof(nullable) - 1));
+        assert(!ibsc_count_only(h, 0));
+        assert(!ibsc_project(h, (const uint8_t *)"SearchPhrase", 12, (const uint8_t *)"skip", 4));
+        assert(!ibsc_project(h, (const uint8_t *)"size", 4, projection, sizeof(projection) - 1));
+        assert(!ibsc_filter(h, filter, sizeof(filter) - 1));
+        if (none) assert(!ibsc_filter(h, empty, sizeof(empty) - 1));
+        assert(!ibsc_request(h, 0));
+        while ((n = ibsc_next(h, 127)) == -2) {}
+        assert(n == -3 && ibsc_whole(h) == rows && !ibsc_answer(h, 1));
+        while ((n = ibsc_next(h, 127)) == -2) {}
+        assert(n == (none ? 0 : -4) && ibsc_whole(h) == (none ? 0 : survivors));
+        for (size_t i = 0; i < 2; ++i) {
+            assert(!ibsc_sum(h, i, &hi, &lo, &valid_rows));
+            assert(!hi && !lo && !valid_rows);
+        }
+        assert(!ibsc_sum(h, 2, &hi, &lo, &valid_rows));
+        assert(!hi && lo == (none ? 0 : flat_bytes + survivors));
+        assert(valid_rows == (none ? 0 : survivors));
+        assert(!ibsc_next(h, 127) && !h->stats.rows);
+        ibsc_close(h);
+    }
+
     enum { NO_INPUT, PHRASE_INPUT, NO_MATCH, DECLINE, TEXT_SUM };
     for (int mode = NO_INPUT; mode <= TEXT_SUM; ++mode) {
         h = ibsc_open(session, argv[1], strlen(argv[1]));
         assert(h);
-        if (mode == TEXT_SUM)
-            assert(!ibsc_project(h, (const uint8_t *)"SearchPhrase", 12, NULL, 0));
-        else if (mode == DECLINE)
+        if (mode == DECLINE)
             assert(!ibsc_project(h, (const uint8_t *)"size", 4, projection, sizeof(projection) - 1));
-        else if (mode == PHRASE_INPUT)
+        else if (mode == PHRASE_INPUT || mode == TEXT_SUM)
             assert(!ibsc_project(h, (const uint8_t *)"SearchPhrase", 12, NULL, 0));
         else if (mode != NO_INPUT)
             assert(!ibsc_project(h, (const uint8_t *)"SearchPhrase", 12, (const uint8_t *)"skip", 4));
