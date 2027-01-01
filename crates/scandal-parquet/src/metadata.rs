@@ -3,7 +3,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::errors::ParquetError;
 use parquet::file::metadata::ParquetMetaData;
-use parquet::schema::types::Type as SchemaType;
+use parquet::schema::types::{SchemaDescPtr, Type as SchemaType};
 use scandal::plan::FieldOrdinal;
 use std::ops::Range;
 use std::sync::Arc;
@@ -140,7 +140,7 @@ pub fn arrow_schema_to_vortex_dtype(
 #[derive(Clone, Debug)]
 pub struct ParquetSchemaMap {
     pub(crate) signed_decimal_bytes: bool,
-    arrow_meta: ArrowReaderMetadata,
+    parquet_schema: SchemaDescPtr,
     arrow_schema: SchemaRef,
     vortex_dtype: DType,
     root_leaf_ranges: Arc<[Range<usize>]>,
@@ -195,18 +195,32 @@ impl ParquetSchemaMap {
 
         Ok(Self {
             signed_decimal_bytes: Self::writer_compares_signed_bytes(metadata),
-            arrow_meta,
+            parquet_schema: metadata.file_metadata().schema_descr_ptr(),
             arrow_schema,
             vortex_dtype,
             root_leaf_ranges: Arc::from(root_leaf_ranges),
         })
     }
 
-    /// Returns the cached `ArrowReaderMetadata` built without destructive `with_schema` overrides (preserves `INT96`!).
-    #[must_use]
-    pub fn arrow_metadata(&self) -> &ArrowReaderMetadata {
-        &self.arrow_meta
+    pub(crate) fn parquet_schema(&self) -> &SchemaDescPtr {
+        &self.parquet_schema
     }
+
+    pub(crate) fn plain(&self) -> bool {
+        self.arrow_schema.fields().iter().all(|field| {
+            field.extension_type_name().is_none()
+                && !field.data_type().is_nested()
+                && !matches!(field.data_type(), DataType::Dictionary(..))
+        })
+    }
+
+    pub(crate) fn for_writer(&self, metadata: &ParquetMetaData) -> Self {
+        Self {
+            signed_decimal_bytes: Self::writer_compares_signed_bytes(metadata),
+            ..self.clone()
+        }
+    }
+
     fn count_leaves(tp: &SchemaType) -> usize {
         if tp.is_primitive() {
             1
