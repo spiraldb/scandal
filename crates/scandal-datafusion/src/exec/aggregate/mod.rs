@@ -181,12 +181,34 @@ impl ScandalAggExpr {
     }
 
     pub(crate) const fn output_width(&self) -> usize {
-        if matches!(self, Self::AvgPartial { .. }) {
-            2
-        } else {
-            1
+        self.outputs().len()
+    }
+
+    pub(super) const fn outputs(&self) -> &'static [Output] {
+        match self {
+            Self::CountStar | Self::CountCol { .. } | Self::CountExpr { .. } => &[Output::Count],
+            Self::DistinctInt64 { .. } => &[Output::DistinctInt64],
+            Self::DistinctKey { .. } => &[Output::DistinctKey],
+            Self::AvgPartial { .. } => &[Output::AvgCount, Output::Value],
+            Self::AvgSingle { .. } => &[Output::AvgSingle],
+            Self::Min { .. }
+            | Self::MinExpr { .. }
+            | Self::Max { .. }
+            | Self::MaxExpr { .. }
+            | Self::Sum { .. }
+            | Self::SumExpr { .. } => &[Output::Value],
         }
     }
+}
+
+/// DataFusion fields in schema order. AVG uses a nullable count in partial mode.
+pub(super) enum Output {
+    Count,
+    Value,
+    AvgCount,
+    AvgSingle,
+    DistinctInt64,
+    DistinctKey,
 }
 
 pub(super) fn top_field_ordinal(
@@ -354,48 +376,39 @@ pub fn output_agg_batch(
             .next()
             .ok_or_else(|| DataFusionError::Internal("Missing aggregate slot".into()))
     };
-    for agg in aggs {
+    for output in aggs.iter().flat_map(ScandalAggExpr::outputs) {
         let value = next()?;
         let target = output_schema
             .fields()
             .get(columns.len())
             .ok_or_else(|| DataFusionError::Internal("Missing aggregate output field".into()))?
             .data_type();
-        match agg {
-            ScandalAggExpr::DistinctKey { .. } => {
+        match output {
+            Output::DistinctKey => {
                 return Err(DataFusionError::Internal(
                     "a DISTINCT key requires a grouped partial".into(),
                 ));
             }
-            ScandalAggExpr::DistinctInt64 { .. } => {
+            Output::DistinctInt64 => {
                 let state = value
                     .ok_or_else(|| DataFusionError::Internal("Missing DISTINCT state".into()))?;
                 columns.push(DistinctCount::arrow_state(&state, target)?);
             }
-            ScandalAggExpr::CountStar
-            | ScandalAggExpr::CountCol { .. }
-            | ScandalAggExpr::CountExpr { .. } => {
+            Output::Count => {
                 let count = i64::try_from(count_value(value.as_ref())?)
                     .map_err(|_| DataFusionError::Execution("COUNT overflowed i64".into()))?;
                 columns.push(Arc::new(Int64Array::from(vec![count])));
             }
-            ScandalAggExpr::Min { .. }
-            | ScandalAggExpr::MinExpr { .. }
-            | ScandalAggExpr::Max { .. }
-            | ScandalAggExpr::MaxExpr { .. }
-            | ScandalAggExpr::Sum { .. }
-            | ScandalAggExpr::SumExpr { .. } => {
+            Output::Value => {
                 columns.push(output_array(ctx, value.as_ref(), target)?);
             }
-            ScandalAggExpr::AvgPartial { sum_data_type, .. } => {
+            Output::AvgCount => {
                 let count = count_value(value.as_ref())?;
-                let sum = output_array(ctx, next()?.as_ref(), sum_data_type)?;
                 columns.push(Arc::new(UInt64Array::from(vec![
                     (count != 0).then_some(count),
                 ])));
-                columns.push(sum);
             }
-            ScandalAggExpr::AvgSingle { .. } => {
+            Output::AvgSingle => {
                 let count = count_value(value.as_ref())?;
                 let sum = output_scalar(ctx, next()?.as_ref(), &DataType::Float64)?;
                 let avg = match sum {
