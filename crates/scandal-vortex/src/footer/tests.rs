@@ -172,19 +172,20 @@ fn repeated_scans_bind_once_until_a_registry_changes() -> VortexResult<()> {
                 Ok(bytes.clone())
             },
             || unreachable!(),
-        )
-        .unwrap();
-        opened.resident_zones(FieldOrdinal(0), &session).unwrap()
+        )?;
+        opened
+            .resident_zones(FieldOrdinal(0), &session)
+            .ok_or_else(|| vortex_err!("missing zones"))
     };
     BINDS.set(0);
     SCHEMAS.set(0);
-    let zones = scan(1);
-    assert!(Arc::ptr_eq(&zones, &scan(1)));
+    let zones = scan(1)?;
+    assert!(Arc::ptr_eq(&zones, &scan(1)?));
     assert_eq!((BINDS.get(), SCHEMAS.get()), (1, 1));
-    assert!(!Arc::ptr_eq(&zones, &scan(2)));
+    assert!(!Arc::ptr_eq(&zones, &scan(2)?));
     assert_eq!((BINDS.get(), SCHEMAS.get()), (2, 1));
     scandal::session::register_scan_plugins(&session);
-    assert!(!Arc::ptr_eq(&zones, &scan(1)));
-    assert_eq!((BINDS.get(), SCHEMAS.get(), reads), (3, 2, 2));
+    assert!(!Arc::ptr_eq(&zones, &scan(1)?));
+    assert_eq!((BINDS.get(), SCHEMAS.get(), reads), (3, 1, 2));
     Ok(())
 }

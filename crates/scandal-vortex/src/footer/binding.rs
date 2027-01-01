@@ -29,6 +29,7 @@ type Snapshot = Arc<dyn Any + Send + Sync>;
 
 pub(super) struct Schema {
     pub bytes: FlatBuffer,
+    plain: Option<DType>,
     resolved: arc_swap::ArcSwapOption<Resolved>,
 }
 
@@ -40,8 +41,17 @@ struct Resolved {
 
 impl Schema {
     pub(super) fn parse(bytes: &[u8]) -> Option<Arc<Self>> {
+        let bytes = FlatBuffer::align_from(ByteBuffer::copy_from(bytes));
+        // Verification checks nested extensions too. A schema that resolves
+        // without plugins has one interpretation across sessions.
+        let plain = DType::from_flatbuffer(bytes.clone(), &VortexSession::empty()).ok();
+        #[cfg(test)]
+        if plain.is_some() {
+            super::SCHEMAS.set(super::SCHEMAS.get() + 1);
+        }
         Some(Arc::new(Self {
-            bytes: FlatBuffer::align_from(ByteBuffer::copy_from(bytes)),
+            bytes,
+            plain,
             resolved: Default::default(),
         }))
     }
@@ -49,6 +59,9 @@ impl Schema {
     // Viewed fields deserialize lazily. Give them an immutable copy of the
     // type registry so an open file cannot switch interpretations mid-scan.
     pub(super) fn dtype(&self, source: &VortexSession) -> VortexResult<DType> {
+        if let Some(plain) = &self.plain {
+            return Ok(plain.clone());
+        }
         let types = source.get::<DTypeSession>().registry().snapshot();
         let unknown = source.allows_unknown();
         if let Some(found) = self.resolved.load().as_ref()
