@@ -193,6 +193,10 @@ static bool remote_suffixes(local *h, scandal_buffer *out) {
     size_t next = 0;
     while (next < count || r->active) {
         while (next < count && remote_capacity(h)) {
+            if (h->listing && !h->listing->urls[next]) {
+                ++next;
+                continue;
+            }
             transfer *t = calloc(1, sizeof(*t));
             if (!t) return false;
             t->object = next++;
@@ -221,6 +225,10 @@ static bool remote_suffixes(local *h, scandal_buffer *out) {
 static bool submit(local *h, scandal_read *read) {
     remote *r = h->remote;
     scandal_span span = scandal_read_span(read);
+    if (h->listing && span.object < h->listing->len && !h->listing->urls[span.object]) {
+        local_read(h, read);
+        return true;
+    }
     uint64_t size = h->listing && span.object < h->listing->len
                         ? h->listing->sizes[span.object]
                         : (!h->listing && !span.object ? h->size : 0);

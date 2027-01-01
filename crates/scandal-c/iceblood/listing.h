@@ -49,8 +49,7 @@ int32_t ibsc_add(local *h, const char *path, size_t len) {
     h->failed = true;
     if (l->len == SCANDAL_MAX_FILES || !path || !len || memchr(path, 0, len)) return -1;
     bool s3 = len >= 5 && !memcmp(path, "s3://", 5);
-    if (l->len && l->s3 != s3) return -1;
-    l->s3 = s3;
+
     if (l->len == l->capacity) {
         size_t cap = l->capacity ? l->capacity * 2 : 1;
         scandal_object *objects = realloc(l->objects, cap * sizeof(*objects));
@@ -60,6 +59,7 @@ int32_t ibsc_add(local *h, const char *path, size_t len) {
     }
     char *name = strndup(path, len);
     if (!name) return -1;
+    l->remote_count += s3;
     l->objects[l->len++] = (scandal_object){.name = bytes(name)};
     h->failed = false;
     return 0;
@@ -98,6 +98,7 @@ static bool remote_listing(local *h) {
     if (curl_multi_setopt(h->remote->multi, CURLMOPT_MAX_TOTAL_CONNECTIONS,
                           (long)h->config.reads)) return false;
     for (size_t i = 0; i < l->len; ++i) {
+        if (l->fds && l->fds[i] >= 0) continue;
         l->urls[i] = remote_url((const char *)l->objects[i].name.data);
         if (!l->urls[i]) return false;
     }
@@ -105,7 +106,7 @@ static bool remote_listing(local *h) {
     if (!buffers) return false;
     bool ok = remote_suffixes(h, buffers);
     for (size_t i = 0; i < l->len; ++i) {
-        if (ok) ok = listing_load(h, i, l->sizes[i], &buffers[i]);
+        if (ok && l->urls[i]) ok = listing_load(h, i, l->sizes[i], &buffers[i]);
         if (buffers[i].release) buffers[i].release(buffers[i].owner);
     }
     free(buffers);
@@ -125,24 +126,27 @@ int32_t ibsc_finish(local *h) {
         .host = l->session->host, .memory = l->session->memory,
         .objects = l->objects, .objects_len = l->len
     };
-    if (l->s3) {
-#ifdef IBSC_S3
-        h->config.resources.link = scandal_object_store();
-        if (!remote_listing(h)) return -1;
-#else
-        return -1;
-#endif
-    } else {
-        h->config.reads = 1;
+    if (l->remote_count) h->config.resources.link = scandal_object_store();
+    else h->config.reads = 1;
+    if (l->remote_count < l->len) {
         l->fds = malloc(l->len * sizeof(*l->fds));
         if (!l->fds) return -1;
         for (size_t i = 0; i < l->len; ++i) l->fds[i] = -1;
         for (size_t i = 0; i < l->len; ++i) {
             struct stat st;
-            l->fds[i] = open((const char *)l->objects[i].name.data, O_RDONLY | O_CLOEXEC);
+            const char *path = (const char *)l->objects[i].name.data;
+            if (!strncmp(path, "s3://", 5)) continue;
+            l->fds[i] = open(path, O_RDONLY | O_CLOEXEC);
             if (l->fds[i] < 0 || fstat(l->fds[i], &st) ||
                 !listing_load(h, i, st.st_size, NULL)) return -1;
         }
+    }
+    if (l->remote_count) {
+#ifdef IBSC_S3
+        if (!remote_listing(h)) return -1;
+#else
+        return -1;
+#endif
     }
     if (!(h->builder = ibq_new())) return -1;
     h->failed = false;
@@ -161,7 +165,7 @@ static scandal_progress listing_step(local *h) {
             idle = true;
             scandal_read *read;
 #ifdef IBSC_S3
-            if (h->remote) {
+            if (h->remote && l->urls[i]) {
                 while (remote_capacity(h) && (read = scandal_load_next_read(load)))
                     if (!submit(h, read)) return SCANDAL_IDLE;
                 break;

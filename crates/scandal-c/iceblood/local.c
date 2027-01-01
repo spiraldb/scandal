@@ -69,7 +69,7 @@ typedef struct {
 
 typedef struct listing {
     int *fds;
-    bool s3;
+    size_t remote_count;
 #ifdef IBSC_S3
     char **urls;
     uint64_t *sizes;
@@ -151,6 +151,8 @@ static void wait_for_progress(local *h) {
     syscall(SYS_futex, &h->wake->generation, FUTEX_WAIT_PRIVATE, h->observed, &timeout, NULL, 0);
     atomic_fetch_sub(&h->wake->waiters, 1);
 }
+
+static void local_read(local *h, scandal_read *read);
 
 #ifdef IBSC_S3
 #include "remote.h"
@@ -264,7 +266,6 @@ void ibsc_close(local *h) {
 #ifdef IBSC_S3
     remote_close(h);
 #endif
-    listing_free(h->listing);
     scandal_error_free(h->error);
     scandal_format_free(h->format);
     scandal_iceblood_release(h->vectors);
@@ -272,6 +273,7 @@ void ibsc_close(local *h) {
     scandal_scan_free(h->scan);
     scandal_plan_free(h->plan);
     scandal_load_free(h->load);
+    listing_free(h->listing);
     if (h->builder) ibq_free(h->builder);
     if (h->fd >= 0) close(h->fd);
     release(NULL, h->positions, h->capacity * sizeof(uint64_t), _Alignof(uint64_t));
