@@ -520,3 +520,14 @@ fn distinct_tuple_run_ends_cross_a_bitmap_word() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn two_recurrences_of_a_hot_key_do_not_imply_a_small_domain() {
+    // Three separated strata share one key. All other four-row runs are unique.
+    let width = 480;
+    let decision = shape(SAMPLE * width, 1, 0, |i| match i / width {
+        0 | 64 | 128 => 0,
+        _ => i / 4,
+    });
+    assert!(matches!(decision, Shape::Runs));
+}
