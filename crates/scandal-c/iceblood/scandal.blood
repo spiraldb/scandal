@@ -11,7 +11,14 @@ priv fn scandal_nonempty(col: Column) -> bool {
 /// only for direct distinct counts with no remaining pipeline steps.
 /// serve_too clears it when another pipeline shares the scan.
 priv fn scandal_can_group(spec: ScanSpec) -> bool {
-    if !spec.totals || spec.in_order || spec.order is .Some(_) || spec.brief || spec.limit_exact != 0 ||
+    if spec.order is .Some(o) {
+        // A nonzero want proves no intervening step can discard a group input.
+        if !o.distinct || spec.columns.len() < 2 || !scandal_can_count_places(spec, o) ||
+           spec.columns.any(|c: Column| -> bool { c.scandal_expr.len() > 0 }) { return false }
+        let key: view Column = spec.columns[o.col]
+        if key.uuid || !(key.kind == .Str || scandal_order_key(key)) { return false }
+    } else if spec.brief { return false }
+    if !spec.totals || spec.in_order || spec.limit_exact != 0 ||
        spec.numbers is .Some(_) || spec.members.len() > 0 || spec.inside.len() > 0 ||
        spec.among.len() > 0 || spec.inner.len() > 0 || spec.fields.len() > 0 || spec.search.len() > 0 { return false }
     // Integer ranges bind through sc_range. The sink must accept weights
@@ -251,6 +258,14 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
         }
         if (once || weighted) && objstore.ScanDAL.sc_group(h, 0) != 0 {
             fail bad_table(f.url, "ScanDAL grouped count request failed")
+        }
+        // Rank tuples only after the sink accepts their COUNT(*) weights.
+        // The incomplete order keeps every tie for the remaining sort keys.
+        if weighted && spec.order is .Some(o) {
+            if objstore.ScanDAL.sc_topn(h, o.col, if o.descending { 1 } else { 0 }, if o.nulls_first { 1 } else { 0 }, o.want) != 0 {
+                fail bad_table(f.url, "ScanDAL grouped TopN request failed")
+            }
+            text_order = .None
         }
     }
     if aggregate && !totals && !once && !weighted && w.sink.drops_repeats(shared) && scandal_can_distinct(spec) {
