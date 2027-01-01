@@ -146,28 +146,39 @@ int main(int argc, char **argv) {
     // from nonempty ones. Each partial may independently emit either tuple.
     const uint8_t tag[] = "int 17";
     const uint8_t flag[] = "case eq col 12:SearchPhrase str 0: nullint int 23";
-    h = ibsc_open(session, argv[1], strlen(argv[1]));
-    assert(h && !ibsc_project(h, (const uint8_t *)"tag", 3, tag, sizeof(tag) - 1));
-    assert(!ibsc_project(h, (const uint8_t *)"flag", 4, flag, sizeof(flag) - 1));
-    assert(ibsc_group(h, 2) < 0);
-    assert(!ibsc_group(h, 1));
-    uint64_t empty_groups = 0, nonempty_groups = 0;
-    while ((n = ibsc_next(h, 1)) != 0) {
-        if (n == -2) continue;
-        assert(n == 1 && !ibsc_valid(h, 0, words, 1));
-        assert(!ibsc_ints(h, 0, values, 1) && values[0] == 17);
-        int32_t missing = ibsc_valid(h, 1, words, 1);
-        assert(missing >= 0);
-        if (missing) ++empty_groups;
-        else {
-            assert(!ibsc_ints(h, 1, values, 1) && values[0] == 23);
-            ++nonempty_groups;
+    for (int distinct = 0; distinct <= 1; ++distinct) {
+        h = ibsc_open(session, argv[1], strlen(argv[1]));
+        assert(h && ibsc_group(h, 0) < 0);
+        assert(!ibsc_project(h, (const uint8_t *)"tag", 3, tag, sizeof(tag) - 1));
+        assert(!ibsc_project(h, (const uint8_t *)"flag", 4, flag, sizeof(flag) - 1));
+        assert(ibsc_group(h, 2) < 0);
+        assert(!ibsc_group(h, distinct));
+        uint64_t empty_groups = 0, nonempty_groups = 0;
+        while ((n = ibsc_next(h, 1)) != 0) {
+            if (n == -2) continue;
+            assert(n == 1 && !ibsc_valid(h, 0, words, 1));
+            assert(!ibsc_ints(h, 0, values, 1) && values[0] == 17);
+            int32_t missing = ibsc_valid(h, 1, words, 1);
+            assert(missing >= 0);
+            uint64_t weight = 1;
+            assert(ibsc_weights(h, &weight, 0) < 0);
+            if (distinct) assert(ibsc_weights(h, &weight, 1) < 0);
+            else {
+                int64_t sum = ibsc_weights(h, &weight, 1);
+                assert(sum > 0 && (uint64_t)sum == weight);
+            }
+            if (missing) empty_groups += weight;
+            else {
+                assert(!ibsc_ints(h, 1, values, 1) && values[0] == 23);
+                nonempty_groups += weight;
+            }
         }
+        assert(empty_groups && empty_groups <= rows - stats[3]);
+        assert(nonempty_groups && nonempty_groups <= stats[3]);
+        if (distinct) assert(empty_groups + nonempty_groups < rows);
+        else assert(empty_groups == rows - stats[3] && nonempty_groups == stats[3]);
+        ibsc_close(h);
     }
-    assert(empty_groups && empty_groups <= rows - stats[3]);
-    assert(nonempty_groups && nonempty_groups <= stats[3]);
-    assert(empty_groups + nonempty_groups < rows);
-    ibsc_close(h);
 
     // Totals retain host slot numbers when only a derived value is needed.
     h = ibsc_open(session, argv[1], strlen(argv[1]));
@@ -307,6 +318,29 @@ int main(int argc, char **argv) {
         assert(seen == (mode == 0 ? 7u : mode == 1 ? 5u : 0u));
         ibsc_close(h);
     }
+    // Each selected phrase is unique. Match the full tuple in any partial order.
+    h = ibsc_open(session, argv[1], strlen(argv[1]));
+    assert(h && !ibsc_project(h, (const uint8_t *)"UserID", 6, NULL, 0));
+    assert(!ibsc_project(h, (const uint8_t *)"SearchPhrase", 12, NULL, 0));
+    assert(!ibsc_only(h, requested, 3) && !ibsc_group(h, 0));
+    unsigned matched = 0;
+    while ((n = ibsc_next(h, 1)) != 0) {
+        if (n == -2) continue;
+        uint64_t weight;
+        assert(n == 1 && ibsc_weights(h, &weight, 1) == 1 && weight == 1);
+        assert(!ibsc_ints(h, 0, values, 1));
+        int64_t len = ibsc_text(h, 1, ends, 1);
+        assert(len >= 0);
+        uint8_t *data = malloc(len + 1);
+        assert(data && !ibsc_copy(h, 1, data, len));
+        size_t i = 0;
+        while (i < 3 && (strlen(phrases[i]) != (size_t)len || memcmp(data, phrases[i], len))) ++i;
+        assert(i < 3 && values[0] == users[i] && !(matched & (1u << i)));
+        matched |= 1u << i;
+        free(data);
+    }
+    assert(matched == 7 && h->weighted_rows == 3);
+    ibsc_close(h);
     for (size_t i = 0; i < 3; ++i) free(phrases[i]);
 
     // Map each entry to its byte length. Translation across short slices
