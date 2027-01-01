@@ -524,6 +524,7 @@ int32_t ibsc_group(local *h, int32_t distinct) {
 }
 
 int32_t ibsc_measures(local *h, size_t i, int32_t flags) {
+    if (!h->load || h->mode != PROJECT) return -1;
     i = column(h, i);
     return ibq_measures(h->builder, i, flags);
 }

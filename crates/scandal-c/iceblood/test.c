@@ -185,6 +185,7 @@ int main(int argc, char **argv) {
         assert(!ibsc_project(h, (const uint8_t *)"flag", 4, flag, sizeof(flag) - 1));
         assert(ibsc_group(h, 2) < 0);
         assert(!ibsc_group(h, distinct));
+        assert(ibsc_measures(h, 0, 1) < 0);
         assert(ibsc_project(h, (const uint8_t *)"UserID", 6, NULL, 0) < 0);
         uint64_t empty_groups = 0, nonempty_groups = 0;
         while ((n = ibsc_next(h, 1)) != 0) {
@@ -467,6 +468,7 @@ int main(int argc, char **argv) {
             if (n == -2) continue;
             if (n == -3) {
                 assert(ibsc_whole(h) == rows && !offers++);
+                assert(ibsc_measures(h, 0, 0) < 0);
                 assert(!ibsc_answer(h, mode >= 2));
             } else if (n == -4) {
                 int64_t high;
