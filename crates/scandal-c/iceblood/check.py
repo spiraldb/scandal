@@ -61,6 +61,10 @@ def query(binary, sql, key=None, *, options=(), expected_files=files, expression
             if sum(payload) != 10 or any(n <= 0 for n in payload):
                 raise AssertionError(f"expected ten winner payload rows: {passes}")
         offers = re.findall(rb"scandal topn=0 column=\d+ descending=(\d) nulls_first=\d want=(\d+) file=", result.stderr)
+        if key == "pooled places":
+            bounds = re.findall(rb"scandal range=\d+ lo=-?\d+ hi=(-?\d+) file=", result.stderr)
+            if offers != [(b"0", b"3")] * len(paths) or b"1" not in bounds:
+                raise AssertionError(f"missing pooled cutoff at the tied key: {result.stderr!r}")
         if key == "text page" and offers != [(b"1", b"13")] * len(paths):
             raise AssertionError(f"missing text Top-N request: {offers}")
         if key == "ordered page" and offers != [(b"1", b"17")] * len(paths):
@@ -351,7 +355,24 @@ def check_filtered_files(directory):
             raise AssertionError(f"{sql}: {actual!r} != {expected!r}")
 
 
+def check_pooled_places(directory):
+    # Each file contributes one best place. Three files establish a cutoff
+    # at 1, and every later file can still improve the secondary key.
+    names = [f"places_{i}.parquet" for i in range(6)]
+    for i, name in enumerate(names):
+        rows = f"(NULL, 0), (1, {i}), (2, 0), (3, 0), (4, 0)"
+        query(args.native, f"COPY (SELECT * FROM (VALUES {rows}) t(k, v)) "
+                           f"TO '{directory}/{name}' (FORMAT PARQUET)")
+    sql = (f'SELECT k, v FROM "{directory}/places_*.parquet" '
+           'ORDER BY k NULLS LAST, v DESC LIMIT 3')
+    expected = query(args.native, sql, workers=2)
+    actual, _ = query(args.patched, sql, "pooled places", expected_files=names, workers=2)
+    if actual != expected:
+        raise AssertionError(f"pooled places: {actual!r} != {expected!r}")
+
+
 with tempfile.TemporaryDirectory() as directory:
+    check_pooled_places(directory)
     check_distinct_text(directory)
     check_integer_groups(directory)
     check_weighted_tuples(directory)
