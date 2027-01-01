@@ -182,6 +182,7 @@ def check_integer_groups(directory):
     for aggregates, predicate, weight in [
         ("COUNT(*), COUNT(k), SUM(k)", "", 8),
         ("COUNT(*)", "WHERE k <> 0", 5),
+        ("COUNT(*)", "WHERE k <> 0 AND ABS(k) > 3", 0),
         ("COUNT(*), COUNT(DISTINCT k)", "", 0),
     ]:
         sql = f'SELECT k, {aggregates} FROM "{path}" {predicate} GROUP BY k ORDER BY k'
@@ -348,8 +349,14 @@ with tempfile.TemporaryDirectory() as directory:
         expected = query(args.native, sql)
         filtered_count = int(expected.splitlines()[-1]) if key in ("C1", "C20") else None
         actual, counts = query(args.patched, sql, key, total_rows=filtered_count)
-        if key in ("C5", "C33", "C34") and not (counts["weighted_rows"] == input_rows > counts["exported_rows"] > 0):
+        if key in ("C5", "C15", "C33", "C34") and not (counts["weighted_rows"] == input_rows > counts["exported_rows"] > 0):
             raise AssertionError(f"{key}: missing grouped counts: {counts}")
+        if key == "C7":
+            groups = csv.reader(io.StringIO(expected.decode()))
+            next(groups)
+            qualifying = sum(int(row[1]) for row in groups)
+            if not 0 < counts["exported_rows"] < counts["weighted_rows"] == qualifying:
+                raise AssertionError(f"expected integer groups over {qualifying} qualifying rows: {counts}")
         if key == "C12" and not (0 < counts["exported_rows"] < counts["weighted_rows"] == nonempty < input_rows):
             raise AssertionError(f"expected grouped counts over {nonempty} qualifying rows: {counts}")
         if key == "C0":
