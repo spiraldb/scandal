@@ -29,15 +29,17 @@ async fn fetch(store: &dyn ObjectStore, key: &ObjPath, span: Span) -> VortexResu
 struct Readers {
     scan: Scan,
     queue: ReaderQueue,
+    wake: Arc<Notify>,
     store: Arc<dyn ObjectStore>,
     key: ObjPath,
 }
 
 impl Readers {
-    fn spawn_readers(self: &Arc<Self>) {
+    fn spawn_readers(self: &Arc<Self>, reads: &mut JoinSet<()>) {
+        while reads.try_join_next().is_some() {}
         for slot in self.queue.fill(&self.scan) {
             let readers = Arc::clone(self);
-            tokio::spawn(async move {
+            reads.spawn(async move {
                 // Claim the read only when the executor starts this task.
                 let Some(mut read) = slot.next_read(&readers.scan, now()) else {
                     return;
@@ -47,7 +49,7 @@ impl Readers {
                     let bytes = fetch(readers.store.as_ref(), &readers.key, read.span()).await;
                     read.complete_timed(sent, now, bytes);
                     let next = readers.scan.next_read(now());
-                    readers.spawn_readers();
+                    readers.wake.notify_one();
                     let Some(next) = next else { break };
                     read = next;
                 }
@@ -94,12 +96,13 @@ async fn main() -> VortexResult<()> {
     }
     {
         let r = Arc::clone(&reader_wake);
-        config.reader = Arc::new(move || r.notify_waiters());
+        config.reader = Arc::new(move || r.notify_one());
     }
 
     let readers = Arc::new(Readers {
         scan: Scan::open(plan, query, config)?,
         queue: ReaderQueue::default(),
+        wake: reader_wake,
         store,
         key,
     });
@@ -108,10 +111,10 @@ async fn main() -> VortexResult<()> {
     let driver = Arc::clone(&readers);
     let mut wake_driver = JoinSet::new(); // Dropping the set aborts the task on every exit.
     wake_driver.spawn(async move {
+        let mut reads = JoinSet::new();
         loop {
-            let notified = reader_wake.notified();
-            driver.spawn_readers();
-            notified.await;
+            driver.spawn_readers(&mut reads);
+            driver.wake.notified().await;
         }
     });
 
@@ -132,7 +135,7 @@ async fn main() -> VortexResult<()> {
                 // Register before stepping so an early wake still counts.
                 let notified = progress.notified();
                 let step = worker.step(now)?;
-                readers.spawn_readers();
+                readers.wake.notify_one();
                 match step {
                     Progress::Output(batch) => {
                         worker.handoff(None);
