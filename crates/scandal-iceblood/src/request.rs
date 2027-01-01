@@ -344,9 +344,61 @@ impl Builder {
 
 #[cfg(test)]
 mod tests {
-    use super::{Builder, Wanted};
+    use super::{Builder, Partial, Wanted};
     use crate::ibq_topn;
+    use vortex_array::dtype::{DType, Nullability};
+    use vortex_array::scalar::Scalar;
     use vortex_expr::col;
+    use vortex_temporal::datetime::{Date, TimeUnit, Timestamp, TimestampOptions};
+
+    #[test]
+    fn temporal_totals_follow_host_units_and_require_exact_conversion() {
+        let timestamp = |unit, tz, raw: i64| {
+            Scalar::extension::<Timestamp>(TimestampOptions { unit, tz }, Scalar::from(raw))
+        };
+        let accepts = |value: &Scalar, flags| {
+            let schema = DType::struct_(
+                [("event", value.dtype().as_nullable())],
+                Nullability::NonNullable,
+            );
+            let mut request = Builder::default();
+            request.names.push("event".into());
+            request.projections.push(vec![]);
+            request.measures.push(flags);
+            request.can_sum(&schema, false)
+        };
+        let partial = Partial {
+            count: 1,
+            ..Default::default()
+        };
+        for (value, expected) in [
+            (
+                Scalar::extension::<Date>(TimeUnit::Days, Scalar::from(-7i32)),
+                -7,
+            ),
+            (timestamp(TimeUnit::Seconds, None, -7), -7_000_000),
+            (timestamp(TimeUnit::Milliseconds, None, -7), -7_000),
+            (timestamp(TimeUnit::Microseconds, None, -7), -7),
+        ] {
+            for flags in [2, 4, 6] {
+                assert!(accepts(&value, flags));
+            }
+            assert!(!accepts(&value, 7));
+            assert_eq!(partial.extremum(&value).unwrap(), Some(expected));
+            let null = Scalar::null(value.dtype().as_nullable());
+            assert_eq!(Partial::default().extremum(&null).unwrap(), None);
+            assert!(partial.extremum(&null).is_err());
+        }
+        for value in [
+            timestamp(TimeUnit::Nanoseconds, None, 1),
+            timestamp(TimeUnit::Seconds, Some("UTC".into()), 1),
+        ] {
+            assert!(!accepts(&value, 6));
+            assert!(partial.extremum(&value).is_err());
+        }
+        let overflow = timestamp(TimeUnit::Seconds, None, i64::MAX);
+        assert!(partial.extremum(&overflow).is_err());
+    }
 
     #[test]
     fn grouped_top_n_keeps_count_and_rejects_input_limits() {
