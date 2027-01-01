@@ -1,5 +1,3 @@
-//! See ../step1.rs for opening the footer and driving the worker.
-
 use std::sync::Arc;
 
 use scandal::plan::Emit;

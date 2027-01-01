@@ -6,7 +6,7 @@ license.workspace = true
 publish = false
 
 [[bin]]
-name = "step5"
+name = "sql"
 required-features = ["datafusion"]
 
 [features]

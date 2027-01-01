@@ -1,5 +1,3 @@
-//! See ../step2.rs for binding the filter and projection.
-
 use scandal::scan::Scan;
 use scandal::session::new_scan_session;
 use tutorial_engine::{daily_refunds, local_config, open_orders, run_serial};

@@ -1,5 +1,3 @@
-//! See ../step1.rs for the reader.
-
 use tutorial_file_format::{
     Layout,
     Selection::{All, HighIds, Refunded},

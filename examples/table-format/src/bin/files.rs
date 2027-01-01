@@ -1,5 +1,3 @@
-//! See ../step1.rs for Mini and how it defers opening each footer.
-
 use tutorial_table_format::{Exact, Orders, VortexResult, col, eq, lit, scan};
 
 fn main() -> VortexResult<()> {

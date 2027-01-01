@@ -1,11 +1,11 @@
 //! Mini reads the same manifest structure at each step. The fixtures supply
 //! progressively more information about the files.
+mod bounds;
+mod deletes;
+mod evolution;
 mod fixture;
 mod host;
-mod step1;
-mod step2;
-mod step3;
-mod step4;
+mod table;
 
 pub use fixture::Orders;
 pub use host::scan;

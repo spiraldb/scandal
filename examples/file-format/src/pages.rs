@@ -1,21 +1,25 @@
 use std::sync::Arc;
 
-use scandal::plan::{Cell, ColumnPlan};
+use scandal::plan::{Cell, ColumnPlan, Plan};
 use vortex_array::dtype::{DType, Nullability::NonNullable, PType};
 use vortex_error::VortexResult;
 
 use crate::File;
-use crate::fixture::Range;
+use crate::fixture::{Footer, Group, Range};
 
 const PAGE_ROWS: u64 = 1_000;
 
 impl File {
-    pub(crate) fn refine(
-        &self,
-        whole: ColumnPlan,
-        rows: u64,
-        range: Range,
-    ) -> VortexResult<ColumnPlan> {
+    pub(crate) fn paged_plan(&self, footer: Footer) -> VortexResult<Plan> {
+        let Footer { groups, bounds } = footer;
+        let plan = self.groups(groups, Self::paged_ids, Self::dictionary)?;
+        self.with_statistics(plan, &bounds)
+    }
+
+    fn paged_ids(&self, group: &Group) -> VortexResult<ColumnPlan> {
+        let whole = self.ids(group)?;
+        let rows = group.rows;
+        let range = group.ids;
         if rows <= PAGE_ROWS {
             return Ok(whole);
         }
@@ -32,7 +36,7 @@ impl File {
                     off: range.off + start * 8,
                     len: len * 8,
                 };
-                Ok(Arc::new(file.ids(len, page)?))
+                Ok(Arc::new(file.id_range(len, page)?))
             },
         )?;
         whole.with_refine(Cell::ready(Arc::new(fine)))

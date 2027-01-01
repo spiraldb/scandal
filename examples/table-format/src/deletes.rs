@@ -24,11 +24,20 @@ fn delete_positions(span: Span) -> Cell<RowSet> {
 }
 
 pub(crate) struct Deletes {
-    pub span: Span,
-    pub count: u64,
+    span: Span,
+    count: u64,
 }
 
 impl Deletes {
+    pub fn new(object: usize, size: u64, count: u64) -> VortexResult<Self> {
+        let span = Span {
+            object: object.try_into()?,
+            offset: 0,
+            len: size.try_into()?,
+        };
+        Ok(Self { span, count })
+    }
+
     pub fn live_count(&self, rows: u64, count: Count) -> VortexResult<Count> {
         vortex_ensure!(self.count <= rows, "delete count exceeds rows");
         Ok(count.deleting(self.count, self.count))

@@ -1,5 +1,3 @@
-//! See ../step3.rs for how deletes change the count and mask rows.
-
 use tutorial_table_format::{Exact, Orders, VortexResult, col, eq, lit, scan};
 
 fn main() -> VortexResult<()> {

@@ -1,13 +1,18 @@
 use std::sync::Arc;
 
 use scandal::plan::{Cell, Children, ColumnPlan, Plan, Span, Step};
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::builders::{ArrayBuilder, VarBinViewBuilder};
 use vortex_array::dtype::{DType, Nullability::NonNullable, PType};
 use vortex_array::memory::MemorySessionExt;
+use vortex_array::validity::Validity;
+use vortex_array::{ArrayRef, IntoArray};
+use vortex_buffer::{BufferAllocatorRef, BufferMut};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
-use crate::fixture::{Footer, MAGIC, Range, TRAILER};
-use crate::{File, Layout, decode_i64, decode_strings, schema};
+use crate::fixture::{Group, MAGIC, Range, TRAILER};
+use crate::{File, Layout, schema};
 
 impl Layout {
     pub fn open_file(self, tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
@@ -42,7 +47,7 @@ impl Layout {
                     len: u32::try_from(size - end)?,
                 }));
             };
-            let plan = file.build_plan(footer, self)?.holding_bytes(
+            let plan = self.build_plan(&file, footer)?.holding_bytes(
                 object,
                 file_len - tail.len() as u64,
                 tail.clone(),
@@ -53,29 +58,36 @@ impl Layout {
 }
 
 impl File {
-    fn build_plan(&self, footer: Footer, layout: Layout) -> VortexResult<Plan> {
-        let mut parts = Vec::new();
-        for group in footer.groups {
-            let rows = group.rows;
-            let mut ids = self.ids(rows, group.ids)?;
-            if layout == Layout::Paged {
-                ids = self.refine(ids, rows, group.ids)?;
-            }
-            let statuses = match group.dictionary {
-                None => self.strings(rows, group.statuses)?,
-                Some((dict, count)) => self.dictionary(rows, group.statuses, dict, count)?,
-            };
-            let cols = Children::resident(vec![Arc::new(ids), Arc::new(statuses)]);
-            parts.push(Arc::new(Plan::group(rows, schema(), cols)?));
-        }
-        let plan = Plan::concat(schema(), parts)?;
-        if footer.bounds.is_empty() {
-            return Ok(plan);
-        }
-        self.with_statistics(plan, &footer.bounds)
+    pub(crate) fn plain_plan(&self, groups: Vec<Group>) -> VortexResult<Plan> {
+        self.groups(groups, Self::ids, Self::statuses)
     }
 
-    pub(crate) fn ids(&self, rows: u64, range: Range) -> VortexResult<ColumnPlan> {
+    pub(crate) fn ids(&self, group: &Group) -> VortexResult<ColumnPlan> {
+        self.id_range(group.rows, group.ids)
+    }
+
+    pub(crate) fn statuses(&self, group: &Group) -> VortexResult<ColumnPlan> {
+        self.strings(group.rows, group.statuses)
+    }
+
+    pub(crate) fn groups(
+        &self,
+        groups: Vec<Group>,
+        ids: impl Fn(&Self, &Group) -> VortexResult<ColumnPlan>,
+        statuses: impl Fn(&Self, &Group) -> VortexResult<ColumnPlan>,
+    ) -> VortexResult<Plan> {
+        let mut parts = Vec::new();
+        for group in groups {
+            let columns = Children::resident(vec![
+                Arc::new(ids(self, &group)?),
+                Arc::new(statuses(self, &group)?),
+            ]);
+            parts.push(Arc::new(Plan::group(group.rows, schema(), columns)?));
+        }
+        Plan::concat(schema(), parts)
+    }
+
+    pub(crate) fn id_range(&self, rows: u64, range: Range) -> VortexResult<ColumnPlan> {
         vortex_ensure!(
             rows.checked_mul(8) == Some(range.len),
             "wrong i64 byte length"
@@ -98,4 +110,28 @@ impl File {
             move |bytes| decode_strings(bytes, allocator.clone()),
         ))
     }
+}
+
+fn decode_i64(bytes: &[u8], allocator: BufferAllocatorRef) -> VortexResult<ArrayRef> {
+    vortex_ensure!(bytes.len().is_multiple_of(8), "truncated id");
+    let mut values = BufferMut::with_capacity_in(bytes.len() / 8, allocator);
+    for chunk in bytes.as_chunks::<8>().0 {
+        values.push(i64::from_le_bytes(*chunk));
+    }
+    Ok(PrimitiveArray::new(values.freeze(), Validity::NonNullable).into_array())
+}
+
+fn decode_strings(mut bytes: &[u8], allocator: BufferAllocatorRef) -> VortexResult<ArrayRef> {
+    let mut out = VarBinViewBuilder::with_capacity_in(DType::Utf8(NonNullable), 0, allocator);
+    while !bytes.is_empty() {
+        let (len, rest) = bytes
+            .split_first_chunk::<4>()
+            .ok_or_else(|| vortex_err!("truncated string length"))?;
+        let n = u32::from_le_bytes(*len) as usize;
+        vortex_ensure!(rest.len() >= n, "truncated string body");
+        let s = std::str::from_utf8(&rest[..n]).map_err(|e| vortex_err!("{e}"))?;
+        out.append_value(s);
+        bytes = &rest[n..];
+    }
+    Ok(out.finish())
 }

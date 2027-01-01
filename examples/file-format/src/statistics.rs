@@ -9,8 +9,15 @@ use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
 use crate::File;
+use crate::fixture::Footer;
 
 impl File {
+    pub(crate) fn statistics_plan(&self, footer: Footer) -> VortexResult<Plan> {
+        let Footer { groups, bounds } = footer;
+        let plan = self.groups(groups, Self::ids, Self::statuses)?;
+        self.with_statistics(plan, &bounds)
+    }
+
     pub(crate) fn with_statistics(&self, plan: Plan, bounds: &[(i64, i64)]) -> VortexResult<Plan> {
         let Shape::Concat { row_ends, .. } = plan.shape() else {
             unreachable!()

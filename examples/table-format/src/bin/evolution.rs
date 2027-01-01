@@ -1,5 +1,3 @@
-//! See ../step4.rs for how each footer binds to the table schema.
-
 use tutorial_table_format::{Exact, Orders, VortexResult, col, eq, lit, scan};
 
 fn main() -> VortexResult<()> {

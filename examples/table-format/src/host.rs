@@ -19,7 +19,7 @@ use vortex_error::{VortexResult, vortex_err};
 use vortex_expr::Expression;
 use vortex_session::VortexSession;
 
-use crate::step1::Mini;
+use crate::table::Mini;
 
 struct LocalHost {
     session: VortexSession,

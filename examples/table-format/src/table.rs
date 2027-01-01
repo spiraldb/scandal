@@ -8,7 +8,7 @@ use scandal::scan::LinkEstimate;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
-use crate::{Manifest, schema, step2::attach_day_zones, step3::Deletes, step4::bind_footer};
+use crate::{Manifest, bounds::attach_day_zones, deletes::Deletes, evolution::bind_footer, schema};
 
 #[derive(Debug)]
 pub struct Mini;
@@ -38,9 +38,9 @@ impl TableFormat for Mini {
                     len: size.try_into()?,
                 };
                 Ok(Cell::read(span, |bytes| {
-                    let m: Manifest = serde_json::from_slice(bytes)
+                    let manifest: Manifest = serde_json::from_slice(bytes)
                         .map_err(|e| vortex_err!("bad manifest: {e}"))?;
-                    Ok(Step::Ready(m, bytes.len()))
+                    Ok(Step::Ready(manifest, bytes.len()))
                 }))
             },
             move |manifest| bind(root, manifest, formats, session, link),
@@ -48,7 +48,7 @@ impl TableFormat for Mini {
     }
 }
 
-fn resolve_rel(root: &str, rel: &str) -> VortexResult<String> {
+fn resolve_path(root: &str, rel: &str) -> VortexResult<String> {
     vortex_ensure!(TableLocation::relative(rel), "bad path {rel}");
     TableLocation::resolve(root, rel)
 }
@@ -71,7 +71,7 @@ fn bind(
                 .iter()
                 .filter_map(|f| f.deletes.as_ref().map(|d| &d.path)),
         )
-        .map(|path| resolve_rel(&root, path))
+        .map(|path| resolve_path(&root, path))
         .collect::<VortexResult<Vec<_>>>()?;
     Ok(Lookup::sizes(paths.clone(), move |sizes| {
         let plan = build_plan(&manifest, &paths, &sizes, &formats, &session, link)?;
@@ -92,13 +92,13 @@ fn build_plan(
     link: LinkEstimate,
 ) -> VortexResult<Plan> {
     let dtype = schema(&manifest.columns)?;
-    let n = manifest.files.len();
+    let file_count = manifest.files.len();
     let mut objects = Vec::new();
     let mut ends = Vec::new();
     let mut counts = Vec::new();
     let mut files = Vec::new();
     let mut end = 0u64;
-    let mut next_delete = n;
+    let mut next_delete = file_count;
 
     for (i, path) in paths.iter().enumerate() {
         objects.push((
@@ -115,24 +115,20 @@ fn build_plan(
         let reader = formats
             .of(Path::new(path))
             .ok_or_else(|| vortex_err!("unregistered format for {path}"))?;
-        let tail = Span::first(u32::try_from(i)?, size(i)?, n, link);
+        let tail = Span::first(u32::try_from(i)?, size(i)?, file_count, link);
         let mut count = Count::new(entry.rows).file(reader.as_ref());
-        let deletes = if let Some(spec) = &entry.deletes {
-            let span = Span {
-                object: u32::try_from(next_delete)?,
-                offset: 0,
-                len: size(next_delete)?.try_into()?,
-            };
-            next_delete += 1;
-            let deletes = Deletes {
-                span,
-                count: spec.count,
-            };
+        let deletes = entry
+            .deletes
+            .as_ref()
+            .map(|spec| {
+                let object = next_delete;
+                next_delete += 1;
+                Deletes::new(object, size(object)?, spec.count)
+            })
+            .transpose()?;
+        if let Some(deletes) = &deletes {
             count = deletes.live_count(entry.rows, count)?;
-            Some(deletes)
-        } else {
-            None
-        };
+        }
         counts.push(count);
         // Row addresses stay physical even when the live count drops.
         end = end

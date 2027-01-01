@@ -1,11 +1,9 @@
-//! See ../step4.rs for the reader.
-
 use tutorial_file_format::{
     Layout,
-    Selection::{All, Refunded},
+    Selection::{HighIds, Refunded},
 };
 use vortex_error::VortexResult;
 
 fn main() -> VortexResult<()> {
-    Layout::Paged.run(&[All, Refunded])
+    Layout::Statistics.run(&[HighIds, Refunded])
 }

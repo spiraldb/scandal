@@ -1,5 +1,3 @@
-//! See ../step2.rs for how the day bounds rule out an entire file.
-
 use tutorial_table_format::{Exact, Orders, VortexResult, col, eq, lit, scan};
 
 fn main() -> VortexResult<()> {

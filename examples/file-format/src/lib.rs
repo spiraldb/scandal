@@ -1,22 +1,19 @@
+mod dictionary;
 mod fixture;
-mod step1;
-mod step2;
-mod step3;
-mod step4;
+mod pages;
+mod reader;
+mod statistics;
 
 use std::sync::Arc;
 
 use scandal::fields::Path;
 use scandal::plan::{FieldOrdinal, Plan, Span};
-use scandal::scan::{Config, Progress, Query, Scan, Wanted};
+use scandal::scan::{Config, Progress, Query, Scan, Stats, Wanted};
 use scandal::session::new_scan_session;
-use vortex_array::arrays::{PrimitiveArray, StructArray};
-use vortex_array::builders::{ArrayBuilder, VarBinViewBuilder};
 use vortex_array::dtype::{DType, Nullability::NonNullable, PType, StructFields};
-use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex_buffer::{BufferAllocatorRef, BufferMut, ByteBuffer};
-use vortex_error::{VortexResult, vortex_ensure, vortex_err};
+use vortex_array::{ExecutionCtx, arrays::StructArray};
+use vortex_buffer::ByteBuffer;
+use vortex_error::{VortexResult, vortex_ensure};
 use vortex_expr::{Expression, col, eq, gt_eq, lit};
 
 use vortex_session::VortexSession;
@@ -65,28 +62,15 @@ impl File {
     }
 }
 
-fn decode_i64(bytes: &[u8], allocator: BufferAllocatorRef) -> VortexResult<ArrayRef> {
-    vortex_ensure!(bytes.len().is_multiple_of(8), "truncated id");
-    let mut values = BufferMut::with_capacity_in(bytes.len() / 8, allocator);
-    for chunk in bytes.as_chunks::<8>().0 {
-        values.push(i64::from_le_bytes(*chunk));
+impl Layout {
+    fn build_plan(self, file: &File, footer: fixture::Footer) -> VortexResult<Plan> {
+        match self {
+            Self::Plain => file.plain_plan(footer.groups),
+            Self::Statistics => file.statistics_plan(footer),
+            Self::Dictionary => file.dictionary_plan(footer),
+            Self::Paged => file.paged_plan(footer),
+        }
     }
-    Ok(PrimitiveArray::new(values.freeze(), Validity::NonNullable).into_array())
-}
-
-fn decode_strings(mut bytes: &[u8], allocator: BufferAllocatorRef) -> VortexResult<ArrayRef> {
-    let mut out = VarBinViewBuilder::with_capacity_in(DType::Utf8(NonNullable), 0, allocator);
-    while !bytes.is_empty() {
-        let (len, rest) = bytes
-            .split_first_chunk::<4>()
-            .ok_or_else(|| vortex_err!("truncated string length"))?;
-        let n = u32::from_le_bytes(*len) as usize;
-        vortex_ensure!(rest.len() >= n, "truncated string body");
-        let s = std::str::from_utf8(&rest[..n]).map_err(|e| vortex_err!("{e}"))?;
-        out.append_value(s);
-        bytes = &rest[n..];
-    }
-    Ok(out.finish())
 }
 
 pub enum Selection {
@@ -118,19 +102,25 @@ impl Layout {
                     1,
                 ),
             };
-            let rows = self.scan(&data, label, filter)?;
+            let (rows, _) = self.scan(&data, label, filter)?;
             assert_eq!(rows, expected, "{label}");
         }
         Ok(())
     }
 
-    fn scan(self, data: &[u8], label: &str, filter: Option<Expression>) -> VortexResult<usize> {
+    pub fn plan(self, size: u64, session: &VortexSession) -> Arc<Plan> {
+        let footer = self.open_file(Span::trailer(0, size), session);
+        Arc::new(Plan::unopened(u64::MAX, schema(), footer))
+    }
+
+    pub fn scan(
+        self,
+        data: &[u8],
+        label: &str,
+        filter: Option<Expression>,
+    ) -> VortexResult<(usize, Stats)> {
         let session = new_scan_session();
-        let root = Plan::unopened(
-            u64::MAX,
-            schema(),
-            self.open_file(Span::trailer(0, data.len() as u64), &session),
-        );
+        let root = self.plan(data.len() as u64, &session);
         let query = Query {
             rows: None,
             ordered: true,
@@ -142,7 +132,7 @@ impl Layout {
             )?,
         };
 
-        let scan = Scan::open(Arc::new(root), query, Config::new(session.clone()))?;
+        let scan = Scan::open(root, query, Config::new(session.clone()))?;
         let mut ctx = ExecutionCtx::new(session);
         let mut worker = scan.worker();
         let mut total_rows = 0;
@@ -180,6 +170,6 @@ impl Layout {
         if self == Self::Paged {
             println!("  spans: {spans:?}");
         }
-        Ok(total_rows)
+        Ok((total_rows, stats))
     }
 }

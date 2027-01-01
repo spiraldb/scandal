@@ -1,5 +1,5 @@
-mod step1;
-mod step2;
+mod filter;
+mod serial;
 
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -14,8 +14,8 @@ use scandal::plan::Span;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 
-pub use step1::{count_rows, local_config, open_orders, run_serial};
-pub use step2::{daily_refunds, refunds};
+pub use filter::{daily_refunds, refunds};
+pub use serial::{count_rows, local_config, open_orders, run_serial};
 
 pub fn now() -> u64 {
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);
