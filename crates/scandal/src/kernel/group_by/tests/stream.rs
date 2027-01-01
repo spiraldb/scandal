@@ -622,3 +622,47 @@ fn bitmap_counts_match_recurring_sliced_tuple_runs() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn recurring_counts_match_rows_in_first_occurrence_order() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let rows = (0..8192i64)
+        .map(|i| [i64::MAX, -7, i64::MIN, -7, 0][(i / 5 % 5) as usize])
+        .collect::<Vec<_>>();
+    let key = PrimitiveArray::from_option_iter(rows.iter().copied().map(Some))
+        .into_array()
+        .slice(3..8190)?
+        .execute::<PrimitiveArray>(&mut ctx)?
+        .into_array();
+    let batch = StructArray::from_fields(&[("k", key.clone())])?.into_array();
+    let rows = &rows[3..8190];
+    let counts = [AggRequest::row_count(), AggRequest::row_count()];
+    for aggs in [&counts[..0], &counts[..]] {
+        let out = adaptive::runs(
+            &batch,
+            &mut [key.clone()],
+            aggs,
+            &mut GroupScratch::default(),
+            &mut ctx,
+        )?
+        .unwrap()
+        .execute::<StructArray>(&mut ctx)?;
+        let expected = [i64::MAX, -7, i64::MIN, 0];
+        assert_eq!(out.len(), expected.len());
+        assert_eq!(out.unmasked_field(0).dtype(), key.dtype());
+        for (i, value) in expected.into_iter().enumerate() {
+            assert_eq!(
+                out.unmasked_field(0).execute_scalar(i, &mut ctx)?,
+                Scalar::from(Some(value))
+            );
+            let count = rows.iter().filter(|&&v| v == value).count() as u64;
+            for field in 1..=aggs.len() {
+                assert_eq!(
+                    out.unmasked_field(field).execute_scalar(i, &mut ctx)?,
+                    Scalar::from(count)
+                );
+            }
+        }
+    }
+    Ok(())
+}
