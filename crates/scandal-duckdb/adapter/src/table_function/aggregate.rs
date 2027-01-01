@@ -69,7 +69,7 @@ pub(super) fn can_push_projection_aggregate(
     }
 
     let request = aggregate.bind(input);
-    request.return_dtype().is_some() && request.func().state_dtype(&request.input_dtype()).is_some()
+    request.return_dtype().is_some() && request.partial_dtype().is_some()
 }
 
 /// Turn a scan into an aggregate scan. Input is N aggregations, possibly over

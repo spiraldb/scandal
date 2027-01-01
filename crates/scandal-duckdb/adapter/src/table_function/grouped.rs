@@ -4,9 +4,7 @@
 use super::reduction::{Measure, Reduction};
 use crate::convert::PushedAggregate;
 use scandal::plan::AggRequest;
-use scandal::plan::IntegerSum;
 use scandal::plan::NullableSum;
-use scandal::plan::SumWidth;
 use tracing::debug;
 use vortex::aggregate_fn::AggregateFnVTableExt;
 use vortex::aggregate_fn::NumericalAggregateOpts;
@@ -143,20 +141,24 @@ impl GroupedMeasure {
             return Ok(AggRequest::row_count());
         };
         let bound = optimize_and_bind(expr.clone(), scope)?;
-        let func = match self {
+        let aggregate = match self {
             Self::CountStar => unreachable!(),
-            Self::Count(_) => return Ok(PushedAggregate::Count.bind(bound)),
-            Self::Min(_) => return Ok(PushedAggregate::Min.bind(bound)),
-            Self::Max(_) => return Ok(PushedAggregate::Max.bind(bound)),
-            Self::Mean(_) => return Ok(PushedAggregate::Mean.bind(bound)),
-            Self::Sum(_) | Self::DecimalSum(_) => NullableSum.bind(if bound.dtype().is_float() {
-                NumericalAggregateOpts::include_nans()
-            } else {
-                NumericalAggregateOpts::default()
-            }),
-            Self::WideSum(_) => IntegerSum.bind(SumWidth::Wide),
+            Self::Count(_) => PushedAggregate::Count,
+            Self::Min(_) => PushedAggregate::Min,
+            Self::Max(_) => PushedAggregate::Max,
+            Self::Mean(_) => PushedAggregate::Mean,
+            Self::DecimalSum(_) | Self::WideSum(_) => PushedAggregate::Sum,
+            Self::Sum(_) => {
+                let opts = if bound.dtype().is_float() {
+                    NumericalAggregateOpts::include_nans()
+                } else {
+                    NumericalAggregateOpts::default()
+                };
+                let request = AggRequest::expr(bound, NullableSum.bind(opts));
+                return Ok(request.with_float_reassociation());
+            }
         };
-        Ok(AggRequest::expr(bound, func).with_float_reassociation())
+        Ok(aggregate.bind(bound))
     }
 }
 
