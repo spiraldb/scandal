@@ -482,7 +482,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = dir.path().join("orders.tiny");
     std::fs::write(&path, Layout::Paged.sample()?)?;
 
-    let ctx = SessionContext::new();
+    let state = register_rules(SessionStateBuilder::new().with_default_features()).build();
+    let ctx = SessionContext::new_with_state(state);
     let formats = Formats::new().file(Tiny);
     register_table_functions_with(&ctx, formats)?;
 
