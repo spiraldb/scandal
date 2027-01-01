@@ -1,0 +1,189 @@
+// Private to local.c. The Blood worker owns its multi handle and checks
+// cancellation between calls to ibsc_next, including while waiting for I/O.
+#include <curl/curl.h>
+#include <inttypes.h>
+
+typedef struct transfer {
+    struct transfer *next;
+    CURL *easy;
+    scandal_read *read;
+    uint64_t sent;
+    uint8_t *data;
+    size_t used, len;
+    char range[48];
+} transfer;
+
+typedef struct remote {
+    CURLM *multi;
+    char *url;
+    transfer *active;
+} remote;
+
+static void transfer_free(remote *r, transfer *t) {
+    if (t->easy) {
+        curl_multi_remove_handle(r->multi, t->easy);
+        curl_easy_cleanup(t->easy);
+    }
+    if (t->read) scandal_read_free(t->read);
+    free(t->data);
+    free(t);
+}
+
+static void remote_close(local *h) {
+    remote *r = h->remote;
+    if (!r) return;
+    while (r->active) {
+        transfer *t = r->active;
+        r->active = t->next;
+        transfer_free(r, t);
+    }
+    if (r->multi) curl_multi_cleanup(r->multi);
+    free(r->url);
+    free(r);
+    h->remote = NULL;
+}
+
+static CURL *request(remote *r) {
+    CURL *e = curl_easy_init();
+    if (!e) return NULL;
+    if (curl_easy_setopt(e, CURLOPT_URL, r->url) ||
+        curl_easy_setopt(e, CURLOPT_NOPROXY, "*") ||
+        curl_easy_setopt(e, CURLOPT_PATH_AS_IS, 1L) ||
+        curl_easy_setopt(e, CURLOPT_NOSIGNAL, 1L) ||
+        curl_easy_setopt(e, CURLOPT_TIMEOUT, 60L)) {
+        curl_easy_cleanup(e);
+        return NULL;
+    }
+    return e;
+}
+
+// Only an explicit simulator origin is accepted. Never consult AWS credentials.
+static bool remote_open(local *h) {
+    const char *origin = getenv("SCANDAL_S3_ENDPOINT");
+    const char *key = h->name + 5;
+    const char *slash = strchr(key, '/');
+    if (!slash || slash == key || !slash[1] || strpbrk(key, "?#")) return false;
+    if (!origin) origin = "";
+    const char *hosts[] = {"http://127.0.0.1:", "http://localhost:", "http://[::1]:"};
+    const char *port = NULL;
+    for (size_t i = 0; i < sizeof(hosts) / sizeof(*hosts); ++i)
+        if (!strncmp(origin, hosts[i], strlen(hosts[i]))) port = origin + strlen(hosts[i]);
+    if (!port || !*port || port[strspn(port, "0123456789")]) {
+        fprintf(stderr, "ScanDAL requires SCANDAL_S3_ENDPOINT=http://127.0.0.1:PORT\n");
+        return false;
+    }
+
+    remote *r = h->remote = calloc(1, sizeof(*r));
+    if (!r || !(r->multi = curl_multi_init())) return false;
+    size_t n = strlen(origin) + strlen(key) + 2;
+    if (!(r->url = malloc(n))) return false;
+    snprintf(r->url, n, "%s/%s", origin, key);
+    CURL *e = request(r);
+    if (!e) return false;
+    long status = 0;
+    curl_off_t size = -1;
+    CURLcode rc = curl_easy_setopt(e, CURLOPT_NOBODY, 1L);
+    if (!rc) rc = curl_easy_perform(e);
+    curl_easy_getinfo(e, CURLINFO_RESPONSE_CODE, &status);
+    curl_easy_getinfo(e, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &size);
+    curl_easy_cleanup(e);
+    if (rc || status != 200 || size < 0) {
+        fprintf(stderr, "ScanDAL HEAD %s: HTTP %ld, %s\n", h->name, status, curl_easy_strerror(rc));
+        return false;
+    }
+    h->size = size;
+    h->stats.reads++;
+    return true;
+}
+
+static size_t receive(char *data, size_t size, size_t count, void *context) {
+    transfer *t = context;
+    size_t n = size * count;
+    if (n > t->len - t->used) return 0;
+    memcpy(t->data + t->used, data, n);
+    t->used += n;
+    return n;
+}
+
+static bool submit(local *h, scandal_read *read) {
+    remote *r = h->remote;
+    scandal_span span = scandal_read_span(read);
+    if (h->load) {
+        h->stats.reads++;
+        h->stats.bytes += span.len;
+    }
+    transfer *t = calloc(1, sizeof(*t));
+    if (!t) goto fail;
+    t->len = span.len;
+    t->data = allocate(NULL, t->len, h->alignment);
+    t->easy = request(r);
+    snprintf(t->range, sizeof(t->range), "%" PRIu64 "-%" PRIu64,
+             span.offset, span.offset + span.len - 1);
+    if (!t->data || !t->easy || !span.len ||
+        curl_easy_setopt(t->easy, CURLOPT_RANGE, t->range) ||
+        curl_easy_setopt(t->easy, CURLOPT_WRITEFUNCTION, receive) ||
+        curl_easy_setopt(t->easy, CURLOPT_WRITEDATA, t) ||
+        curl_multi_add_handle(r->multi, t->easy)) goto fail;
+    t->sent = now(NULL);
+    t->read = read;
+    t->next = r->active;
+    r->active = t;
+    return true;
+fail:
+    if (t) transfer_free(r, t);
+    scandal_read_fail(read, NULL, bytes("cannot start S3 range read"));
+    return false;
+}
+
+static void finish_transfer(local *h, CURLMsg *msg) {
+    transfer **slot = &h->remote->active;
+    while ((*slot)->easy != msg->easy_handle) slot = &(*slot)->next;
+    transfer *t = *slot;
+    *slot = t->next;
+    long status = 0;
+    curl_easy_getinfo(t->easy, CURLINFO_RESPONSE_CODE, &status);
+    struct curl_header *header;
+    char expected[80];
+    snprintf(expected, sizeof(expected), "bytes %s/%" PRIu64, t->range, h->size);
+    if (msg->data.result || status != 206 || t->used != t->len ||
+        curl_easy_header(t->easy, "Content-Range", 0, CURLH_HEADER, -1, &header) ||
+        strcmp(header->value, expected)) {
+        char error[192];
+        snprintf(error, sizeof(error), "S3 range %s: HTTP %ld, %s", t->range, status,
+                 msg->data.result ? curl_easy_strerror(msg->data.result) : "invalid range response");
+        scandal_read_fail(t->read, &t->sent, bytes(error));
+    } else {
+        scandal_buffer buf = {.data = t->data, .len = t->len, .release = free, .owner = t->data};
+        scandal_read_complete(t->read, &t->sent, &buf);
+        t->data = NULL;
+    }
+    t->read = NULL;
+    transfer_free(h->remote, t);
+}
+
+static bool remote_drive(local *h, bool idle) {
+    remote *r = h->remote;
+    scandal_read *read;
+    while ((read = h->load ? scandal_load_next_read(h->load) : scandal_scan_next_read(h->scan))) {
+        if (!submit(h, read)) return true; // Step the engine after a delivered failure.
+    }
+    int running, remaining;
+    CURLMcode rc = curl_multi_perform(r->multi, &running);
+    // Yield periodically to the host's stop check. Never wait while CPU work remains.
+    CURLMsg *msg = rc ? NULL : curl_multi_info_read(r->multi, &remaining);
+    if (!rc && idle && running && !msg) {
+        rc = curl_multi_poll(r->multi, NULL, 0, 10, NULL);
+        if (!rc) rc = curl_multi_perform(r->multi, &running);
+    }
+    if (rc) {
+        fprintf(stderr, "ScanDAL S3: %s\n", curl_multi_strerror(rc));
+        remote_close(h);
+        return false;
+    }
+    if (!msg) msg = curl_multi_info_read(r->multi, &remaining);
+    while (msg) {
+        if (msg->msg == CURLMSG_DONE) finish_transfer(h, msg);
+        msg = curl_multi_info_read(r->multi, &remaining);
+    }
+    return true;
+}

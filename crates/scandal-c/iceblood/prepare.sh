@@ -13,5 +13,12 @@ cp "$here/scandal.blood" "$2/pkg/scan/"
 obj="$2/pkg/objstore"
 mkdir "$obj/lib"
 cp "$3" "$obj/lib/libscandal_iceblood.so"
-cc -std=c11 -fPIC -shared -O3 -Wall -Wextra -Werror -I"$here/.." -I"$here/../../scandal-iceblood" \
-    "$here/local.c" -L"$obj/lib" -lscandal_iceblood -Wl,-z,defs,-rpath,'$ORIGIN' -o "$obj/lib/libibscan.so"
+# Local-only builds need no HTTP client. curl_easy_header requires curl 7.83.
+if [ -z "${CURL_LIBS:-}" ] && pkg-config --atleast-version=7.83 libcurl 2>/dev/null; then
+    CURL_CFLAGS=$(pkg-config --cflags libcurl)
+    CURL_LIBS=$(pkg-config --libs libcurl)
+fi
+# Allow explicit flags for a separate libcurl development prefix.
+# shellcheck disable=SC2086
+cc ${CURL_LIBS:+-DIBSC_S3} ${CURL_CFLAGS:-} -std=c11 -fPIC -shared -O3 -Wall -Wextra -Werror -I"$here/.." -I"$here/../../scandal-iceblood" \
+    "$here/local.c" -L"$obj/lib" -lscandal_iceblood ${CURL_LIBS:-} -Wl,-z,defs,-rpath,'$ORIGIN' -o "$obj/lib/libibscan.so"
