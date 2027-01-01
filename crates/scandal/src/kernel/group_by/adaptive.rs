@@ -285,11 +285,13 @@ pub(super) fn distinct_runs(
             let prim = key.as_::<Primitive>().into_owned();
             match_each_integer_ptype!(prim.ptype(), |T| {
                 let input = prim.as_slice::<T>();
-                let prev = &input[..n - 1];
-                let curr = &input[1..];
+                assert_eq!(input.len(), n);
                 let mut ends = BitBufferMut::collect_bool_multiversioned_in(
                     n - 1,
-                    |i| prev[i] != curr[i],
+                    // SAFETY: n is nonzero and equals input.len(). The collector
+                    // calls the predicate only for i in 0..n - 1, so both i and
+                    // i + 1 are in bounds and the addition cannot overflow.
+                    |i| unsafe { input.get_unchecked(i) != input.get_unchecked(i + 1) },
                     ctx.allocator().clone(),
                 );
                 ends.append_true();
