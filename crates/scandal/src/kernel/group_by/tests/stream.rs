@@ -512,23 +512,90 @@ fn key_only_runs_match_sliced_nullable_tuples() -> VortexResult<()> {
     Ok(())
 }
 
+/// Parquet writes the rest of a column chunk plain once its dictionary is full.
 #[test]
-fn hashing_runs_requires_enough_recurring_keys() {
+fn every_encoding_of_a_key_is_priced_before_hashing() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let n = 200_000u64;
+    for (domain, hashes) in [(n, false), (50, true)] {
+        let row = |i: u64| (i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 20) % domain;
+        let rows = |r: std::ops::Range<u64>| r.map(row);
+        let plain = PrimitiveArray::from_iter(rows(0..n)).into_array();
+        let nullable = PrimitiveArray::from_option_iter(rows(0..n).map(|v| (v != 7).then_some(v)))
+            .into_array();
+        let entries = PrimitiveArray::from_iter(0..domain).into_array();
+        let codes = PrimitiveArray::from_iter(rows(0..n / 2)).into_array();
+        let chunked = ChunkedArray::try_new(
+            vec![
+                DictArray::try_new(codes, entries)?.into_array(),
+                PrimitiveArray::from_iter(rows(n / 2..n)).into_array(),
+            ],
+            plain.dtype().clone(),
+        )?
+        .into_array();
+        for key in [plain, nullable, chunked] {
+            let batch = StructArray::from_fields(&[("k", key)])?.into_array();
+            let out = eval_grouped_partials(
+                &batch,
+                &[col("k").bind(batch.dtype())?],
+                &[AggRequest::row_count()],
+                &mut GroupScratch::default(),
+                &mut ctx,
+            )?;
+            assert_eq!(out.len() as u64, if hashes { domain } else { n });
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn hashing_runs_requires_enough_recurring_keys() -> VortexResult<()> {
     // Each long run occupies one sample stratum.
     let rows = SAMPLE * 64;
     let rare = |i: usize| (i / 64) % (SAMPLE - 1);
-    let frequent = shape(rows, 1, 0, true, |i| (i / 64) % 4);
-    assert!(matches!(shape(rows, 1, 0, true, rare), Shape::Runs));
-    assert!(matches!(shape(rows, 1, 1, true, rare), Shape::Runs));
+    let frequent = shape(rows, 1, 0, true, |i| (i / 64) % 4)?;
+    assert!(matches!(shape(rows, 1, 0, true, rare)?, Shape::Runs));
+    assert!(matches!(shape(rows, 1, 1, true, rare)?, Shape::Runs));
     assert!(matches!(
-        shape(rows, 1, 1, true, |i| (i / 64) % 4),
+        shape(rows, 1, 1, true, |i| (i / 64) % 4)?,
         Shape::Indexed { by_run: true }
     ));
     assert!(matches!(frequent, Shape::Indexed { by_run: true }));
 
     // The sample sees few repeats, but the batch has 16,384 runs of 500 keys.
-    let scattered = shape(65_536, 1, 0, true, |i| (i / 4) % 500);
+    let scattered = shape(65_536, 1, 0, true, |i| (i / 4) % 500)?;
     assert!(matches!(scattered, Shape::Indexed { by_run: true }));
+    Ok(())
+}
+
+/// A few sampled rows cannot tell a long tail of keys from a small domain.
+#[test]
+fn a_long_tail_is_sampled_again_before_hashing() -> VortexResult<()> {
+    let rows = 100_000;
+    let random = |i: usize| (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 20;
+    // Eight popular keys share some of the rows. The others never repeat.
+    let skewed = |popular: u64| {
+        move |i: usize| match random(i) % 64 {
+            key if key < popular => key as usize % 8,
+            _ => i + 8,
+        }
+    };
+    assert!(matches!(
+        shape(rows, 1, 1, true, skewed(16))?,
+        Shape::Singles
+    ));
+    assert!(matches!(
+        shape(rows, 1, 1, true, skewed(48))?,
+        Shape::Indexed { .. }
+    ));
+    for domain in [100, 1_000, 10_000] {
+        let even = |i: usize| random(i) % domain;
+        assert!(
+            matches!(shape(rows, 1, 1, true, even)?, Shape::Indexed { .. }),
+            "{domain} equally frequent keys"
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -575,7 +642,7 @@ fn two_recurrences_of_a_hot_key_do_not_imply_a_small_domain() {
         0 | 64 | 128 => 0,
         _ => i / 4,
     });
-    assert!(matches!(decision, Shape::Runs));
+    assert!(matches!(decision, Ok(Shape::Runs)));
 }
 
 #[test]
@@ -710,11 +777,11 @@ fn unsorted_short_runs_pay_below_half_adjacent_matches() -> VortexResult<()> {
     for aggs in [&counts[..0], &counts[..]] {
         assert!(matches!(
             shape(1, 1, aggs.len(), true, |_| 0),
-            Shape::Singles
+            Ok(Shape::Singles)
         ));
         assert!(matches!(
             shape(rows.len(), 1, aggs.len(), true, |i| rows[i]),
-            Shape::Runs
+            Ok(Shape::Runs)
         ));
         let out = adaptive::runs(
             &batch,

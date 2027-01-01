@@ -10,8 +10,8 @@ use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_integer_ptype};
 use vortex_buffer::Buffer;
 use vortex_error::VortexResult;
-use vortex_mask::Mask;
 
+use crate::kernel::integer;
 use crate::plan::{AccumulatorRef, AggRequest, Reduction, SumKind};
 
 /// Returns the inner integer expression when `expr` is an infallible widening
@@ -94,18 +94,15 @@ pub(super) fn accumulate_widened(
         inner.clone().execute::<PrimitiveArray>(ctx)?
     };
     let valid = prim.validity()?.execute_mask(n, ctx)?;
+    // The host lets us add in any order. Integer sums are exact and
+    // vectorize, so round only the total.
+    #[allow(clippy::unnecessary_cast)]
     let maybe_total = match_each_integer_ptype!(prim.ptype(), |T| {
         let data = prim.as_slice::<T>();
-        match &valid {
-            Mask::AllFalse(_) => None,
-            Mask::AllTrue(_) => Some(data.iter().map(|&v| v as f64).sum()),
-            Mask::Values(bits) => Some(
-                bits.slices()
-                    .iter()
-                    .flat_map(|&(start, end)| &data[start..end])
-                    .map(|&v| v as f64)
-                    .sum(),
-            ),
+        if size_of::<T>() <= size_of::<i32>() && i32::try_from(n).is_ok() {
+            integer::reduce(data, &valid, |v| v as i64, |a, b| a + b).map(|sum| sum as f64)
+        } else {
+            integer::reduce(data, &valid, |v| v as i128, |a, b| a + b).map(|sum| sum as f64)
         }
     });
     if let Some(total) = maybe_total {
