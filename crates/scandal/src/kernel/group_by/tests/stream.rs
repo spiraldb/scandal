@@ -473,10 +473,16 @@ fn key_only_runs_match_sliced_nullable_tuples() -> VortexResult<()> {
 fn hashing_runs_requires_enough_recurring_keys() {
     // Each long run occupies one sample stratum.
     let rows = SAMPLE * 64;
-    let rare = shape(rows, 1, 0, |i| (i / 64) % (SAMPLE - 1));
+    let rare = |i: usize| (i / 64) % (SAMPLE - 1);
     let frequent = shape(rows, 1, 0, |i| (i / 64) % 4);
-    assert!(matches!(rare, Shape::Runs));
+    assert!(matches!(shape(rows, 1, 0, rare), Shape::Runs));
+    // Ordered measures may require a single state per key even for one recurrence.
+    assert!(matches!(shape(rows, 1, 1, rare), Shape::RepeatedRuns));
     assert!(matches!(frequent, Shape::RepeatedRuns));
+
+    // The sample sees few repeats, but the batch has 16,384 runs of 500 keys.
+    let scattered = shape(65_536, 1, 0, |i| (i / 4) % 500);
+    assert!(matches!(scattered, Shape::RepeatedRuns));
 }
 
 #[test]
