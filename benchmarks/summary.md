@@ -2,11 +2,11 @@
 
 {measurement}
 
-ScanDAL and the DataFusion and DuckDB Parquet baselines ran on 31 December 2026 with eight workers. All other baselines ran on 29 December on the same machine and files, and simulated Polars used four workers.
+ScanDAL, the DataFusion baselines on Parquet and Vortex and the DuckDB baseline on Parquet ran on 1 January 2027 with eight workers. All other baselines ran on 29 December 2026 on the same machine and files, and simulated Polars used four workers.
 
-Each comparison runs the same SQL or DataFrame queries on the same files and times the whole query. Parquet and Vortex run in the same [host](glossary.md#host "The program that ScanDAL runs inside: a query engine such as DuckDB, or an application such as a training loop.") version as ScanDAL, while Lance DataFusion, Apache Iceberg Rust, and `delta-rs` run on older DataFusion releases than ScanDAL's 56.0.0, so those speedups include engine differences.
+Each comparison runs the same SQL or DataFrame queries on the same files and times the whole query. Parquet and Vortex run in the same [host](glossary.md#host "The program that ScanDAL runs inside: a query engine such as DuckDB, or an application such as a training loop.") version as ScanDAL, while Lance DataFusion, Apache Iceberg Rust, and `delta-rs` run on older DataFusion releases than ScanDAL's 56.1.0, so those speedups include engine differences.
 
-Speedup is baseline time divided by ScanDAL time, so values above `1.00×` favour ScanDAL. Each cell is the geometric mean of per-query speedups for one suite, host, format, and layout, with `—` marking unmeasured combinations. Of the 19 local cells across 15 file-format combinations, three Iceberg layouts including TPC-H SF10 partitioned by month, and one Delta layout, 18 favour ScanDAL and local Polars Parquet on TPC-H is `0.90×`.
+Speedup is baseline time divided by ScanDAL time, so values above `1.00×` favour ScanDAL. Each cell is the geometric mean of per-query speedups for one suite, host, format, and layout, with `—` marking unmeasured combinations. Of the 19 local cells across 15 file-format combinations, three Iceberg layouts including TPC-H SF10 partitioned by month, and one Delta layout, 18 favour ScanDAL and local Polars Parquet on TPC-H is `0.94×`.
 
 The [nested scans benchmark](benchmarks/nested.md) reports a separate SF10 run with orders and their line items stored together. It includes peak memory and read counts and is excluded from the totals below.
 
@@ -26,7 +26,7 @@ On the four diagnosed TPC-DS Parquet queries, DuckDB picks a slower join order e
 
 ## Query counts
 
-Each count tallies individual query comparisons across engines, formats, and layouts. Speedups from `0.97×` through `1.03×` count as within 3% by convention from unrounded ratios, while baselines measured on both 29 and 31 December drifted by 2% to 5% per suite. Of the 51 slower queries, 18 ran against same-day Parquet baselines and 33 against 29 December baselines, comprising 24 on Polars and 9 on Vortex.
+Each count tallies individual query comparisons across engines, formats, and layouts. Speedups from `0.97×` through `1.03×` count as within 3% by convention from unrounded ratios, while baselines measured again on 1 January moved by up to 5% per suite. Of the 48 slower queries, 20 ran against same-day baselines and 28 against 29 December baselines, comprising 18 on Polars and 10 on Vortex in DuckDB.
 
 {counts}
 
@@ -46,19 +46,21 @@ Local Polars queries shared one process per round and timed `LazyFrame` construc
 
 ### Baselines
 
-ScanDAL ran on DataFusion 56.0.0, DuckDB 2.0.0, and Polars.
+ScanDAL ran on DataFusion 56.1.0, DuckDB 2.0.0, and Polars.
 
 | Baseline | Reader | Engine | Measured | Workers |
 | --- | --- | --- | --- | --- |
-| DataFusion Parquet | built-in | DataFusion 56.0.0 | 2026-12-31 | 8 |
-| DuckDB Parquet | built-in | DuckDB 2.0.0 | 2026-12-31 | 8 |
+| DataFusion Parquet | built-in | DataFusion 56.1.0 | 2027-01-01 | 8 |
+| DuckDB Parquet | built-in | DuckDB 2.0.0 | 2027-01-01 | 8 |
 | Polars Parquet | built-in (unrecorded) | Polars (unrecorded), streaming | 2026-12-29 | 8 local, 4 sim. |
-| Vortex DataFusion | V2, rev `f76cabae` | DataFusion 56.0.0 | 2026-12-29 | 8 |
+| Vortex DataFusion | V2, rev `f76cabae` | DataFusion 56.1.0 | 2027-01-01 | 8 |
 | Vortex DuckDB | V2, rev `f76cabae` | DuckDB 2.0.0 | 2026-12-29 | 8 |
 | Lance DataFusion | Lance 15.0.0 | DataFusion 55.3.0 | 2026-12-29 | 8 |
 | Lance DuckDB | DuckDB extension (unrecorded) | DuckDB 2.0.0 | 2026-12-29 | 8 |
 | Apache Iceberg Rust | 0.11.0 | DataFusion 54.2.0 | 2026-12-29 | 8 |
 | `delta-rs` | `delta-rs` (unrecorded) | DataFusion 55.3 | 2026-12-29 | 8 |
+
+TPC-DS Q78 takes six to seven times as long on DataFusion 56.1.0 as on 56.0.0, with ScanDAL and with the existing readers. The newer release underestimates the rows left by its outer joins and builds a hash table on the larger side.
 
 ### Object storage and exclusions
 

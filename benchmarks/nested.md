@@ -30,9 +30,9 @@ The Parquet files store the fields of a line in separate columns. For N1, ScanDA
 
 ## Method
 
-On 1 January 2027 we ran revision `d720154e3` with eight workers pinned to separate cores on a shared Linux VM (Intel Xeon, 2.80 GHz, local NVMe). A separate query ran on other cores during part of the DataFusion run. Each pair used the same files in a warm page cache and a fresh process per reader. The first reader alternated between rounds. Each block of measurements started with a warm-up pair excluded from the medians. We ran ten pairs per comparison, then added five pairs where the two groups of five differed by more than 10%.
+On 1 January 2027 we ran revision `87a0985df` with eight workers pinned to separate cores on a shared Linux VM (Intel Xeon, 2.80 GHz, local NVMe). Each pair used the same files in a warm page cache and a fresh process per reader. The first reader alternated between rounds. Each block of measurements started with a warm-up pair excluded from the medians. We ran ten pairs per comparison.
 
-DuckDB 2.0.0 starts timing after creating the views. DataFusion 56.0.0 includes registration and has scan counters enabled. Both stop at result collection. The Parquet baselines use each host's own reader and the Vortex baselines use Vortex V2 at `f76cabae`. We compared unordered rows with multiplicity in each host across all readers, formats and rounds. We also checked the three queries against flat `orders` and `lineitem`.
+DuckDB 2.0.0 starts timing after creating the views. DataFusion 56.1.0 includes registration and has scan counters enabled. Both stop at result collection. The Parquet baselines use each host's own reader and the Vortex baselines use Vortex V2 at `f76cabae`. We compared unordered rows with multiplicity in each host across all readers, formats and rounds. We also checked the three queries against flat `orders` and `lineitem`.
 
 [Reproduce the comparison](https://github.com/spiraldb/scandal/blob/develop/benchmarks/README.md#short-lists-unequal-lengths-and-nested-events) · [Individual samples](https://github.com/spiraldb/scandal/blob/develop/benchmarks/nested-sf10.jsonl) · [Benchmark summary](../benchmarks.md)
 
