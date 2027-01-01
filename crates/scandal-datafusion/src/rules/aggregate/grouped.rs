@@ -110,10 +110,7 @@ pub(super) fn try_rewrite_grouped_aggregate<T: AggregateSource>(
     let expected_cols = num_keys
         + lowered_aggs
             .iter()
-            .map(|s| match s {
-                ScandalAggExpr::AvgPartial { .. } => 2usize,
-                _ => 1usize,
-            })
+            .map(ScandalAggExpr::output_width)
             .sum::<usize>();
     if partial_schema.fields().len() != expected_cols {
         return Ok(None);

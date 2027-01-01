@@ -17,22 +17,25 @@ use crate::plan::{AccumulatorRef, AggRequest, Reduction, SumKind};
 /// Returns the inner integer expression when `expr` is an infallible widening
 /// `Cast(int_expr, Float64)` whose validity is identical to `int_expr`.
 pub(crate) fn unwrap_int_to_f64_cast(expr: &BoundExpression) -> Option<&BoundExpression> {
-    if !matches!(expr.dtype(), DType::Primitive(PType::F64, _)) {
-        return None;
-    }
-    if !expr.is::<Cast>() || expr.children().len() != 1 {
-        return None;
-    }
-    let inner = &expr.children()[0];
-    // Casting nullable ints to non-nullable f64 fails when nulls are present;
-    // only unwrap when nullability cannot introduce a runtime cast error.
-    if inner.dtype().is_nullable() && !expr.dtype().is_nullable() {
-        return None;
-    }
-    inner.dtype().is_int().then_some(inner)
+    AggRequest::numeric_f64_source(expr).filter(|inner| inner.dtype().is_int())
 }
 
 impl AggRequest {
+    /// Peeling a numeric promotion for COUNT must preserve validity and cast errors.
+    pub(crate) fn numeric_f64_source(expr: &BoundExpression) -> Option<&BoundExpression> {
+        if !matches!(expr.dtype(), DType::Primitive(PType::F64, _)) {
+            return None;
+        }
+        if !expr.is::<Cast>() || expr.children().len() != 1 {
+            return None;
+        }
+        let inner = &expr.children()[0];
+        if inner.dtype().is_nullable() && !expr.dtype().is_nullable() {
+            return None;
+        }
+        (inner.dtype().is_int() || inner.dtype().is_float()).then_some(inner)
+    }
+
     pub(super) fn widened_input(&self) -> Option<&BoundExpression> {
         match self.reduction() {
             Reduction::Count { .. } | Reduction::Nulls => {}
