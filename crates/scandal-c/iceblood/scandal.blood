@@ -103,7 +103,7 @@ priv fn scandal_listing(plan: Plan) -> bool {
 }
 
 /// Each worker drives its scan to completion on the calling thread.
-priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.Mutex<State>, plan: Plan, pool: objstore.Pool, i: u64)
+priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.Mutex<State>, plan: Plan, pool: objstore.Pool, i: u64, run: u64)
     needs { std.sys.Fs, objstore.ScanDAL } fails { ScanError }
 {
     let f: view DataFile = plan.files[i]
@@ -145,18 +145,12 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     // A late read may have removed the file that supplied the schema.
     let path: str = if plan.src[i].local { plan.src[i].at.clone() } else { objstore.plain_url(f.url) }
     let bound: u64 = pool.binding(f.scandal_binding, path)
-    let h: u64 = if bound != 0 {
-        objstore.ScanDAL.sc_scan(bound, plan.opt.memory, pool.cfg.max_conns, files)
-    } else {
-        let first: u64 = objstore.ScanDAL.sc_open(pool.scandal_session, path)
-        if first == 0 { fail bad_table(f.url, "ScanDAL first file open failed") }
-        defer objstore.ScanDAL.sc_close(first)
-        objstore.ScanDAL.sc_scan(first, plan.opt.memory, pool.cfg.max_conns, files)
-    }
+    let h: u64 = objstore.ScanDAL.sc_scan(bound, run, pool.cfg.max_conns, files)
     if h == 0 { fail bad_table(f.url, "ScanDAL open failed") }
     defer objstore.ScanDAL.sc_close(h)
-    if files > 1 {
-        for k in i + 1..i + files {
+    if files > 1 || bound == 0 {
+        let start: u64 = if bound == 0 { i } else { i + 1 }
+        for k in start..i + files {
             let file: view DataFile = plan.files[k]
             if objstore.ScanDAL.sc_add(h, if plan.src[k].local { plan.src[k].at } else { objstore.plain_url(file.url) }) != 0 { fail bad_table(file.url, "ScanDAL listing add failed") }
         }
@@ -594,10 +588,13 @@ pub fn scandal_schema(path: str, pool: objstore.Pool) -> (Vec<tabular.Field>, u6
 {
     let fields: Vec<tabular.Field> = []
     let buf: Vec<u8> = Vec.filled<u8>(65536, 0)
-    let at: str = objstore.local_path(path)
-    let h: u64 = objstore.ScanDAL.sc_open(pool.scandal_session, at)
-    if h == 0 { fail bad_table(path, "ScanDAL schema open failed") }
-    let slot: u64 = pool.keep_binding(at, h)
+    let at: str = objstore.local_path(path).clone()
+    let (slot, h): (u64, u64) = pool.find_binding(at)
+    if h == 0 {
+        h = objstore.ScanDAL.sc_open(pool.scandal_session, at)
+        if h == 0 { fail bad_table(path, "ScanDAL schema open failed") }
+        slot = pool.keep_binding(at, h)
+    }
     let c: u64 = 0
     loop {
         let code: i32 = objstore.ScanDAL.sc_field(h, c, mut buf.slice_mut(0, 65536))
