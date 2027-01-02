@@ -52,8 +52,20 @@ static void check_schema(ib_session *session, const char *path) {
     assert(h->config.resources.memory == other->config.resources.memory);
     assert(!ibsc_request(other, 1) && ibsc_next(other, 1) == -3);
     assert(!other->stats.reads && ibsc_whole(other) == ibsc_whole(bound));
+    assert(!ibsc_answer(other, 1));
     ibsc_cancel(other);
+    // Hold the scheduler past the last seat, as a concurrent memory return
+    // can do. Deliver its delayed callback after the C execution is gone.
+    scandal_scan *retained = other->scan;
+    other->scan = NULL;
+    wake_state *late = other->wake;
+    uint32_t generation = atomic_load(&h->wake->generation);
     ibsc_close(other);
+    uint32_t before = atomic_load(&late->generation);
+    wake_all(late);
+    assert(atomic_load(&late->generation) == before + 1);
+    assert(atomic_load(&h->wake->generation) == generation);
+    scandal_scan_free(retained);
     ibsc_close(bound);
     assert(h && !ibsc_project(h, (const uint8_t *)"EventTime", 9, NULL, 0));
     int64_t n, value;
@@ -210,9 +222,8 @@ int main(int argc, char **argv) {
     scandal_session_free(session->session);
     scandal_host_free(session->host);
     scandal_allocator allocator = {.allocate = tracked, .deallocate = untrack};
-    scandal_callbacks callbacks = {.clock = tick};
     session->session = scandal_session_new(&allocator, NULL);
-    session->host = scandal_host_new(&callbacks, NULL);
+    assert(init_host(session, tick));
     assert(session->session && session->host && !ibq_register(session->session));
     check_schema(session, argv[1]);
     check_event_date(session, argv[1]);

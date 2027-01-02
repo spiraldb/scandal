@@ -57,7 +57,7 @@ static void wake_all(void *context) {
 }
 
 typedef struct {
-    wake_state wake;
+    wake_state *wake; // Borrowed from host.
     scandal_session *session;
     scandal_host *host;
     scandal_memory *memory;
@@ -181,11 +181,17 @@ void ibsc_free(ib_session *s) {
     free(s);
 }
 
-static bool init_host(ib_session *s) {
+// Returning shared memory can wake a scheduler after its last seat closes.
+// The final host callback reference owns the futex for that entire interval.
+static bool init_host(ib_session *s, uint64_t (*clock_fn)(void *)) {
+    s->wake = calloc(1, sizeof(*s->wake));
+    if (!s->wake) return false;
     scandal_callbacks callbacks = {
-        .context = &s->wake, .clock = now, .notify = wake_all, .reader = wake_all
+        .context = s->wake, .clock = clock_fn, .notify = wake_all, .reader = wake_all,
+        .release = free
     };
     s->host = scandal_host_new(&callbacks, NULL);
+    if (!s->host) free(s->wake);
     return s->host != NULL;
 }
 
@@ -202,7 +208,7 @@ ib_session *ibsc_session(size_t budget) {
     s->session = scandal_session_new(&allocator, NULL);
     s->formats = scandal_iceblood_formats_default();
     s->memory = scandal_memory_new(budget, NULL, NULL);
-    if (!s->session || !s->memory || !init_host(s) || !s->formats || ibq_register(s->session)) {
+    if (!s->session || !s->memory || !init_host(s, now) || !s->formats || ibq_register(s->session)) {
         ibsc_free(s);
         return NULL;
     }
@@ -347,7 +353,7 @@ local *ibsc_open(ib_session *s, const char *path, size_t len) {
     scandal_buffer suffix = {0};
     local *h = calloc(1, sizeof(*h));
     if (!h) return NULL;
-    h->wake = &s->wake;
+    h->wake = s->wake;
     h->fd = -1;
     h->app = s;
     h->session = s->session;
@@ -446,7 +452,7 @@ local *ibsc_scan(local *bound, ib_run *run, uint64_t capacity, uint64_t files) {
     s->formats = run->app->formats;
     s->memory = run->memory;
     local *h = NULL;
-    if (init_host(s))
+    if (init_host(s, now))
         h = !bound || files > 1 ? ibsc_listing(s, capacity) : calloc(1, sizeof(*h));
     if (!h) {
         scandal_host_free(s->host);
@@ -472,7 +478,7 @@ local *ibsc_scan(local *bound, ib_run *run, uint64_t capacity, uint64_t files) {
         return h;
     }
     h->session = s->session;
-    h->wake = &s->wake;
+    h->wake = s->wake;
     h->alignment = bound->alignment;
     h->local_io = bound->local_io;
     h->name = strdup(bound->name);

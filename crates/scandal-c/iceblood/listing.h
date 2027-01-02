@@ -38,7 +38,7 @@ local *ibsc_listing(ib_session *s, uint64_t max_conns) {
     if (!max_conns) max_conns = 1;
     h->config.reads = max_conns > LONG_MAX ? LONG_MAX : max_conns;
     h->fd = -1;
-    h->wake = &s->wake;
+    h->wake = s->wake;
     h->session = s->session;
     h->listing->session = s;
     return h;
