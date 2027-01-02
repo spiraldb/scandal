@@ -127,7 +127,11 @@ impl BoundQuery {
 
     pub(crate) fn freeze(&self) -> Arc<Frozen> {
         let mut snapshot = Snapshot::default();
-        let tests = self.conditions.freeze_tests(&mut snapshot);
+        let tests = self
+            .conditions
+            .iter()
+            .map(|c| c.local().then(|| c.freeze(&mut snapshot).map(Arc::new)))
+            .collect();
         Arc::new(Frozen {
             tests,
             output: self.output().freeze(&mut snapshot),
@@ -232,9 +236,9 @@ impl BoundQuery {
                     matches!(query.emit, Emit::Project(_)),
                     "Top-N needs a projection"
                 );
-                // Dynamic filters keep all advice local to a strip. Its snapshot
-                // checks the concrete predicates before exposing the cutoff.
-                let prune = query.filter.as_ref().is_none_or(|f| is_dynamic(f) || !may_fail(f));
+                // A cutoff applied at the catalog can hide errors in WHERE.
+                // Still rank the survivors, but publish no bound in that case.
+                let prune = !query.filter.as_ref().is_some_and(may_fail);
                 let (order, cut) = crate::execution::topn::Order::bind(request, root, prune)?;
                 top = Some(order);
                 (u64::MAX, cut)
