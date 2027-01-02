@@ -13,6 +13,7 @@ use vortex_session::{SessionExt, VortexSession};
 
 mod buffer_pool;
 mod frame;
+mod upstream;
 pub use buffer_pool::BufferPool;
 pub use frame::read_frame;
 
@@ -33,6 +34,7 @@ pub fn register_scan_plugins(session: &VortexSession) {
     session.register_scalar_fn(crate::kernel::minute::Minute);
     let aggregates = session.get::<AggregateFnSession>();
     aggregates.register(crate::plan::IntegerSum);
+    upstream::register(&aggregates);
     aggregates.register(crate::plan::NullableSum);
     aggregates.register(crate::plan::TotalOrderFloatExtremum);
     aggregates.register(crate::plan::CanonicalFloatExtremum);

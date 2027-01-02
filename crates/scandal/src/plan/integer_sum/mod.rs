@@ -29,6 +29,18 @@ use vortex_session::registry::CachedId;
 pub struct IntegerSum;
 
 impl IntegerSum {
+    pub(crate) fn stored_value(batch: &ArrayRef) -> Option<i128> {
+        let stats = batch.statistics();
+        let Precision::Exact(sum) = stats.get(Stat::Sum) else {
+            return None;
+        };
+        SumWidth::stored(
+            &sum,
+            !batch.dtype().is_nullable()
+                || matches!(stats.get_as::<u64>(Stat::NullCount), Precision::Exact(n) if n < batch.len() as u64),
+        )
+    }
+
     /// Recover a wide result, including from a deserialized decimal array.
     pub fn wide_value(scalar: &Scalar) -> VortexResult<Option<i128>> {
         vortex_ensure!(
@@ -80,7 +92,7 @@ impl SumWidth {
         Self::value(sum).filter(|&value| value != 0 || has_values)
     }
 
-    fn result(dtype: &DType, value: i128) -> Scalar {
+    pub(crate) fn result(dtype: &DType, value: i128) -> Scalar {
         match dtype {
             DType::Decimal(decimal, _) => {
                 Scalar::decimal(DecimalValue::I128(value), *decimal, Nullable)
@@ -240,14 +252,7 @@ impl AggregateFnVTable for IntegerSum {
         if batch.is_empty() {
             return Ok(true);
         }
-        let stats = batch.statistics();
-        if let Precision::Exact(sum) = stats.get(Stat::Sum)
-            && let Some(value) = SumWidth::stored(
-                &sum,
-                !batch.dtype().is_nullable()
-                    || matches!(stats.get_as::<u64>(Stat::NullCount), Precision::Exact(n) if n < batch.len() as u64),
-            )
-        {
+        if let Some(value) = Self::stored_value(batch) {
             *partial = self.merge_partials(args, *partial, Some(value))?;
             return Ok(true);
         }
