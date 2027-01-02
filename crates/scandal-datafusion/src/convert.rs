@@ -256,17 +256,8 @@ impl ExpressionConverter {
                 .from_arrow_datatype(&src, target.nullability())
                 .ok()?;
             if src.is_decimal() {
-                if matches!(dst, DataType::Float32 | DataType::Float64) {
-                    let decimal = source.as_decimal_opt()?;
-                    // Both conversions round only once when the integer and
-                    // power of ten fit exactly in the f64 significand.
-                    if *dst == DataType::Float64
-                        && u32::from(decimal.precision()) <= f64::DIGITS
-                        && decimal.scale().unsigned_abs() <= 22
-                    {
-                        return Some(Cast.new_expr(target, [inner]));
-                    }
-                    return Some(scandal::expr::RoundedFloat.new_expr(target.as_ptype(), [inner]));
+                if dst.is_floating() {
+                    return scandal::expr::RoundedFloat::cast(inner, &source, target);
                 }
                 if !dst.is_decimal() || !cast_is_infallible_for_values(&source, &target) {
                     return None;

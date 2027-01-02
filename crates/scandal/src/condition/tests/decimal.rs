@@ -3,6 +3,7 @@ use vortex_array::arrays::DecimalArray;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::scalar::DecimalValue;
 use vortex_array::scalar_fn::builtin::cast::Cast;
+use vortex_functions::between::{BetweenOptions, StrictComparison};
 
 fn decimal(n: i64, ty: DecimalDType) -> Scalar {
     Scalar::try_decimal(DecimalValue::I64(n), ty, Nullability::NonNullable).unwrap()
@@ -156,6 +157,45 @@ fn decimal_float_zones_agree_with_row_comparisons() -> VortexResult<()> {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn decimal_between_uses_both_stored_endpoints() -> VortexResult<()> {
+    let from = DecimalDType::new(4, 2);
+    let to = DecimalDType::new(6, 3);
+    let ty = DType::Decimal(from, Nullability::NonNullable);
+    let root = DType::struct_([("d", ty.clone())], Nullability::NonNullable);
+    let test = Between
+        .new_expr(
+            BetweenOptions {
+                lower_strict: StrictComparison::Strict,
+                upper_strict: StrictComparison::NonStrict,
+            },
+            [
+                cast(col("d"), DType::Decimal(to, Nullability::NonNullable)),
+                lit(decimal(-10, to)),
+                lit(decimal(15, to)),
+            ],
+        )
+        .bind(&root)?;
+    let tests = Conditions::compile(&root, Some(&test), &[])?;
+    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+    let zones = [-1, 0, 1, 2].map(|n| Zone {
+        min: Some(decimal(n, from)),
+        upper: Some(InclusiveUpper(decimal(n, from))),
+        null_count: Some(0),
+        ..Zone::default()
+    });
+    let table = ZoneTable::from_zones(ty, [1, 2, 3, 4].into(), &zones, &mut ctx)?;
+    let proof =
+        tests
+            .get(ConditionId(0))
+            .prove(0..4, &[(&FieldOrdinal(0).into(), &table)], &mut ctx)?;
+    for row in 0..4 {
+        assert_eq!(proof.permits(row, true), (1..3).contains(&row));
+        assert_eq!(proof.permits(row, false), !(1..3).contains(&row));
     }
     Ok(())
 }

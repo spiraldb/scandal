@@ -131,16 +131,8 @@ pub(super) trait Reader {
         } else if let Some(b) = expr.as_opt::<Between>()
             && let Some(i) = self.column(expr.child(0))
         {
-            let lower = if b.lower_strict.is_strict() {
-                Op::Gt
-            } else {
-                Op::Gte
-            };
-            let upper = if b.upper_strict.is_strict() {
-                Op::Lt
-            } else {
-                Op::Lte
-            };
+            let lower = b.lower_strict.to_operator().swap();
+            let upper = b.upper_strict.to_operator();
             let lo = expr.child(1);
             let hi = expr.child(2);
             if let (Some(a), Some(b)) = (lo.as_opt::<Literal>(), hi.as_opt::<Literal>()) {

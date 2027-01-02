@@ -7,12 +7,30 @@ use vortex_array::scalar_fn::{Arity, ChildName, ExecutionArgs, ScalarFnId, Scala
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
+use vortex_expr::{Expression, ScalarFnExprExt, cast};
 use vortex_session::registry::CachedId;
 
 #[derive(Clone)]
 pub struct RoundedFloat;
 
 impl RoundedFloat {
+    /// Use the native cast when the integer and power of ten are both
+    /// exactly representable, so only the final division or product rounds.
+    pub fn cast(input: Expression, from: &DType, to: DType) -> Option<Expression> {
+        let from = from.as_decimal_opt()?;
+        let DType::Primitive(pt @ (PType::F32 | PType::F64), _) = to else {
+            return None;
+        };
+        if pt == PType::F64
+            && u32::from(from.precision()) <= f64::DIGITS
+            && from.scale().unsigned_abs() <= 22
+        {
+            Some(cast(input, to))
+        } else {
+            Some(Self.new_expr(pt, [input]))
+        }
+    }
+
     pub(crate) fn endpoint(value: &Scalar, to: PType) -> Option<Scalar> {
         let scale = value.dtype().as_decimal_opt()?.scale();
         let n = value.as_decimal().decimal_value()?.as_i256();

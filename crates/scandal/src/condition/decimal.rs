@@ -6,10 +6,14 @@ use vortex_array::dtype::i256;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::{DecimalValue, Scalar};
 use vortex_array::scalar_fn::builtin::{
-    cast::Cast, compare::Compare, literal::Literal, operators::CompareOperator as Op,
+    cast::Cast,
+    compare::Compare,
+    literal::Literal,
+    operators::{CompareMode, CompareOperator as Op},
 };
-use vortex_expr::bound::{compare_with_mode, lit};
+use vortex_expr::bound::{and, compare_with_mode, lit};
 use vortex_expr::traversal::{NodeExt, Transformed};
+use vortex_functions::between::Between;
 
 pub(super) fn lower(expr: BoundExpression) -> BoundExpression {
     if !expr.contains::<Cast>().unwrap_or(false) {
@@ -25,6 +29,22 @@ pub(super) fn lower(expr: BoundExpression) -> BoundExpression {
 }
 
 fn comparison(expr: &BoundExpression) -> Option<BoundExpression> {
+    if let Some(range) = expr.as_opt::<Between>()
+        && expr.child(0).is::<Cast>()
+        && expr.child(0).dtype().is_decimal()
+    {
+        let bound = |op, i| {
+            compare_with_mode(
+                op,
+                CompareMode::TOTAL_ORDER,
+                expr.child(0).clone(),
+                expr.child(i).clone(),
+            )
+        };
+        let lo = bound(range.lower_strict.to_operator().swap(), 1);
+        let hi = bound(range.upper_strict.to_operator(), 2);
+        return Some(and(comparison(&lo)?, comparison(&hi)?));
+    }
     let cmp = expr.as_opt::<Compare>()?;
     let (cast, op, value) = if let Some(v) = expr.child(1).as_opt::<Literal>() {
         (expr.child(0), cmp.operator(), v)
