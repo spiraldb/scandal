@@ -15,12 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 
-extern "C" bool duckdb_vx_scan_rows(const void *bind);
-extern "C" bool duckdb_vx_topn_key(void *bind, const void *expr, bool descending, bool nulls_first,
-                                   uint64_t limit, uint64_t offset, size_t ordinal, size_t count);
-
-extern "C" bool duckdb_vx_group_topn_key(void *bind, size_t slot, bool descending, bool nulls_first,
-                                         uint64_t limit, uint64_t offset, size_t ordinal);
+#include "adapter.h"
 
 namespace duckdb {
 
@@ -112,7 +107,7 @@ bool ApplyOrder(LogicalOperator &order, const vector<BoundOrderByNode> &keys, id
             // Keep DuckDB's deferred payload fetch if the leading key cannot
             // be ranked by the scan. Never install a bound before filters settle.
             auto probe = get.bind_data->Copy();
-            if (!duckdb_vx_topn_key(table_scan_ffi_bind(probe.get()), expr.get(), false, false,
+            if (!duckdb_vx_topn_key(table_scan_ffi_bind(probe.get()), reinterpret_cast<duckdb_vx_expr>(expr.get()), false, false,
                                     limit, offset, 0, keys.size())) return false;
             get.function.late_materialization = false;
             return true;
@@ -123,7 +118,7 @@ bool ApplyOrder(LogicalOperator &order, const vector<BoundOrderByNode> &keys, id
         }
         const bool desc = key.type == OrderType::DESCENDING;
         const bool first = key.null_order == OrderByNullType::NULLS_FIRST;
-        if (!duckdb_vx_topn_key(bind, expr.get(), desc, first, limit, offset, n, keys.size())) {
+        if (!duckdb_vx_topn_key(bind, reinterpret_cast<duckdb_vx_expr>(expr.get()), desc, first, limit, offset, n, keys.size())) {
             break;
         }
         n++;

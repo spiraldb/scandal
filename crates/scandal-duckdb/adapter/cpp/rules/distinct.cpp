@@ -9,7 +9,6 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "scan_state.hpp"
-#include "table_function.hpp"
 
 using enum LogicalOperatorType;
 

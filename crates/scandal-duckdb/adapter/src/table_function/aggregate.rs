@@ -84,7 +84,6 @@ pub fn pushdown_projection_aggregates(
     }
     let len = input.len();
     let mut measures = Vec::with_capacity(len);
-    let mut has_non_count_star = false;
 
     debug!(%len, "pushing down projection aggregates");
     for i in 0..len {
@@ -92,20 +91,7 @@ pub fn pushdown_projection_aggregates(
         let Some(aggregate) = try_push_projection_aggregate(bind_data, expression, i)? else {
             return Ok(false);
         };
-        has_non_count_star |= aggregate.column.is_some();
         measures.push(aggregate);
-    }
-    // Single-file scans without a snapshot count (e.g. a remote file with a weak
-    // ETag) keep DuckDB's ungrouped count to avoid re-opening for aggregate pushdown.
-    // A pinned reader is already bound to the snapshot even if its row count is an estimate.
-    // Multi-file scans always bind with an estimated first-file count, yet pushdown
-    // answers COUNT(*) in one chunk from cached footers across all files.
-    if !has_non_count_star
-        && bind_data.first_cardinality.exact_rows().is_none()
-        && !bind_data.multi_file
-        && !bind_data.pinned_reader
-    {
-        return Ok(false);
     }
     // TryReplaceAggregate clears table filters, so Vortex evaluates them
     let Some(filters) = aggregate_table_filters(bind_data, input) else {

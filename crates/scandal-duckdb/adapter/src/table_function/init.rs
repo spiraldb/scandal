@@ -2,37 +2,17 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::borrow::Cow;
-#[cfg(feature = "_extension")]
-use std::sync::atomic::AtomicU64;
-#[cfg(feature = "_extension")]
-use std::sync::atomic::Ordering;
 
 use num_traits::AsPrimitive;
-#[cfg(feature = "_extension")]
-use parking_lot::Mutex;
 use scandal::plan::AggRequest;
 use scandal::plan::Emit;
 use scandal::plan::IntegerSum;
 use scandal::plan::UnnestNullHandling;
 use scandal::plan::UnnestSpec;
 use tracing::debug;
-#[cfg(feature = "_extension")]
-use vortex::aggregate_fn::DynAccumulator;
-#[cfg(feature = "_extension")]
-use vortex::array::ArrayRef;
-#[cfg(feature = "_extension")]
-use vortex::array::Canonical;
-#[cfg(feature = "_extension")]
-use vortex::array::ExecutionCtx;
-#[cfg(feature = "_extension")]
-use vortex::array::arrays::Struct;
-#[cfg(feature = "_extension")]
-use vortex::array::arrays::StructArray;
 use vortex::dtype::DType;
 use vortex::dtype::FieldPath;
 use vortex::dtype::PType;
-#[cfg(feature = "_extension")]
-use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::expr::BoundExpression;
@@ -40,70 +20,19 @@ use vortex::expr::and_collect;
 use vortex::expr::lit;
 use vortex::expr::root;
 use vortex::scalar::Scalar;
-#[cfg(feature = "_extension")]
-use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::cpp::DUCKDB_TYPE;
 use crate::duckdb::DataChunkRef;
 use crate::duckdb::LogicalTypeRef;
 use crate::duckdb::TableInitInput;
 use crate::duckdb::Value;
-#[cfg(feature = "_extension")]
-use crate::projection::DuckdbField;
 use crate::projection::Filter;
 use crate::projection::Projection;
-use crate::projection::ProjectionInput;
 
-#[cfg(feature = "_extension")]
-use super::AggregateState;
 use super::BindState;
 use super::ColumnAggregate;
-#[cfg(feature = "_extension")]
-use super::GlobalState;
 use super::extract::Extract;
 use super::optimize_and_bind;
-
-#[cfg(feature = "_extension")]
-/// Called by every thread when all work is done. May be called multiple times
-/// by same thread. Caller (us) must synchronize to ensure the final chunk
-/// population happens only once. Returns true if any data was appended to
-/// "chunk".
-pub fn finalize_scan(global: &GlobalState, chunk: &mut DataChunkRef) -> VortexResult<bool> {
-    if global.aggregates.is_empty() {
-        return Ok(false);
-    }
-    let mut state = global.aggregate_state.lock();
-    if state.active_threads != 0 || state.output_row_written {
-        return Ok(false);
-    }
-    state.output_row_written = true;
-
-    let (base, rest) = state
-        .partials
-        .split_first_mut()
-        .vortex_expect("no local state");
-    for other in rest.iter_mut() {
-        for ((_, acc), (_, part)) in base.iter_mut().zip(other.iter_mut()) {
-            acc.merge_from(part.as_mut())?;
-        }
-    }
-
-    let row_count = global.row_count.load(Ordering::Acquire) as i64;
-    let mut accum_iter = base.iter_mut();
-    for (idx, aggregate) in global.aggregates.iter().enumerate() {
-        let value = match aggregate {
-            ColumnAggregate::Real { .. } => {
-                let (_, accum) = accum_iter.next().vortex_expect("no partial for aggregate");
-                let expected = chunk.get_vector_mut(idx).logical_type();
-                aggregate_output_value(accum.finish()?, &expected)?
-            }
-            ColumnAggregate::CountStar => Value::from(row_count),
-        };
-        chunk.get_vector_mut(idx).reference_value(&value);
-    }
-    chunk.set_len(1);
-    Ok(true)
-}
 
 pub(crate) fn write_aggregates(
     aggregates: &[ColumnAggregate],
@@ -163,12 +92,10 @@ pub(super) fn bind_aggregates(bind_data: &BindState) -> VortexResult<Emit> {
     Ok(Emit::scalar_aggregate(agg_reqs))
 }
 
-/// Bind filters and output slots for ScanDAL or DuckDB’s native Vortex reader.
+/// Bind the filters and output slots requested by DuckDB.
 pub(crate) fn bind_output(
     init_input: &TableInitInput,
-    use_scandal: bool,
     output_columns: &[u64],
-    projection_ids: &[u64],
 ) -> VortexResult<(Filter, Option<BoundExpression>, Emit, Option<usize>)> {
     let bind_data = init_input.bind_data();
     let rows = !bind_data.has_reduction();
@@ -212,8 +139,7 @@ pub(crate) fn bind_output(
 
     // Aggregate GETs already absorbed their filters and reindexed their slots.
     let mut predicates = Cow::Borrowed(&bind_data.filters);
-    if use_scandal
-        && bind_data.grouped_agg().is_some()
+    if bind_data.grouped_agg().is_some()
         && let Some(reduction) = &bind_data.reduction
         && let Some(filters) = init_input.table_filter_set()
     {
@@ -236,7 +162,6 @@ pub(crate) fn bind_output(
         init_input.column_ids(),
         &bind_data.columns,
         &predicates,
-        use_scandal,
         &bind_data.dtype,
         expansion.as_ref().map(|(u, _, elem)| (*u, elem)),
     )?;
@@ -244,21 +169,12 @@ pub(crate) fn bind_output(
         projection,
         file_row_number_column_pos,
     } = if rows {
-        Projection::new(
-            ProjectionInput {
-                column_ids: output_columns,
-                projection_ids,
-                column_fields: &columns,
-            },
-            bind_data.pinned_reader,
-        )
-    } else if use_scandal || bind_data.grouped_agg().is_some() {
+        Projection::new(output_columns, &columns)
+    } else {
         Projection {
             projection: root(),
             file_row_number_column_pos: None,
         }
-    } else {
-        Projection::new_aggregate(bind_data.aggregates(), &bind_data.columns)
     };
     debug!(
         %projection,
@@ -299,86 +215,12 @@ pub(crate) fn bind_output(
             .with_element_filter(elem_filter)
             .with_post_filter(post_filter);
         Emit::unnest(spec)
-    } else if use_scandal && !rows {
+    } else if !rows {
         bind_aggregates(bind_data)?
     } else {
         Emit::Project(optimize_and_bind(projection, &bind_data.dtype)?)
     };
     Ok((filter, advisory, emit, file_row_number_column_pos))
-}
-
-#[cfg(feature = "_extension")]
-pub fn init_scan(init_input: &TableInitInput) -> VortexResult<GlobalState> {
-    let bind_data = init_input.bind_data();
-    build_partials(bind_data.aggregates(), &bind_data.columns, &bind_data.dtype)?;
-    let has_count_star = bind_data
-        .aggregates()
-        .iter()
-        .any(|a| matches!(a, ColumnAggregate::CountStar));
-
-    let (filter, _, emit, file_row_number_column_pos) = bind_output(
-        init_input,
-        false,
-        init_input.column_ids(),
-        init_input.projection_ids(),
-    )?;
-    let projection = match &emit {
-        Emit::Project(expr) => expr.clone(),
-        Emit::Unnest(spec) => spec.projection.clone(),
-        Emit::Aggregate { .. } => BoundExpression::new_root(bind_data.dtype.clone()),
-    };
-    let max_threads = init_input.max_threads();
-    Ok(GlobalState {
-        projection,
-        filter,
-        aggregates: bind_data.aggregates().to_vec(),
-        has_count_star,
-        aggregate_schema: (!bind_data.aggregates().is_empty()).then(|| bind_data.dtype.clone()),
-        aggregate_state: Mutex::new(AggregateState::default()),
-        row_count: AtomicU64::new(0),
-        file_row_number_column_pos,
-        max_threads,
-    })
-}
-
-#[cfg(feature = "_extension")]
-pub fn build_partials(
-    aggregates: &[ColumnAggregate],
-    fields: &[DuckdbField],
-    scope: &DType,
-) -> VortexResult<Vec<(usize, Box<dyn DynAccumulator>)>> {
-    let mut seen: HashMap<u64, usize> = HashMap::with_capacity(aggregates.len());
-    let mut partials = Vec::with_capacity(aggregates.len());
-    for spec in aggregates {
-        let ColumnAggregate::Real {
-            projection_id,
-            aggregate,
-        } = spec
-        else {
-            continue;
-        };
-        let next = seen.len();
-        let field_pos = *seen.entry(*projection_id).or_insert(next);
-        let column: usize = projection_id.as_();
-        let input = optimize_and_bind(fields[column].expression(), scope)?;
-        let request = aggregate.bind(input);
-        partials.push((
-            field_pos,
-            request.func().accumulator(&request.input_dtype())?,
-        ));
-    }
-    Ok(partials)
-}
-
-#[cfg(feature = "_extension")]
-pub fn convert_result(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<StructArray> {
-    // By the time we got here, array is fully optimized, don't call
-    // optimize_recursive or similar functions here.
-    Ok(if let Some(array) = array.as_opt::<Struct>() {
-        array.into_owned()
-    } else {
-        array.execute::<Canonical>(ctx)?.into_struct()
-    })
 }
 
 fn aggregate_output_value(scalar: Scalar, expected: &LogicalTypeRef) -> VortexResult<Value> {

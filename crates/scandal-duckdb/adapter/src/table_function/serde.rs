@@ -109,8 +109,6 @@ pub(super) struct SerializedBindState {
     // A reader of an older plan defaults to observing every field.
     #[prost(message, repeated, tag = "26")]
     output_fields: Vec<OutputField>,
-    #[prost(uint32, optional, tag = "13")]
-    pub(super) extension_mode: Option<u32>,
     // A reduction must carry its own schema. Reject a separate schema at tag 14.
     #[prost(message, optional, tag = "14")]
     legacy_schema: Option<dtype_pb::DType>,
@@ -124,7 +122,6 @@ pub fn serialize(bind_data: &BindState) -> VortexResult<Vec<u8>> {
     let mut state = SerializedBindState {
         revision: bind_data.revision.clone(),
         top_n: bind_data.top_n.clone(),
-        extension_mode: bind_data.extension_mode,
         reduction: bind_data.reduction.as_ref().map(|r| r.description.clone()),
         ..Default::default()
     };
@@ -174,7 +171,6 @@ pub fn deserialize(
         "incompatible scan binding, replan the query"
     );
     bind_data.top_n = state.top_n;
-    bind_data.extension_mode = state.extension_mode.or(bind_data.extension_mode);
     bind_data.filters.advisory = state
         .advisory_filters
         .iter()

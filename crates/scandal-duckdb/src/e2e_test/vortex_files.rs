@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! This module contains tests for the `vortex_scan` table function.
+//! Vortex files read through ScanDAL.
 
 use std::env;
 use std::process::Command;
-use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -13,10 +12,8 @@ use anyhow::Result;
 use geo_types::LineString;
 use geo_types::Polygon;
 use num_traits::AsPrimitive;
-use parking_lot::Mutex;
-use parking_lot::MutexGuard;
 use rstest::rstest;
-use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS;
+use scandal_duckdb_adapter::NATIVE_IO_STATS;
 use tempfile::NamedTempFile;
 use vortex::array::IntoArray;
 use vortex::array::VortexSessionExecute;
@@ -48,18 +45,16 @@ use vortex_spatial::extension::SpatialMetadata;
 use vortex_spatial::extension::WellKnownBinary;
 use wkb::writer::WriteOptions;
 
+use super::explain_plan;
 use super::load_spatial;
-use crate::DatabaseExt;
-use crate::RUNTIME;
-use crate::SESSION;
-use crate::cpp;
-use crate::cpp::duckdb_string_t;
+use crate::ExtractedValue;
+use crate::common::RUNTIME;
+use crate::common::SESSION;
 use crate::duckdb::Connection;
 use crate::duckdb::Database;
 
 fn database_connection() -> Connection {
     let db = Database::open_in_memory().unwrap();
-    db.register_vortex_scan_replacement().unwrap();
     crate::initialize(&db).unwrap();
     db.connect().unwrap()
 }
@@ -86,54 +81,6 @@ async fn write_vortex_file(
         .unwrap();
 
     temp_file_path
-}
-
-trait FromDuckDBValue<T> {
-    fn from_duckdb_value(value: &mut T) -> Self;
-}
-
-impl FromDuckDBValue<duckdb_string_t> for String {
-    fn from_duckdb_value(value: &mut duckdb_string_t) -> Self {
-        let slice: &[u8] = unsafe {
-            slice::from_raw_parts(
-                cpp::duckdb_string_t_data(&raw mut *value) as _,
-                cpp::duckdb_string_t_length(*value) as usize,
-            )
-        };
-        String::from_utf8_lossy(slice).to_string()
-    }
-}
-
-impl FromDuckDBValue<i32> for i32 {
-    fn from_duckdb_value(value: &mut i32) -> Self {
-        *value
-    }
-}
-
-fn scan_vortex_file<D, T: FromDuckDBValue<D>>(
-    tmp_file: NamedTempFile,
-    query: &str,
-    col_idx: usize,
-) -> Result<Vec<T>> {
-    let conn = database_connection();
-    let file_path = tmp_file.path().to_string_lossy();
-    let formatted_query = query.replace('?', &format!("'{file_path}'"));
-
-    let result = conn.query(&formatted_query)?;
-
-    let mut values = Vec::new();
-    for mut chunk in result {
-        let len = chunk.len().as_();
-        let vec = chunk.get_vector_mut(col_idx);
-        assert!((0..len).all(|i| !vec.row_is_null(i as u64)));
-        values.extend(
-            unsafe { vec.as_slice_mut::<D>(len) }
-                .iter_mut()
-                .map(T::from_duckdb_value),
-        );
-    }
-
-    Ok(values)
 }
 
 async fn write_vortex_file_with_encodings() -> NamedTempFile {
@@ -225,7 +172,6 @@ async fn write_vortex_file_with_encodings() -> NamedTempFile {
     temp_file_path
 }
 
-#[expect(clippy::cognitive_complexity)]
 #[test]
 fn test_vortex_encodings_roundtrip() {
     let file = RUNTIME.block_on(write_vortex_file_with_encodings());
@@ -234,12 +180,12 @@ fn test_vortex_encodings_roundtrip() {
     // Test reading back each column type
     let result = conn
         .query(&format!(
-            "SELECT * FROM '{}'",
+            "SELECT * FROM scandal_vortex('{}')",
             file.path().to_string_lossy()
         ))
         .unwrap();
 
-    let mut chunk = result.into_iter().next().unwrap();
+    let chunk = result.into_iter().next().unwrap();
     let len: usize = chunk.len().as_();
     assert_eq!(len, 5); // 5 rows
     assert_eq!(chunk.column_count(), 10); // 10 columns
@@ -257,12 +203,15 @@ fn test_vortex_encodings_roundtrip() {
     let primitive_f64_slice = primitive_f64_vec.as_slice_with_len::<f64>(len);
     assert_eq!(primitive_f64_slice, [1.1, 2.2, 3.3, 4.4, 5.5]);
 
-    // Verify constant string (column 2)
-    let constant_vec = chunk.get_vector_mut(2);
-    let constant_slice = unsafe { constant_vec.as_slice_mut::<duckdb_string_t>(len) };
+    let string = |col, row| {
+        chunk
+            .get_vector(col)
+            .get_value(row, chunk.len())
+            .unwrap()
+            .as_string()
+    };
     for idx in 0..5 {
-        let string_val = String::from_duckdb_value(&mut constant_slice[idx]);
-        assert_eq!(string_val, "constant_value");
+        assert_eq!(string(2, idx).as_str(), "constant_value");
     }
 
     // Verify boolean (column 3)
@@ -271,13 +220,10 @@ fn test_vortex_encodings_roundtrip() {
     assert_eq!(bool_slice, [true, false, true, false, true]);
 
     // Verify dictionary (column 4)
-    let dict_vec = chunk.get_vector_mut(4);
-    let dict_slice = unsafe { dict_vec.as_slice_mut::<duckdb_string_t>(len) };
     // Keys were [0, 1, 0, 2, 1] and values were ["apple", "banana", "cherry"]
     let expected_dict_values = ["apple", "banana", "apple", "cherry", "banana"];
     for idx in 0..5 {
-        let string_val = String::from_duckdb_value(&mut dict_slice[idx]);
-        assert_eq!(string_val, expected_dict_values[idx]);
+        assert_eq!(string(4, idx as u64).as_str(), expected_dict_values[idx]);
     }
 
     // Verify RLE (column 5)
@@ -291,32 +237,40 @@ fn test_vortex_encodings_roundtrip() {
     assert_eq!(seq_slice, [0, 10, 20, 30, 40]);
 
     // Verify varbin (column 7)
-    let varbin_vec = chunk.get_vector_mut(7);
-    let varbin_slice = unsafe { varbin_vec.as_slice_mut::<duckdb_string_t>(len) };
     let expected_strings = ["hello", "world", "vortex", "test", "data"];
     for i in 0..5 {
-        let string_val = String::from_duckdb_value(&mut varbin_slice[i]);
-        assert_eq!(string_val, expected_strings[i]);
+        assert_eq!(string(7, i as u64).as_str(), expected_strings[i]);
     }
 
     // Verify list (column 8)
     // Expected lists: [1,2], [3,4,5], [6], [7,8,9,10], []
     let list_vec = chunk.get_vector(8);
-    let list_entries = list_vec.as_slice_with_len::<cpp::duckdb_list_entry>(len);
-
-    // Verify list lengths
-    assert_eq!(list_entries[0].length, 2); // [1,2]
-    assert_eq!(list_entries[1].length, 3); // [3,4,5]
-    assert_eq!(list_entries[2].length, 1); // [6]
-    assert_eq!(list_entries[3].length, 4); // [7,8,9,10]
-    assert_eq!(list_entries[4].length, 0); // []
-
-    // Verify list offsets are sequential
-    assert_eq!(list_entries[0].offset, 0);
-    assert_eq!(list_entries[1].offset, 2);
-    assert_eq!(list_entries[2].offset, 5);
-    assert_eq!(list_entries[3].offset, 6);
-    assert_eq!(list_entries[4].offset, 10);
+    for (row, expected) in [
+        vec![1, 2],
+        vec![3, 4, 5],
+        vec![6],
+        vec![7, 8, 9, 10],
+        vec![],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ExtractedValue::List(values) = list_vec
+            .get_value(row as u64, chunk.len())
+            .unwrap()
+            .extract()
+        else {
+            panic!("expected a list")
+        };
+        let actual = values
+            .into_iter()
+            .map(|v| match v.extract() {
+                ExtractedValue::Integer(n) => n,
+                _ => panic!("expected an integer"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+    }
 
     // Get child vector and verify actual values
     let list_child_len = list_vec.list_vector_get_size();
@@ -343,7 +297,21 @@ fn test_fastlanes_rle_roundtrip() {
         write_single_column_vortex_file("rle_col", rle.into_array()).await
     });
 
-    let values: Vec<i32> = scan_vortex_file::<i32, _>(file, "SELECT rle_col FROM ?", 0).unwrap();
+    let conn = database_connection();
+    let mut values = Vec::new();
+    for chunk in conn
+        .query(&format!(
+            "SELECT rle_col FROM scandal_vortex('{}')",
+            file.path().display()
+        ))
+        .unwrap()
+    {
+        values.extend_from_slice(
+            chunk
+                .get_vector(0)
+                .as_slice_with_len::<i32>(chunk.len().as_()),
+        );
+    }
     assert_eq!(values, expected);
 }
 
@@ -392,7 +360,9 @@ fn test_geometry() {
     load_spatial(&conn).unwrap();
     let file_path = file.path().to_string_lossy();
     let result = conn
-        .query(&format!("SELECT SUM(ST_Area(geometry)) FROM '{file_path}'"))
+        .query(&format!(
+            "SELECT SUM(ST_Area(geometry)) FROM scandal_vortex('{file_path}')"
+        ))
         .unwrap();
     let chunk = result.into_iter().next().unwrap();
     let vec = chunk.get_vector(0);
@@ -425,10 +395,15 @@ fn test_duplicate_struct_fields() {
     let conn = database_connection();
     let path = path.path().to_string_lossy();
 
-    assert!(conn.query(&format!("SELECT s FROM '{path}'")).is_err());
     assert!(
-        conn.query(&format!("SELECT string_agg(s::VARCHAR, '') FROM '{path}'"))
+        conn.query(&format!("SELECT s FROM scandal_vortex('{path}')"))
             .is_err()
+    );
+    assert!(
+        conn.query(&format!(
+            "SELECT string_agg(s::VARCHAR, '') FROM scandal_vortex('{path}')"
+        ))
+        .is_err()
     );
 }
 
@@ -462,7 +437,7 @@ fn query_count(conn: &Connection, query: &str) -> Result<i64> {
 #[case::not_in_list("value NOT IN (0.0, 1.0)")]
 #[case::between_zeros("value BETWEEN -0.0 AND 0.0")]
 #[case::between_one_and_nan("value BETWEEN 1.0 AND 'NaN'::DOUBLE")]
-fn test_vortex_scan_float_filters_match_duckdb(#[case] predicate: &str) -> Result<()> {
+fn test_scandal_vortex_float_filters_match_duckdb(#[case] predicate: &str) -> Result<()> {
     let file = RUNTIME.block_on(async {
         let values = buffer![
             -0.0f64,
@@ -478,7 +453,9 @@ fn test_vortex_scan_float_filters_match_duckdb(#[case] predicate: &str) -> Resul
     });
     let path = file.path().to_string_lossy();
     let conn = database_connection();
-    conn.query(&format!("CREATE TABLE native AS SELECT * FROM '{path}'"))?;
+    conn.query(&format!(
+        "CREATE TABLE native AS SELECT * FROM scandal_vortex('{path}')"
+    ))?;
 
     let expected = query_count(
         &conn,
@@ -486,7 +463,7 @@ fn test_vortex_scan_float_filters_match_duckdb(#[case] predicate: &str) -> Resul
     )?;
     let actual = query_count(
         &conn,
-        &format!("SELECT COUNT(*) FROM '{path}' WHERE {predicate}"),
+        &format!("SELECT COUNT(*) FROM scandal_vortex('{path}') WHERE {predicate}"),
     )?;
 
     assert_eq!(actual, expected, "{predicate}");
@@ -505,7 +482,7 @@ fn test_vortex_scan_float_filters_match_duckdb(#[case] predicate: &str) -> Resul
 #[case::list_eq_nan("l = ['NaN'::DOUBLE, 1.0]")]
 #[case::list_gte_nan("l >= ['NaN'::DOUBLE]")]
 #[case::list_not_eq_zero("l <> [-0.0, 1.0]")]
-fn test_vortex_scan_nested_float_filters_match_duckdb(#[case] predicate: &str) -> Result<()> {
+fn test_scandal_vortex_nested_float_filters_match_duckdb(#[case] predicate: &str) -> Result<()> {
     let conn = database_connection();
     let tempdir = tempfile::tempdir()?;
     let path = format!("{}/nested.vortex", tempdir.path().to_string_lossy());
@@ -515,7 +492,7 @@ fn test_vortex_scan_nested_float_filters_match_duckdb(#[case] predicate: &str) -
          (VALUES (-0.0::DOUBLE), (0.0), ('NaN'::DOUBLE), (-'NaN'::DOUBLE), (1.0), ('inf'), \
          ('-inf')) t(value)",
     )?;
-    conn.query(&format!("COPY native TO '{path}' (FORMAT VORTEX)"))?;
+    crate::common::fixture(&conn, "SELECT * FROM native", &path)?;
 
     let expected = query_count(
         &conn,
@@ -523,7 +500,7 @@ fn test_vortex_scan_nested_float_filters_match_duckdb(#[case] predicate: &str) -
     )?;
     let actual = query_count(
         &conn,
-        &format!("SELECT COUNT(*) FROM '{path}' WHERE {predicate}"),
+        &format!("SELECT COUNT(*) FROM scandal_vortex('{path}') WHERE {predicate}"),
     )?;
 
     assert_eq!(actual, expected, "{predicate}");
@@ -532,7 +509,7 @@ fn test_vortex_scan_nested_float_filters_match_duckdb(#[case] predicate: &str) -
 
 /// A top-N dynamic filter keeps every `NaN`, because DuckDB orders all `NaN` values above `+inf`.
 #[test]
-fn test_vortex_scan_float_top_n_keeps_all_nans() -> Result<()> {
+fn test_scandal_vortex_float_top_n_keeps_all_nans() -> Result<()> {
     let file = RUNTIME.block_on(async {
         let values = buffer![1.0f64, -f64::NAN, 2.0, f64::NAN, -0.0, 0.0];
         write_single_column_vortex_file("value", values).await
@@ -543,21 +520,13 @@ fn test_vortex_scan_float_top_n_keeps_all_nans() -> Result<()> {
     let nans = query_count(
         &conn,
         &format!(
-            "SELECT COUNT(*) FROM (SELECT value FROM '{path}' ORDER BY value DESC LIMIT 2) \
+            "SELECT COUNT(*) FROM (SELECT value FROM scandal_vortex('{path}') ORDER BY value DESC LIMIT 2) \
              WHERE isnan(value)"
         ),
     )?;
 
     assert_eq!(nans, 2);
     Ok(())
-}
-
-/// Runs `query` on the file at `path` and collects its single BIGINT output column.
-fn query_i64_column(path: &str, query: &str) -> Result<Vec<i64>> {
-    query_i64_on(
-        &database_connection(),
-        &query.replace('?', &format!("'{path}'")),
-    )
 }
 
 fn query_i64_on(conn: &Connection, sql: &str) -> Result<Vec<i64>> {
@@ -570,28 +539,6 @@ fn query_i64_on(conn: &Connection, sql: &str) -> Result<Vec<i64>> {
     Ok(values)
 }
 
-struct ScanV2Guard {
-    previous: bool,
-    _lock: MutexGuard<'static, ()>,
-}
-
-impl ScanV2Guard {
-    fn acquire() -> Self {
-        static LOCK: Mutex<()> = Mutex::new(());
-        let lock = LOCK.lock();
-        Self {
-            previous: crate::scan_v2(),
-            _lock: lock,
-        }
-    }
-}
-
-impl Drop for ScanV2Guard {
-    fn drop(&mut self) {
-        crate::set_scan_v2(self.previous);
-    }
-}
-
 #[rstest]
 #[case::filtered_count("SELECT count(*) FROM ? WHERE b < 100")]
 #[case::empty_count("SELECT count(*) FROM ? WHERE b > 5000")]
@@ -601,8 +548,7 @@ impl Drop for ScanV2Guard {
 #[case::expression("SELECT a + b FROM ? WHERE a >= 50000 ORDER BY 1")]
 #[case::full_scan("SELECT a FROM ? ORDER BY a")]
 #[case::empty("SELECT a FROM ? WHERE b > 5000")]
-fn test_vortex_scan_v2_matches_v1(#[case] query: &str) -> Result<()> {
-    // Many row blocks, so the file is cut into several V2 splits.
+fn test_scandal_vortex_matches_duckdb(#[case] query: &str) -> Result<()> {
     let rows = 100_000i64;
     let file = RUNTIME.block_on(write_vortex_file(
         [
@@ -619,49 +565,13 @@ fn test_vortex_scan_v2_matches_v1(#[case] query: &str) -> Result<()> {
     ));
     let path = file.path().to_string_lossy();
 
-    let _scan_v2 = ScanV2Guard::acquire();
-    crate::set_scan_v2(false);
-    let v1 = query_i64_column(&path, query)?;
-    crate::set_scan_v2(true);
-    let v2 = query_i64_column(&path, query)?;
-
-    assert_eq!(v2, v1);
-    Ok(())
-}
-
-#[rstest]
-#[case::filtered_count("SELECT count(*) FROM ? WHERE b < 100")]
-#[case::empty_count("SELECT count(*) FROM ? WHERE b > 5000")]
-#[case::constant_projection("SELECT 1::BIGINT FROM ? WHERE b = 42")]
-#[case::filtered_max("SELECT max(a) FROM ? WHERE b BETWEEN 300 AND 310")]
-#[case::filtered_projection("SELECT a FROM ? WHERE b = 42 ORDER BY a")]
-#[case::expression("SELECT a + b FROM ? WHERE a >= 50000 ORDER BY 1")]
-#[case::full_scan("SELECT a FROM ? ORDER BY a")]
-#[case::empty("SELECT a FROM ? WHERE b > 5000")]
-fn test_scandal_vortex_matches_v1(#[case] query: &str) -> Result<()> {
-    let rows = 100_000i64;
-    let file = RUNTIME.block_on(write_vortex_file(
-        [
-            ("a", (0..rows).collect::<PrimitiveArray>().into_array()),
-            (
-                "b",
-                (0..rows)
-                    .map(|i| (i * 37) % 1000)
-                    .collect::<PrimitiveArray>()
-                    .into_array(),
-            ),
-        ]
-        .into_iter(),
-    ));
-    let path = file.path().to_string_lossy();
-
-    let _scan_v2 = ScanV2Guard::acquire();
-    crate::set_scan_v2(false);
-    let v1 = query_i64_column(&path, query)?;
-    let scandal_query = query.replace('?', &format!("scandal_vortex('{path}')"));
-    let scandal = query_i64_column(&path, &scandal_query)?;
-
-    assert_eq!(scandal, v1);
+    let conn = database_connection();
+    let native = format!("(SELECT i AS a, (i * 37) % 1000 AS b FROM range({rows}) t(i))");
+    let actual = query_i64_on(
+        &conn,
+        &query.replace('?', &format!("scandal_vortex('{path}')")),
+    )?;
+    assert_eq!(actual, query_i64_on(&conn, &query.replace('?', &native))?);
     Ok(())
 }
 
@@ -697,7 +607,7 @@ fn isolated_native_io_test(name: &str, run: fn() -> Result<()>) -> Result<()> {
 #[test]
 fn test_scandal_vortex_uses_duckdb_filesystem_and_async_tasks() -> Result<()> {
     isolated_native_io_test(
-        "e2e_test::vortex_scan_test::test_scandal_vortex_uses_duckdb_filesystem_and_async_tasks",
+        "e2e_test::vortex_files::test_scandal_vortex_uses_duckdb_filesystem_and_async_tasks",
         check_native_io,
     )
 }
@@ -732,7 +642,7 @@ fn check_native_io() -> Result<()> {
 #[test]
 fn test_scandal_vortex_multi_file_native_io() -> Result<()> {
     isolated_native_io_test(
-        "e2e_test::vortex_scan_test::test_scandal_vortex_multi_file_native_io",
+        "e2e_test::vortex_files::test_scandal_vortex_multi_file_native_io",
         check_multi_file_native_io,
     )
 }
@@ -801,9 +711,9 @@ fn check_multi_file_native_io() -> Result<()> {
     let filtered_sum = run_single_i64(&format!(
         "SELECT sum(id)::BIGINT FROM scandal_vortex([{list_sql}]) WHERE grp < 5 AND id >= 25000"
     ))?;
-    let expected_sum = run_single_i64(&format!(
-        "SELECT sum(id)::BIGINT FROM read_vortex([{list_sql}]) WHERE grp < 5 AND id >= 25000"
-    ))?;
+    let expected_sum: i64 = (25000..rows_per_file * file_count)
+        .filter(|i| (i % rows_per_file + (i / rows_per_file) * 7) % 100 < 5)
+        .sum();
     assert_eq!(filtered_sum, expected_sum);
 
     // 3. Empty result (filter prunes every row across all files)
@@ -855,11 +765,9 @@ fn test_scandal_vortex_filtered_single_file_parallel_threads() -> Result<()> {
     ));
     let path = file.path().to_string_lossy();
 
-    let _guard = ScanV2Guard::acquire();
-    crate::set_scan_v2(false);
-
-    let expected_sum = query_i64_column(&path, "SELECT sum(a)::BIGINT FROM ? WHERE b < 250")?;
-    let expected_agg = query_i64_column(&path, "SELECT max(a)::BIGINT FROM ? WHERE b < 250")?;
+    let selected = (0..rows).filter(|i| (i * 19) % 1000 < 250);
+    let expected_sum = [selected.clone().sum::<i64>()];
+    let expected_agg = [selected.max().unwrap()];
 
     let run_with_threads = |threads: usize, sql: &str| -> Result<Vec<i64>> {
         let conn = database_connection();
@@ -881,33 +789,6 @@ fn test_scandal_vortex_filtered_single_file_parallel_threads() -> Result<()> {
     assert_eq!(sum_4, expected_sum);
     assert_eq!(agg_4, expected_agg);
     Ok(())
-}
-
-struct ScanModeReset(crate::ScanEngineMode);
-
-impl Drop for ScanModeReset {
-    fn drop(&mut self) {
-        crate::set_scan_mode(self.0);
-    }
-}
-
-fn explain_in_mode(mode: crate::ScanEngineMode, sql: &str) -> Result<String> {
-    crate::set_scan_mode(mode);
-    explain_plan(&database_connection(), sql)
-}
-
-fn explain_plan(conn: &Connection, sql: &str) -> Result<String> {
-    let result = conn.query(&format!("EXPLAIN {sql}"))?;
-    let mut out = String::new();
-    for mut chunk in result {
-        let len = chunk.len().as_();
-        let vec = chunk.get_vector_mut(1);
-        let slice = unsafe { vec.as_slice_mut::<duckdb_string_t>(len) };
-        for s in slice {
-            out.push_str(&String::from_duckdb_value(s));
-        }
-    }
-    Ok(out)
 }
 
 fn nullable_list_file() -> Result<NamedTempFile> {
@@ -956,37 +837,10 @@ fn test_scandal_vortex_list_lengths() -> Result<()> {
 }
 
 #[test]
-fn test_scandal_vortex_unnest_matches_v1() -> Result<()> {
+fn test_scandal_vortex_unnest_nullable_lists() -> Result<()> {
     let temp_file = nullable_list_file()?;
     let path_str = temp_file.path().to_string_lossy().to_string();
 
-    let _v2_guard = ScanV2Guard::acquire();
-    crate::set_scan_v2(false);
-    let _mode_reset = ScanModeReset(crate::scan_mode());
-
-    let sql = format!(
-        "SELECT id, u FROM (SELECT id, UNNEST(items) AS u FROM '{path_str}') ORDER BY id, u NULLS FIRST"
-    );
-    let run_query = |mode: crate::ScanEngineMode| -> Result<Vec<(i64, Option<i64>)>> {
-        crate::set_scan_mode(mode);
-        let conn = database_connection();
-        let result = conn.query(&sql)?;
-        let mut rows = Vec::new();
-        for chunk in result {
-            let len = chunk.len().as_();
-            let id_vec = chunk.get_vector(0);
-            let u_vec = chunk.get_vector(1);
-            let ids = id_vec.as_slice_with_len::<i64>(len);
-            let us = u_vec.as_slice_with_len::<i64>(len);
-            for i in 0..len {
-                let u_val = (!u_vec.row_is_null(i as u64)).then_some(us[i]);
-                rows.push((ids[i], u_val));
-            }
-        }
-        Ok(rows)
-    };
-
-    let v1_rows = run_query(crate::ScanEngineMode::V1)?;
     let scandal_sql = format!(
         "SELECT id, UNNEST(items) AS elem FROM scandal_vortex('{path_str}') ORDER BY id, elem NULLS FIRST"
     );
@@ -1011,18 +865,7 @@ fn test_scandal_vortex_unnest_matches_v1() -> Result<()> {
         out
     };
 
-    let explain_v1 = explain_in_mode(crate::ScanEngineMode::V1, &sql)?;
-    let explain_v2 = explain_in_mode(crate::ScanEngineMode::V2, &sql)?;
-    let explain_scandal = explain_in_mode(crate::ScanEngineMode::V1, &scandal_sql)?;
-
-    assert!(
-        explain_v1.contains("╭─ Unnest"),
-        "read_vortex V1 should keep DuckDB Unnest operator: {explain_v1}"
-    );
-    assert!(
-        explain_v2.contains("╭─ Unnest"),
-        "read_vortex V2 should keep DuckDB Unnest operator: {explain_v2}"
-    );
+    let explain_scandal = explain_plan(&database_connection(), &scandal_sql)?;
     assert!(
         !explain_scandal.contains("╭─ Unnest"),
         "scandal_vortex should eliminate DuckDB Unnest operator: {explain_scandal}"
@@ -1039,26 +882,12 @@ fn test_scandal_vortex_unnest_matches_v1() -> Result<()> {
         (30, Some(3)),
         (30, Some(5)),
     ];
-    assert_eq!(v1_rows, expected);
     assert_eq!(scandal_rows, expected);
 
     // COUNT(*) over UNNEST must count unnested elements (5), never parent file rows (4).
-    let run_count = |source: &str| -> Result<i64> {
-        let count_sql =
-            format!("SELECT count(*)::BIGINT FROM (SELECT UNNEST(items) FROM {source})");
-        let conn = database_connection();
-        let result = conn.query(&count_sql)?;
-        let mut out = Vec::new();
-        for chunk in result {
-            let vec = chunk.get_vector(0);
-            out.extend_from_slice(vec.as_slice_with_len::<i64>(chunk.len().as_()));
-        }
-        assert_eq!(out.len(), 1);
-        Ok(out[0])
-    };
-    crate::set_scan_mode(crate::ScanEngineMode::V1);
-    assert_eq!(run_count(&format!("'{path_str}'"))?, 5);
-    assert_eq!(run_count(&format!("scandal_vortex('{path_str}')"))?, 5);
+    let count =
+        format!("SELECT count(*) FROM (SELECT UNNEST(items) FROM scandal_vortex('{path_str}'))");
+    assert_eq!(query_count(&database_connection(), &count)?, 5);
 
     // Single-parent-row 5-element list + LIMIT regression check: `cardinality()` must never report
     // `Cardinality::Exact(1)` (`max_cardinality = 1`) on an unnest scan.
@@ -1071,30 +900,13 @@ fn test_scandal_vortex_unnest_matches_v1() -> Result<()> {
     )?;
     let one_row_file = RUNTIME.block_on(write_single_column_vortex_file("items", one_row_items));
     let one_row_path = one_row_file.path().to_string_lossy().to_string();
-    let run_one_row = |use_scandal: bool, limit: Option<usize>| -> Result<Vec<i64>> {
-        crate::set_scan_mode(crate::ScanEngineMode::V1);
-        let conn = database_connection();
-        let lim = limit.map_or_else(String::new, |n| format!(" LIMIT {n}"));
-        let source = if use_scandal {
-            format!("scandal_vortex('{one_row_path}')")
-        } else {
-            format!("'{one_row_path}'")
-        };
-        let q = format!("SELECT u FROM (SELECT UNNEST(items) AS u FROM {source} ORDER BY u){lim}");
-        let result = conn.query(&q)?;
-        let mut vals = Vec::new();
-        for chunk in result {
-            let len = chunk.len().as_();
-            vals.extend_from_slice(chunk.get_vector(0).as_slice_with_len::<i64>(len));
-        }
-        Ok(vals)
-    };
-    assert_eq!(run_one_row(false, None)?, vec![10, 20, 30, 40, 50]);
-    assert_eq!(run_one_row(true, None)?, vec![10, 20, 30, 40, 50]);
-    assert_eq!(run_one_row(false, Some(3))?, vec![10, 20, 30]);
-    assert_eq!(run_one_row(true, Some(3))?, vec![10, 20, 30]);
-    assert_eq!(run_one_row(false, Some(1))?, vec![10]);
-    assert_eq!(run_one_row(true, Some(1))?, vec![10]);
+    let conn = database_connection();
+    for n in [5, 3, 1] {
+        let q = format!(
+            "SELECT u FROM (SELECT UNNEST(items) AS u FROM scandal_vortex('{one_row_path}') ORDER BY u) LIMIT {n}"
+        );
+        assert_eq!(query_i64_on(&conn, &q)?, [10, 20, 30, 40, 50][..n]);
+    }
     Ok(())
 }
 
@@ -1143,13 +955,8 @@ fn test_scandal_vortex_unnest_struct_subfields_and_filters() -> Result<()> {
     ));
     let path_str = temp_file.path().to_string_lossy().to_string();
 
-    let _v2_guard = ScanV2Guard::acquire();
-    crate::set_scan_v2(false);
-    let _mode_reset = ScanModeReset(crate::scan_mode());
-
-    let run_pairs = |mode: crate::ScanEngineMode, sql: &str| -> Result<Vec<(i64, i64)>> {
-        crate::set_scan_mode(mode);
-        let conn = database_connection();
+    let conn = database_connection();
+    let run_pairs = |sql: &str| -> Result<Vec<(i64, i64)>> {
         let result = conn.query(sql)?;
         let mut rows = Vec::new();
         for chunk in result {
@@ -1163,20 +970,8 @@ fn test_scandal_vortex_unnest_struct_subfields_and_filters() -> Result<()> {
         Ok(rows)
     };
 
-    let run_col = |mode: crate::ScanEngineMode, sql: &str| -> Result<Vec<i64>> {
-        crate::set_scan_mode(mode);
-        let conn = database_connection();
-        let result = conn.query(sql)?;
-        let mut out = Vec::new();
-        for chunk in result {
-            let len = chunk.len().as_();
-            out.extend_from_slice(chunk.get_vector(0).as_slice_with_len::<i64>(len));
-        }
-        Ok(out)
-    };
-
+    let run_col = |sql: &str| query_i64_on(&conn, sql);
     let scandal_src = format!("scandal_vortex('{path_str}')");
-    let v1_src = format!("'{path_str}'");
 
     // 1. Struct subfield pruning + filter-only parent column (`projection_ids` non-empty, like tpch-nested Q1/Q6).
     let subfield_sql = |src: &str| {
@@ -1188,16 +983,8 @@ fn test_scandal_vortex_unnest_struct_subfields_and_filters() -> Result<()> {
         )
     };
     let expected_subfields = vec![(100, 30), (100, 60), (300, 9), (300, 40), (300, 80)];
-    assert_eq!(
-        run_pairs(crate::ScanEngineMode::V1, &subfield_sql(&v1_src))?,
-        expected_subfields
-    );
-    assert_eq!(
-        run_pairs(crate::ScanEngineMode::V1, &subfield_sql(&scandal_src))?,
-        expected_subfields
-    );
-    let explain_subfields =
-        explain_in_mode(crate::ScanEngineMode::V1, &subfield_sql(&scandal_src))?;
+    assert_eq!(run_pairs(&subfield_sql(&scandal_src))?, expected_subfields);
+    let explain_subfields = explain_plan(&conn, &subfield_sql(&scandal_src))?;
     assert!(
         !explain_subfields.contains("╭─ Unnest") && explain_subfields.contains("Unnest: items"),
         "expected pushed struct unnest in scandal_vortex EXPLAIN: {explain_subfields}"
@@ -1213,15 +1000,8 @@ fn test_scandal_vortex_unnest_struct_subfields_and_filters() -> Result<()> {
         )
     };
     let expected_elem = vec![6, 40, 60, 140];
-    assert_eq!(
-        run_col(crate::ScanEngineMode::V1, &elem_filter_sql(&v1_src))?,
-        expected_elem
-    );
-    assert_eq!(
-        run_col(crate::ScanEngineMode::V1, &elem_filter_sql(&scandal_src))?,
-        expected_elem
-    );
-    let explain_elem = explain_in_mode(crate::ScanEngineMode::V1, &elem_filter_sql(&scandal_src))?;
+    assert_eq!(run_col(&elem_filter_sql(&scandal_src))?, expected_elem);
+    let explain_elem = explain_plan(&conn, &elem_filter_sql(&scandal_src))?;
     assert!(
         !explain_elem.contains("╭─ Unnest")
             && !explain_elem.contains("╭─ Filter")
@@ -1239,15 +1019,8 @@ fn test_scandal_vortex_unnest_struct_subfields_and_filters() -> Result<()> {
         )
     };
     let expected_post = vec![(100, 10), (100, 30), (300, 20)];
-    assert_eq!(
-        run_pairs(crate::ScanEngineMode::V1, &post_filter_sql(&v1_src))?,
-        expected_post
-    );
-    assert_eq!(
-        run_pairs(crate::ScanEngineMode::V1, &post_filter_sql(&scandal_src))?,
-        expected_post
-    );
-    let explain_post = explain_in_mode(crate::ScanEngineMode::V1, &post_filter_sql(&scandal_src))?;
+    assert_eq!(run_pairs(&post_filter_sql(&scandal_src))?, expected_post);
+    let explain_post = explain_plan(&conn, &post_filter_sql(&scandal_src))?;
     assert!(
         !explain_post.contains("╭─ Unnest") && explain_post.contains("Unnest Post Filters"),
         "expected mixed parent+element filter in Unnest Post Filters: {explain_post}"
@@ -1257,14 +1030,7 @@ fn test_scandal_vortex_unnest_struct_subfields_and_filters() -> Result<()> {
     let struct_count_sql = |src: &str| {
         format!("SELECT count(*)::BIGINT FROM {src}, UNNEST(items) AS t(u) WHERE ship_year <= 1996")
     };
-    assert_eq!(
-        run_col(crate::ScanEngineMode::V1, &struct_count_sql(&v1_src))?,
-        vec![5]
-    );
-    assert_eq!(
-        run_col(crate::ScanEngineMode::V1, &struct_count_sql(&scandal_src))?,
-        vec![5]
-    );
+    assert_eq!(run_col(&struct_count_sql(&scandal_src))?, vec![5]);
 
     Ok(())
 }

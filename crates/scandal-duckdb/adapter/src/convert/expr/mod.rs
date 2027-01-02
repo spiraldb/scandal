@@ -69,14 +69,14 @@ pub(crate) enum ConvertCtx<'a> {
     References(&'a [Expression]),
     Output(&'a [DuckdbField]),
     Scan(&'a [DuckdbField]),
-    Measure(&'a [DuckdbField], bool),
+    Measure(&'a [DuckdbField]),
 }
 
 impl<'a> ConvertCtx<'a> {
     fn fields(self) -> Option<&'a [DuckdbField]> {
         match self {
             Self::Stored(_) | Self::References(_) => None,
-            Self::Output(fields) | Self::Scan(fields) | Self::Measure(fields, _) => Some(fields),
+            Self::Output(fields) | Self::Scan(fields) | Self::Measure(fields) => Some(fields),
         }
     }
 
@@ -101,9 +101,8 @@ pub fn try_from_bound_expression(
 pub(crate) fn grouped(
     value: &ExpressionRef,
     fields: &[DuckdbField],
-    scan: bool,
 ) -> VortexResult<Option<Expression>> {
-    term(value, ConvertCtx::Measure(fields, scan))
+    term(value, ConvertCtx::Measure(fields))
 }
 
 pub(super) fn try_from_bound_expression_with_col_sub(
@@ -171,7 +170,7 @@ fn not_distinct_from(dtype: &DType, left: Expression, right: Expression) -> Expr
 // into independently prunable terms.
 fn term(value: &ExpressionRef, ctx: ConvertCtx<'_>) -> VortexResult<Option<Expression>> {
     let native = try_from_expression_inner(value, ctx);
-    if let ConvertCtx::Scan(fields) | ConvertCtx::Measure(fields, true) = ctx
+    if let ConvertCtx::Scan(fields) | ConvertCtx::Measure(fields) = ctx
         && !matches!(native, Ok(Some(_)))
         && let Some(expr) = super::opaque::bind(value, fields)
     {
@@ -184,7 +183,7 @@ fn try_from_expression_inner(
     value: &ExpressionRef,
     ctx: ConvertCtx<'_>,
 ) -> VortexResult<Option<Expression>> {
-    if matches!(ctx, ConvertCtx::Measure(_, _))
+    if matches!(ctx, ConvertCtx::Measure(_))
         && let Some([condition, yes, no]) = value.single_case()
     {
         let (Some(test), Some(a), Some(b)) = (
@@ -247,7 +246,7 @@ fn try_from_expression_inner(
             // Group keys and measures are computed only after the filters.
             // A checked cast there (including DuckDB's key compression)
             // cannot run ahead of a guard. Filters must be infallible.
-            if (cast_inner.can_throw && !matches!(ctx, ConvertCtx::Measure(_, _)))
+            if (cast_inner.can_throw && !matches!(ctx, ConvertCtx::Measure(_)))
                 || !integer_cast(&cast_inner, target)
             {
                 return Ok(None);

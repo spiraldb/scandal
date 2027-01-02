@@ -1,3 +1,4 @@
+use super::fixture;
 use super::{ArrayRef, ArrowWriter, Database, File, Path, RecordBatch, rows, tempdir};
 use arrow_array::{Int32Array, StructArray};
 use arrow_schema::{DataType, Field};
@@ -27,7 +28,13 @@ fn residuals(#[case] sql: &str) -> Result<(), Box<dyn std::error::Error>> {
         (0, "BIGINT")
     };
     for format in ["parquet", "vortex"] {
-        conn.query(&format!("COPY (SELECT x::BIGINT x,y::{y_type} y,1::TINYINT z,b FROM (VALUES ({start},0,'ok'),(1000,1,'no')) t(x,y,b)) TO '{path}/t.{format}' (FORMAT {format})"))?;
+        fixture(
+            &conn,
+            &format!(
+                "SELECT x::BIGINT x,y::{y_type} y,1::TINYINT z,b FROM (VALUES ({start},0,'ok'),(1000,1,'no')) t(x,y,b)"
+            ),
+            &format!("{path}/t.{format}"),
+        )?;
     }
     let query = |scan: &str, format: &str| {
         rows(
@@ -44,7 +51,7 @@ fn residuals(#[case] sql: &str) -> Result<(), Box<dyn std::error::Error>> {
             "{sql}: {native:?}"
         );
     }
-    for (scan, format) in [("scandal_parquet", "parquet"), ("read_vortex", "vortex")] {
+    for (scan, format) in [("scandal_parquet", "parquet"), ("scandal_vortex", "vortex")] {
         match (&native, query(scan, format)) {
             (Err(reference), Err(error)) => {
                 assert!(reference.to_string().contains("Conversion Error"));

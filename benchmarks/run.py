@@ -178,9 +178,11 @@ def sample(a, work, endpoint, q, sql, reader):
         else:
             suite = fmt if q.startswith("C") else a.suite + {"parquet": "", "lance": "l", "vortex": "v"}[fmt]
             number = q[1:]
-        binary = "vortex_native_suites" if reader in ("v1", "v2") else "duckdb_native_suites"
+        binary = "duckdb_native_suites"
+        if reader in ("v1", "v2"):
+            binary = "vortex_native_suites"
+            env["VORTEX_SCAN_V2"] = str(int(reader == "v2"))
         env.update(MODES="scandal" if reader == "scandal" else "read", TABLES=",".join(inputs),
-                   VORTEX_SCAN_V2=str(int(reader == "v2")),
                    VORTEX_BENCH_DIR=str(HERE if q.startswith("C") else work))
         cmd = [a.bin / binary, suite, workers, "0", stem, number]
     else:

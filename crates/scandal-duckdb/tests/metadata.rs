@@ -6,14 +6,14 @@
     )
 )]
 //! Process-wide read and partial counters need a dedicated test binary.
+mod common;
+use common::fixture;
 use std::fs::File;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, SystemTime};
 
 use scandal_duckdb::{Database, ExtractedValue};
-use scandal_duckdb_adapter::extension::native_io::{
-    AFTER_PLAN_HIT, BEFORE_SCAN, NATIVE_IO_STATS as IO,
-};
+use scandal_duckdb_adapter::{AFTER_PLAN_HIT, BEFORE_SCAN, NATIVE_IO_STATS as IO};
 use tempfile::tempdir;
 use vortex_error::VortexResult;
 
@@ -29,9 +29,11 @@ fn one_plan_per_revision_and_one_scalar_per_file() -> VortexResult<()> {
         let file = dir.path().join(format!("snapshot.{format}"));
         let path = file.display();
         for n in [200_000, 199_999] {
-            conn.query(&format!(
-                "COPY (SELECT i AS x FROM range({n}) t(i)) TO '{path}' (FORMAT {format})"
-            ))?;
+            fixture(
+                &conn,
+                &format!("SELECT i AS x FROM range({n}) t(i)"),
+                &path.to_string(),
+            )?;
             File::options()
                 .write(true)
                 .open(&file)?
@@ -176,10 +178,11 @@ fn later_files_share_their_own_versioned_footers() -> VortexResult<()> {
                     continue;
                 }
                 let n = i + 1 + pass / 2;
-                conn.query(&format!(
-                    "COPY (SELECT i FROM range({n}) t(i)) TO '{}' (FORMAT {format})",
-                    file.display()
-                ))?;
+                fixture(
+                    &conn,
+                    &format!("SELECT i FROM range({n}) t(i)"),
+                    &format!("{}", file.display()),
+                )?;
                 File::options()
                     .write(true)
                     .open(file)?

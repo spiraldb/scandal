@@ -8,7 +8,6 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "scan_state.hpp"
-#include "table_function.hpp"
 
 using enum LogicalOperatorType;
 
@@ -40,7 +39,7 @@ LogicalGet *GetChildGet(const LogicalAggregate &agg) {
         return nullptr;
     }
     LogicalGet &get = op->Cast<LogicalGet>();
-    if (!is_scandal_scan(get.function) || !get.bind_data || get.dynamic_filters ||
+    if (!is_table_scan(get.function) || !get.bind_data || get.dynamic_filters ||
         has_ordinality(get)) {
         return nullptr;
     }
@@ -82,7 +81,7 @@ bool IsUngrouped(const LogicalAggregate &agg) {
 
 } // namespace
 
-LogicalOperatorPtr TryReplaceAggregate(ClientContext &context, LogicalOperatorPtr op) {
+LogicalOperatorPtr TryReplaceAggregate(LogicalOperatorPtr op) {
     LogicalAggregate &agg = op->Cast<LogicalAggregate>();
     if (!IsUngrouped(agg)) {
         return op;
@@ -130,7 +129,7 @@ LogicalOperatorPtr TryReplaceAggregate(ClientContext &context, LogicalOperatorPt
         input.emplace_back(*index, *expr);
     }
 
-    if (!aggregate_pushdown(context, {*get, input})) {
+    if (!aggregate_pushdown({*get, input})) {
         return op;
     }
     // The scan now evaluates the table filters.

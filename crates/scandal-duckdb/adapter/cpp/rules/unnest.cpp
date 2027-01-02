@@ -2,8 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 #include "rules/unnest.hpp"
 #include "rules/binding_remap.hpp"
-#include "multi_file_reader.hpp"
-#include "table_function.hpp"
+#include "scan_state.hpp"
 
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -20,10 +19,9 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_unnest.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
-#include "scan_state.hpp"
 #include "duckdb/function/scalar/struct_utils.hpp"
 
-extern "C" bool duckdb_vx_scan_rows(const void *bind);
+#include "adapter.h"
 
 #include <algorithm>
 
@@ -318,15 +316,14 @@ void CollectPositionalBindings(LogicalOperator &op, vector<ColumnBinding> &expos
     }
 }
 
-LogicalOperatorPtr RewriteUnnest(ClientContext &context,
-                                 LogicalOperatorPtr op,
+LogicalOperatorPtr RewriteUnnest(LogicalOperatorPtr op,
                                  const BindingUseCounter &use_counts,
                                  const vector<ColumnBinding> &exposed_bindings,
                                  vector<RewrittenUnnest> &rewritten) {
     for (idx_t c = 0; c < op->children.size(); ++c) {
         const auto old_cb = op->children[c]->GetColumnBindings();
         op->children[c] =
-            RewriteUnnest(context, std::move(op->children[c]), use_counts, exposed_bindings, rewritten);
+            RewriteUnnest(std::move(op->children[c]), use_counts, exposed_bindings, rewritten);
         if (!rewritten.empty()) {
             ColumnBindingRemapper remapper(rewritten);
             remapper.ApplyToOperatorExpressions(*op);
@@ -440,7 +437,6 @@ LogicalOperatorPtr RewriteUnnest(ClientContext &context,
             rewritten.push_back(RewrittenUnnest {unnest.unnest_index, i, output.table_index,
                                                  output.column_index, col.storage, col.element, &get});
         }
-        (void)context;
         return std::move(unnest.children[0]);
     }
 
@@ -457,7 +453,7 @@ LogicalOperatorPtr RewriteUnnest(ClientContext &context,
         const bool is_rewritten_get = std::any_of(
             rewritten.begin(), rewritten.end(), [&](const RewrittenUnnest &r) { return r.get_ptr == &get; });
         if (!is_rewritten_get) {
-            if (is_scandal_scan(get.function)) {
+            if (is_table_scan(get.function)) {
                 SeparateGuards(op->Cast<LogicalFilter>());
             }
             return op;
@@ -514,14 +510,14 @@ LogicalOperatorPtr RewriteUnnest(ClientContext &context,
 
 } // namespace
 
-LogicalOperatorPtr TryPushdownUnnest(ClientContext &context, LogicalOperatorPtr plan) {
+LogicalOperatorPtr TryPushdownUnnest(LogicalOperatorPtr plan) {
     BindingUseCounter use_counts;
     use_counts.VisitOperator(*plan);
     vector<ColumnBinding> exposed_bindings = UnwrapStatementRoot(*plan).GetColumnBindings();
     CollectPositionalBindings(*plan, exposed_bindings);
 
     vector<RewrittenUnnest> rewritten;
-    plan = RewriteUnnest(context, std::move(plan), use_counts, exposed_bindings, rewritten);
+    plan = RewriteUnnest(std::move(plan), use_counts, exposed_bindings, rewritten);
     if (rewritten.empty()) {
         return plan;
     }

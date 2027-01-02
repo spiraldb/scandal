@@ -12,7 +12,6 @@ include = [
     "cpp/**/*",
     "cbindgen.toml",
     "build/*.rs",
-    "flatbuffers/**/*.fbs",
     "README.md",
 ]
 edition = "2024"
@@ -53,7 +52,6 @@ loom = { version = "0.7.3", optional = true }
 
 [features]
 loom = ["dep:loom"]
-_extension = []
 _test-harness = []
 static-extensions = []
 

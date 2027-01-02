@@ -33,7 +33,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 ```
 
-Pass a glob such as `'orders/*.parquet'` or a `VARCHAR[]` path list to scan multiple files.
+Use `scandal_vortex('events.vortex')` for Vortex files. Pass a glob such as `'orders/*.parquet'` or a `VARCHAR[]` path list to scan multiple files.
 
 ## Reading the plan
 
@@ -215,7 +215,7 @@ The connection metadata store caches parsed footers, page indexes, and dictionar
 
 Omitting a table snapshot selector reads the current or latest snapshot, as does `ref = 'main'` on an Iceberg table with a current snapshot. Table functions reject globs, path lists, and multi-file options.
 
-`scandal_duckdb` rejects `.duckdb` files with non-empty `.wal`, `.wal.checkpoint`, or `.wal.recovery` sidecars. Run `CHECKPOINT` before scanning them. To register custom formats in Rust, depend on `scandal-duckdb-adapter` and call [`DatabaseRef::register_formats`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/registration.rs) ([Add a file format](../extend/file-format.md), [Add a table format](../extend/table-format.md)).
+`scandal_duckdb` rejects `.duckdb` files with non-empty `.wal`, `.wal.checkpoint`, or `.wal.recovery` sidecars. Run `CHECKPOINT` before scanning them. To register custom formats in Rust, depend on `scandal-duckdb-adapter` and call [`DatabaseRef::register_formats`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/registration.rs) ([Add a file format](../extend/file-format.md), [Add a table format](../extend/table-format.md)). The adapter installs the optimizer rules and merge aggregates once per database, including for custom formats.
 
 File readers accept these multi-file options:
 

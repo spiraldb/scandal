@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "rules/binding_remap.hpp"
-#include "table_function.hpp"
+#include "scan_state.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"

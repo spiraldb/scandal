@@ -23,7 +23,7 @@
 #include <algorithm>
 #include <exception>
 
-/// A spatial function Vortex shadows so that its filters can push into Vortex scans.
+/// A spatial function whose filters can reach ScanDAL through a view.
 struct SpatialOverride {
     const char *name;
     idx_t arity;

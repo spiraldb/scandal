@@ -2,7 +2,7 @@
 //! GROUP BY constant + column (CB-Q34 pattern), Top-K ordering,
 //! zone proofs, ILIKE and checked integer arithmetic.
 
-use super::{Database, VortexResult, assert_same, rows, tempdir};
+use super::{Database, VortexResult, assert_same, fixture, rows, tempdir};
 
 #[test]
 fn float_arithmetic_pushed_and_ilike_and_checked_int_arithmetic_stay_exact() -> VortexResult<()> {
@@ -26,9 +26,11 @@ fn float_arithmetic_pushed_and_ilike_and_checked_int_arithmetic_stay_exact() -> 
     )?;
     let path = dir.path().display();
     for format in ["parquet", "vortex"] {
-        conn.query(&format!(
-            "COPY native TO '{path}/data.{format}' (FORMAT {format})"
-        ))?;
+        fixture(
+            &conn,
+            "SELECT * FROM native",
+            &format!("{path}/data.{format}"),
+        )?;
         let source = format!("scandal_{format}('{path}/data.{format}')");
 
         // Infallible float arithmetic pushes cleanly.
@@ -97,9 +99,11 @@ fn grouped_wide_sum_and_group_by_const_parity() -> VortexResult<()> {
     )?;
     let path = dir.path().display();
     for format in ["parquet", "vortex"] {
-        conn.query(&format!(
-            "COPY native TO '{path}/grouped.{format}' (FORMAT {format})"
-        ))?;
+        fixture(
+            &conn,
+            "SELECT * FROM native",
+            &format!("{path}/grouped.{format}"),
+        )?;
         let source = format!("scandal_{format}('{path}/grouped.{format}')");
 
         // The scan emits wide BIGINT sums, including a group
@@ -158,10 +162,11 @@ fn topk_zone_order_hint_and_null_order_parity() -> VortexResult<()> {
     let path = dir.path().display();
     for format in ["parquet", "vortex"] {
         for n in 0..3 {
-            conn.query(&format!(
-                "COPY (SELECT * FROM native WHERE id // 10000 = {n}) \
-                 TO '{path}/tk_{n}.{format}' (FORMAT {format})"
-            ))?;
+            fixture(
+                &conn,
+                &format!("SELECT * FROM native WHERE id // 10000 = {n}"),
+                &format!("{path}/tk_{n}.{format}"),
+            )?;
         }
         let source = format!("scandal_{format}('{path}/tk_*.{format}')");
 
@@ -299,9 +304,11 @@ fn all_null_files_are_excluded_from_the_footer() -> VortexResult<()> {
     let path = dir.path().display();
     for format in ["parquet", "vortex"] {
         for i in 0..2 {
-            conn.query(&format!(
-                "COPY (SELECT * FROM native WHERE id % 2 = {i}) TO '{path}/{i}.{format}' (FORMAT {format})"
-            ))?;
+            fixture(
+                &conn,
+                &format!("SELECT * FROM native WHERE id % 2 = {i}"),
+                &format!("{path}/{i}.{format}"),
+            )?;
         }
         let source = format!("scandal_{format}('{path}/*.{format}')");
         for filter in [

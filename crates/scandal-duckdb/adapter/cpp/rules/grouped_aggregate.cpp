@@ -21,7 +21,6 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/storage/statistics/node_statistics.hpp"
 #include "scan_state.hpp"
-#include "table_function.hpp"
 
 using enum LogicalOperatorType;
 

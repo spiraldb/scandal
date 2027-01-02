@@ -9,7 +9,7 @@
 use std::sync::atomic::Ordering::Relaxed;
 
 use scandal_duckdb::{Database, ExtractedValue};
-use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS as IO;
+use scandal_duckdb_adapter::NATIVE_IO_STATS as IO;
 use tempfile::tempdir;
 use vortex_error::VortexResult;
 

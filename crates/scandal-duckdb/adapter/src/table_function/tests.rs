@@ -67,22 +67,18 @@ fn pushed_sum_requires_the_original_physical_schema() -> VortexResult<()> {
 }
 
 #[test]
-fn test_bind_state_clone_preserves_filters_and_mode() -> VortexResult<()> {
+fn test_bind_state_and_replay_preserve_filters() -> VortexResult<()> {
     let mut state = BindState::empty();
     state.filters.required = vec![gt(col("a"), lit(10i32))];
     state.filters.advisory = vec![gt(col("a"), lit(20i32))];
-    state.extension_mode = Some(4);
 
     let cloned = state.clone();
     assert_eq!(cloned.filters.required, state.filters.required);
     assert_eq!(cloned.filters.advisory, state.filters.advisory);
-    assert_eq!(cloned.extension_mode, Some(4));
 
     let bytes = serialize(&state)?;
     let mut decoded = BindState::empty();
-    decoded.extension_mode = None;
     deserialize(&mut decoded, &bytes, &[])?;
-    assert_eq!(decoded.extension_mode, Some(4));
     assert_eq!(decoded.filters.required, state.filters.required);
     assert_eq!(decoded.filters.advisory, state.filters.advisory);
     Ok(())
@@ -96,7 +92,7 @@ fn join_search_reuses_long_membership_until_filters_change() -> VortexResult<()>
         StructFields::from_iter([("a", ty.clone())]),
         Nullability::NonNullable,
     );
-    state.first_cardinality = Cardinality::Exact(200_000);
+    state.input_cardinality = Cardinality::Exact(200_000);
     let facts = |_| {
         ColumnFacts::from_zones(
             &ty,
@@ -109,16 +105,15 @@ fn join_search_reuses_long_membership_until_filters_change() -> VortexResult<()>
         (0..100_000).map(|i| i * 2).collect(),
         CompareMode::new(FloatOrder::Canonical),
     )?);
-    assert_eq!(cardinality(&state, 1, facts).rows(), 100_000);
+    assert_eq!(cardinality(&state, facts).rows(), 100_000);
     assert_eq!(
-        cardinality(&state.clone(), 1, |_| unreachable!()).rows(),
+        cardinality(&state.clone(), |_| unreachable!()).rows(),
         100_000
     );
-    assert_eq!(cardinality(&state, 2, facts).rows(), 200_000);
     state.required_mut().push(gt(col("a"), lit(99_998i32)));
-    assert_eq!(cardinality(&state, 1, facts).rows(), 50_000);
+    assert_eq!(cardinality(&state, facts).rows(), 50_000);
     state.required_mut().push(gt(col("a"), lit(199_990i32)));
-    assert_eq!(cardinality(&state, 1, facts).rows(), 4);
+    assert_eq!(cardinality(&state, facts).rows(), 4);
     Ok(())
 }
 
@@ -131,7 +126,7 @@ fn replay_replaces_only_the_cloned_scans_null_proof() -> VortexResult<()> {
     );
     let rejects = |state: &BindState| {
         state
-            .estimate(Cardinality::Estimate(10), |_| ColumnFacts::default())
+            .estimate(|_| ColumnFacts::default())
             .rejects_null(scandal::plan::FieldOrdinal(0))
     };
     let filter = gt(col("k"), lit(0i32));

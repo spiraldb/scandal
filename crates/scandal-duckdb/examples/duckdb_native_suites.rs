@@ -5,7 +5,7 @@
 )]
 //! Linux whole-query comparison. Set VORTEX_BENCH_DIR to vortex-bench for SQL.
 //! duckdb_native_suites <parquet|vortex|duckdb|lance|tpch|tpchv|tpchl|tpcds|tpcdsv|tpcdsl> <threads> <reps> <data stem or TPCH directory> [query numbers...]
-//! Use "copy" as the format to make stem.vortex from stem.parquet.
+//! vortex_native_suites runs the Vortex read arm and accepts "copy" to convert a Parquet stem.
 
 #[path = "common/answer.rs"]
 mod answer;
@@ -21,9 +21,9 @@ use std::time::Instant;
 
 use answer::Answer;
 #[cfg(not(feature = "upstream"))]
-use scandal_duckdb::{ConnectionRef, Database, ExtractedValue as Cell, ScanEngineMode};
+use scandal_duckdb::{ConnectionRef, Database, ExtractedValue as Cell};
 #[cfg(not(feature = "upstream"))]
-use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS as IO;
+use scandal_duckdb_adapter::NATIVE_IO_STATS as IO;
 #[cfg(feature = "upstream")]
 use vortex_duckdb::duckdb::{ConnectionRef, Database, ExtractedValue as Cell};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
@@ -235,8 +235,6 @@ fn main() -> VortexResult<()> {
     let reps: usize = reps
         .parse()
         .map_err(|e| vortex_error::vortex_err!("invalid repetition count: {e}"))?;
-    #[cfg(not(feature = "upstream"))]
-    scandal_duckdb::set_scan_mode(ScanEngineMode::V1);
     let tpcds = matches!(suite.as_str(), "tpcds" | "tpcdsv" | "tpcdsl");
     let tpch = matches!(suite.as_str(), "tpch" | "tpchv" | "tpchl");
     let format = match suite.as_str() {
@@ -245,11 +243,23 @@ fn main() -> VortexResult<()> {
         "tpchl" | "tpcdsl" => "lance",
         other => other,
     };
+    if !cfg!(feature = "upstream") && suite == "copy" {
+        vortex_bail!("use vortex_native_suites copy to convert Parquet to Vortex")
+    }
     let mut connections = Vec::new();
     let emit = std::env::var_os("COMPARE_EMIT").is_some();
     let phase = std::env::var("SCANDAL_PAIRS").ok();
+    if phase.is_some() && (format == "vortex" || cfg!(feature = "upstream")) {
+        vortex_bail!("use benchmarks/run.py to compare Vortex readers across processes")
+    }
     let modes = std::env::var("MODES").ok();
-    let engines: &[&str] = if phase.is_some() {
+    let engines: &[&str] = if cfg!(feature = "upstream") {
+        &["read"]
+    } else if format == "vortex" && emit {
+        &["off", "scandal"]
+    } else if format == "vortex" {
+        &["scandal"]
+    } else if phase.is_some() {
         &["native", "scandal"]
     } else if emit {
         &["read", "off", "scandal"]
@@ -272,10 +282,7 @@ fn main() -> VortexResult<()> {
         }
         let db = Database::open_in_memory()?;
         #[cfg(feature = "upstream")]
-        {
-            assert_eq!(engine, "read");
-            vortex_duckdb::initialize(&db)?;
-        }
+        vortex_duckdb::initialize(&db)?;
         #[cfg(not(feature = "upstream"))]
         scandal_duckdb::initialize(&db)?;
         let conn = db.connect()?;
@@ -294,6 +301,7 @@ fn main() -> VortexResult<()> {
         if engine == "off" {
             conn.query("SET scandal_aggregate_pushdown=false")?;
         }
+        #[cfg(feature = "upstream")]
         if suite == "copy" {
             conn.query(&format!(
                 "COPY (FROM '{path}.parquet') TO '{path}.vortex' (FORMAT vortex)"

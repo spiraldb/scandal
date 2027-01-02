@@ -5,12 +5,14 @@
 #include "duckdb.h"
 #include "vortex_duckdb.h"
 #include "table_filter.h"
+#include "spatial_overrides.h"
 #include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+duckdb_state duckdb_vx_optimizer_extension_register(duckdb_database ffi_db);
 typedef struct duckdb_bind_result_ *duckdb_bind_result;
 // Returns the connection-owned store, initializing it once.
 void *duckdb_vx_connection_store(duckdb_client_context context, duckdb_vx_data (*create)(void));
@@ -84,10 +86,8 @@ duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
                                            const char *name,
                                            const char *extension,
                                            duckdb_vx_data registration,
-                                           idx_t extra_args,
                                            const duckdb_vx_table_option *options,
-                                           size_t option_count,
-                                           bool replayable);
+                                           size_t option_count);
 
 typedef struct duckdb_vx_agg_input_ *duckdb_vx_agg_input;
 idx_t duckdb_vx_aggregate_len(duckdb_vx_agg_input ffi);

@@ -7,7 +7,7 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 
-extern "C" bool duckdb_vx_project(void *bind, const void *const *expressions, size_t count, size_t first);
+#include "adapter.h"
 
 namespace duckdb {
 
@@ -51,11 +51,11 @@ static void CollectInputs(unique_ptr<Expression> &expr, OutputSlots &slots, bool
 
 static bool PushOutputs(LogicalGet &get, const OutputSlots &slots) {
     vector<unique_ptr<Expression>> outputs;
-    vector<const void *> expressions;
+    vector<duckdb_vx_expr> expressions;
     for (auto slot : slots) {
         auto copy = (*slot)->Copy();
         if (!InlineProjectionRefs(copy, nullptr, get, true) || !BuiltinsOnly(*copy)) return false;
-        expressions.push_back(copy.get());
+        expressions.push_back(reinterpret_cast<duckdb_vx_expr>(copy.get()));
         outputs.push_back(std::move(copy));
     }
     if (!duckdb_vx_project(table_scan_ffi_bind(get.bind_data.get()), expressions.data(),

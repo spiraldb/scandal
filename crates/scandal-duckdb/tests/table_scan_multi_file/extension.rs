@@ -1,6 +1,6 @@
 //! Run alone with --test-threads=1 for process-wide FileHandle counters.
 #[cfg(unix)]
-use scandal_duckdb_adapter::extension::native_io::AFTER_TABLE_OPEN;
+use scandal_duckdb_adapter::AFTER_TABLE_OPEN;
 use std::ffi::c_void;
 use std::io::{Seek, SeekFrom};
 #[cfg(unix)]
@@ -9,7 +9,7 @@ use std::thread;
 
 use parquet::file::properties::WriterProperties;
 use parquet::file::reader::{FileReader, SerializedFileReader};
-use scandal_duckdb_adapter::extension::native_io::{BEFORE_SCAN, NATIVE_IO_STATS as IO};
+use scandal_duckdb_adapter::{BEFORE_SCAN, NATIVE_IO_STATS as IO};
 
 use scandal::format::{Argument, FileFormat, Formats, OptionSpec};
 use scandal::plan::{Cell, Plan, Span};
@@ -123,7 +123,7 @@ fn next_matches_duckdb() -> VortexResult<()> {
         );
         for format in ["parquet", "vortex"] {
             let args = format!("'{base}.{format}'");
-            compare(&db, format, &args, &format!("read_{format}({args})"))?;
+            compare(&db, format, &args, "original.t")?;
         }
         compare(
             &db,
@@ -666,15 +666,22 @@ fn sources_path_columns() -> VortexResult<()> {
         for year in [2022, 2023] {
             let path = base.join(format!("yr={year}"));
             std::fs::create_dir(&path)?;
-            conn.query(&format!(
-                "COPY (SELECT {year}::BIGINT id) TO '{}/part.{format}' (FORMAT {format})",
-                path.display()
-            ))?;
+            fixture(
+                &conn,
+                &format!("SELECT {year}::BIGINT id"),
+                &format!("{}/part.{format}", path.display()),
+            )?;
         }
         let pattern = format!("{}/*/*.{}", base.display(), format);
         for options in ["filename='src'", "filename='src', hive_partitioning=true"] {
             let sql = format!("SELECT yr, src, id FROM @('{pattern}', {options}) WHERE yr=2023");
-            let expected = rows(&conn, &sql.replace('@', &format!("read_{format}")))?;
+            let expected = rows(
+                &conn,
+                &format!(
+                    "SELECT 2023::BIGINT, '{}/yr=2023/part.{format}', 2023::BIGINT",
+                    base.display()
+                ),
+            )?;
             let actual = rows(&conn, &sql.replace('@', &format!("scandal_{format}")))?;
             check_rows(&expected, &actual, &sql);
         }
@@ -700,9 +707,11 @@ fn sources_empty_and_union() -> VortexResult<()> {
         .iter()
         .enumerate()
         {
-            conn.query(&format!(
-                "COPY (SELECT {select}) TO '{path}/{i}.{format}' (FORMAT {format})"
-            ))?;
+            fixture(
+                &conn,
+                &format!("SELECT {select}"),
+                &format!("{path}/{i}.{format}"),
+            )?;
         }
         let sql = format!(
             "SELECT id, v, n FROM scandal_{format}('{path}/*.{format}', union_by_name=true) ORDER BY id"

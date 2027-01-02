@@ -1,7 +1,9 @@
 #![cfg(test)]
 
+mod common;
+use common::fixture;
 use scandal_duckdb::{Database, ExtractedValue};
-use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS;
+use scandal_duckdb_adapter::NATIVE_IO_STATS;
 use std::sync::atomic::Ordering;
 use tempfile::tempdir;
 use vortex_error::VortexResult;
@@ -15,9 +17,7 @@ fn positions() -> VortexResult<()> {
     for format in ["parquet", "vortex"] {
         let path = dir.path().join(format!("t.{format}"));
         let path = path.display();
-        conn.query(&format!(
-            "COPY (SELECT i AS x FROM range(8) t(i)) TO '{path}' (FORMAT {format})"
-        ))?;
+        fixture(&conn, "SELECT i AS x FROM range(8) t(i)", &path.to_string())?;
         assert!(
             conn.query(&format!("select addr from scandal_{format}('{path}')"))
                 .is_err()
@@ -28,9 +28,11 @@ fn positions() -> VortexResult<()> {
             "(select i::ubigint addr,s from (values(6,0),(1,1),(6,2),(null,3),(8,4)) t(i,s))";
         let other = dir.path().join(format!("other.{format}"));
         let other = other.display();
-        conn.query(&format!(
-            "COPY (SELECT i+8 AS x FROM range(8) t(i)) TO '{other}' (FORMAT {format})"
-        ))?;
+        fixture(
+            &conn,
+            "SELECT i+8 AS x FROM range(8) t(i)",
+            &other.to_string(),
+        )?;
         let files = format!("['{path}','{other}']");
         let stride = 1u64 << 40;
         for (sql, expected) in [

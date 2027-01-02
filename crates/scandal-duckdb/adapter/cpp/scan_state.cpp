@@ -107,3 +107,107 @@ void deserialize_scan_state(void *ffi_bind, const string &state, vector<LogicalT
         throw SerializationException(IntoErrString(error));
     }
 }
+
+bool unnest_pushdown(LogicalGet &get, const vector<UnnestColumn> &columns) {
+    vector<size_t> indices;
+    vector<duckdb_logical_type> types;
+    for (const auto &col : columns) {
+        if (IsVirtualColumn(col.storage)) {
+            return false;
+        }
+        indices.push_back(col.storage);
+        types.push_back(reinterpret_cast<duckdb_logical_type>(const_cast<LogicalType *>(&col.element)));
+    }
+    if (!duckdb_vx_unnest_pushdown(
+            table_scan_ffi_bind(get.bind_data.get()), indices.data(), types.data(), types.size())) {
+        return false;
+    }
+    const auto bindings = get.GetColumnBindings();
+    for (const auto &col : columns) {
+        get.returned_types[col.storage] = col.element;
+        get.GetMutableColumnIds()[col.slot] = ColumnIndex(col.storage);
+        for (idx_t pos = 0; pos < bindings.size() && pos < get.types.size(); ++pos) {
+            if (bindings[pos].column_index == col.slot) {
+                get.types[pos] = col.element;
+            }
+        }
+    }
+    return true;
+}
+
+bool unnest_pushdown_filter(const LogicalGet &get, const Expression &expr) {
+    void *const ffi_bind = table_scan_ffi_bind(get.bind_data.get());
+    duckdb_vx_error error_out = nullptr;
+    const bool pushed = duckdb_vx_unnest_pushdown_filter(ffi_bind, get_ffi_expr(expr), &error_out);
+    if (error_out) {
+        throw BinderException(IntoErrString(error_out));
+    }
+    return pushed;
+}
+
+void unnest_set_projected_subfields(const LogicalGet &get, const vector<size_t> &subfields) {
+    void *const ffi_bind = table_scan_ffi_bind(get.bind_data.get());
+    duckdb_vx_unnest_set_projected_subfields(ffi_bind, subfields.data(), subfields.size());
+}
+
+bool aggregate_pushdown(const TableFunctionUngroupedAggregateInput &input) {
+    void *const ffi_bind = table_scan_ffi_bind(input.get.bind_data.get());
+    duckdb_vx_error error_out = nullptr;
+    const auto ffi_input =
+        reinterpret_cast<duckdb_vx_agg_input>(const_cast<TableFunctionUngroupedAggregateInput *>(&input));
+    const bool res = duckdb_table_function_pushdown_projection_aggregates(ffi_bind, ffi_input, &error_out);
+    if (error_out) {
+        throw BinderException(IntoErrString(error_out));
+    }
+    return res;
+}
+
+bool grouped_aggregate_pushdown(const LogicalGet &get,
+                                const vector<unique_ptr<Expression>> &keys,
+                                const vector<const char *> &measure_kinds,
+                                const vector<unique_ptr<Expression>> &measure_exprs,
+                                idx_t offset, idx_t limit, const vector<unique_ptr<Expression>> &predicates) {
+    vector<duckdb_vx_expr> ffi_keys;
+    ffi_keys.reserve(keys.size());
+    for (const auto &k : keys) {
+        ffi_keys.push_back(get_ffi_expr(*k));
+    }
+    vector<duckdb_vx_expr> ffi_measure_exprs;
+    ffi_measure_exprs.reserve(measure_exprs.size());
+    for (const auto &e : measure_exprs) {
+        ffi_measure_exprs.push_back(e ? get_ffi_expr(*e) : nullptr);
+    }
+    vector<duckdb_vx_expr> ffi_predicates;
+    for (const auto &predicate : predicates) { ffi_predicates.push_back(get_ffi_expr(*predicate)); }
+    const auto &get_cols = get.GetColumnIds();
+    vector<uint64_t> col_ids;
+    col_ids.reserve(get_cols.size());
+    for (const auto &c : get_cols) {
+        if (!c.HasPrimaryIndex() || (c.HasChildren() &&
+            (!duckdb_vx_scan_rows(table_scan_ffi_bind(get.bind_data.get())) ||
+             get.table_filters.HasFilter(ProjectionIndex(col_ids.size())))) ||
+            (IsVirtualColumn(c.GetPrimaryIndex()) && c.GetPrimaryIndex() != COLUMN_IDENTIFIER_EMPTY)) {
+            return false;
+        }
+        col_ids.push_back(c.GetPrimaryIndex());
+    }
+    auto *ffi_filters = reinterpret_cast<duckdb_vx_table_filter_set>(
+        const_cast<TableFilterSet *>(&get.table_filters));
+    void *const ffi_bind = table_scan_ffi_bind(get.bind_data.get());
+    duckdb_vx_error error_out = nullptr;
+    const bool res = duckdb_table_function_pushdown_grouped_aggregates(ffi_bind,
+                                                                       ffi_keys.data(),
+                                                                       ffi_keys.size(),
+                                                                       measure_kinds.data(),
+                                                                       ffi_measure_exprs.data(),
+                                                                       ffi_measure_exprs.size(),
+                                                                       ffi_filters,
+                                                                       col_ids.data(),
+                                                                       col_ids.size(),
+                                                                       offset, limit, ffi_predicates.data(), ffi_predicates.size(),
+                                                                       &error_out);
+    if (error_out) {
+        throw BinderException(IntoErrString(error_out));
+    }
+    return res;
+}

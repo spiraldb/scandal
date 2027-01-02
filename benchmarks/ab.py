@@ -10,7 +10,8 @@ CPU ratio is good to about 1-2%, the wall ratio (several workers only) to about
 Each round swaps which command starts. Several instances use different cores.
 
 Medians per iteration come from `sample,wall_ns,cpu_ns,...` lines, as printed by
-duckdb_native_suites with SCANDAL_ANSWER set (repetitions are its third argument),
+duckdb_native_suites or vortex_native_suites with SCANDAL_ANSWER set (argument
+three sets repetitions),
 or from the table of scandal-datafusion's `compare` example with `--reps N`.
 """
 

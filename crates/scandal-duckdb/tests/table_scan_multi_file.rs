@@ -9,6 +9,8 @@
 
 //! Compare ScanDAL scans of globs and path lists with native DuckDB.
 
+mod common;
+use common::fixture;
 use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
@@ -22,7 +24,7 @@ use std::time::{Duration, SystemTime};
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use parquet::arrow::ArrowWriter;
 use scandal_duckdb::{ConnectionRef, Database, ExtractedValue};
-use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS;
+use scandal_duckdb_adapter::NATIVE_IO_STATS;
 use tempfile::tempdir;
 use vortex::array::memory::MemorySessionExt;
 use vortex::buffer::BufferMut;
@@ -88,9 +90,7 @@ fn write_files(conn: &ConnectionRef, dir: &Path) -> VortexResult<()> {
         conn.query(&format!(
             "COPY ({select}) TO '{base}.parquet' (FORMAT parquet, ROW_GROUP_SIZE 20000)"
         ))?;
-        conn.query(&format!(
-            "COPY ({select}) TO '{base}.vortex' (FORMAT vortex)"
-        ))?;
+        fixture(conn, select, &format!("{base}.vortex"))?;
         conn.query(&format!("ATTACH '{base}.duckdb' AS part{file}"))?;
         conn.query(&format!("CREATE TABLE part{file}.t AS {select}"))?;
         conn.query(&format!("DETACH part{file}"))?;
@@ -162,14 +162,12 @@ fn first_and_any_value_differ_on_leading_null() -> VortexResult<()> {
     conn.query("CREATE TABLE native AS SELECT * FROM (VALUES (NULL), (42), (NULL)) t(x)")?;
     let path = dir.path().join("nullable.vortex");
     let path = path.display();
-    conn.query(&format!("COPY native TO '{path}' (FORMAT vortex)"))?;
+    fixture(&conn, "SELECT * FROM native", &path.to_string())?;
 
     // The optimizer pushes all aggregates together, so exercise each one independently.
-    for reader in ["scandal_vortex", "read_vortex"] {
-        let source = format!("{reader}('{path}')");
-        for function in ["first", "any_value", "last"] {
-            assert_same(&conn, &source, &format!("SELECT {function}(x) FROM {{t}}"))?;
-        }
+    let source = format!("scandal_vortex('{path}')");
+    for function in ["first", "any_value", "last"] {
+        assert_same(&conn, &source, &format!("SELECT {function}(x) FROM {{t}}"))?;
     }
     Ok(())
 }
@@ -215,7 +213,7 @@ fn aggregate_falls_back_for_nested_values_without_scalar_export() -> VortexResul
     )?;
     let path = dir.path().join("ids.vortex");
     let path = path.display();
-    conn.query(&format!("COPY native TO '{path}' (FORMAT vortex)"))?;
+    fixture(&conn, "SELECT * FROM native", &path.to_string())?;
     check_reduction(
         &conn,
         &format!("scandal_vortex('{path}')"),
@@ -301,17 +299,15 @@ fn unordered_double_reductions_match_duckdb() -> VortexResult<()> {
          FROM (VALUES (0, NULL), (1, -2.5), (2, 7.25), (3, 0.5)) t(id, x)",
     )?;
     let d = dir.path().display();
-    conn.query(&format!(
-        "COPY native TO '{d}/values.vortex' (FORMAT vortex)"
-    ))?;
-    let source = format!("read_vortex('{d}/values.vortex')");
+    fixture(&conn, "SELECT * FROM native", &format!("{d}/values.vortex"))?;
+    let source = format!("scandal_vortex('{d}/values.vortex')");
     let check = |projection: &str, pushed| check_reduction(&conn, &source, projection, pushed);
     for function in ["SUM", "AVG"] {
         for column in ["val", "missing", "with_nan", "with_inf", "opposite"] {
             check(&format!("{function}({column})"), true)?;
         }
         check(&format!("{function}(val ORDER BY id DESC)"), false)?;
-        check(&format!("{function}(narrow)"), false)?;
+        check(&format!("{function}(narrow)"), true)?;
         check(&format!("finalize({function}(val) EXPORT_STATE)"), false)?;
     }
     check("FSUM(val)", false)?;
@@ -324,12 +320,10 @@ fn unordered_double_reductions_match_duckdb() -> VortexResult<()> {
     )?;
 
     conn.query("DELETE FROM native")?;
-    conn.query(&format!(
-        "COPY native TO '{d}/empty.vortex' (FORMAT vortex)"
-    ))?;
+    fixture(&conn, "SELECT * FROM native", &format!("{d}/empty.vortex"))?;
     assert_same(
         &conn,
-        &format!("read_vortex('{d}/empty.vortex')"),
+        &format!("scandal_vortex('{d}/empty.vortex')"),
         "SELECT SUM(val), AVG(val) FROM {t}",
     )
 }
@@ -350,11 +344,13 @@ fn signed_sums_preserve_duckdb_hugeint_across_files() -> VortexResult<()> {
                       (1, 1, -1, 1), (2, NULL, NULL, -1)) t(part, x, y, z)",
     )?;
     for part in 0..3 {
-        conn.query(&format!(
-            "COPY (SELECT * FROM native WHERE part = {part}) TO '{d}/{part}.vortex' (FORMAT vortex)"
-        ))?;
+        fixture(
+            &conn,
+            &format!("SELECT * FROM native WHERE part = {part}"),
+            &format!("{d}/{part}.vortex"),
+        )?;
     }
-    let source = format!("read_vortex('{d}/*.vortex')");
+    let source = format!("scandal_vortex('{d}/*.vortex')");
     for (projection, pushed) in [
         ("SUM(high), SUM(low), SUM(cancel), SUM(missing)", true),
         ("AVG(high), AVG(low), AVG(cancel), AVG(missing)", true),
@@ -379,36 +375,35 @@ fn integer_reductions_do_not_require_a_whole_scan_bound() -> VortexResult<()> {
     scandal_duckdb::initialize(&db)?;
     let d = dir.path().display();
     for i in 0..2 {
-        conn.query(&format!(
-            "COPY (SELECT i::INTEGER AS x FROM range({i} + 2) t(i)) \
-             TO '{d}/{i}.vortex' (FORMAT vortex)"
-        ))?;
+        fixture(
+            &conn,
+            &format!("SELECT i::INTEGER AS x FROM range({i} + 2) t(i)"),
+            &format!("{d}/{i}.vortex"),
+        )?;
     }
 
-    for reader in ["read_vortex", "vortex_scan", "scandal_vortex"] {
-        for (paths, single) in [
-            (format!("'{d}/0.vortex'"), true),
-            (format!("'{d}/*.vortex'"), false),
-            (format!("['{d}/0.vortex', '{d}/1.vortex']"), false),
-        ] {
-            // Probe each aggregate independently, then the mixed ClickBench shape.
-            for projection in ["SUM(x)", "AVG(x)", "SUM(x), COUNT(*), AVG(x)"] {
-                let sql = format!("SELECT {projection} FROM {reader}({paths})");
-                let plan = rows(&conn, &format!("EXPLAIN (FORMAT JSON) {sql}"))?;
-                let plan = format!("{plan:?}");
-                assert!(!plan.contains("UNGROUPED_AGGREGATE"), "{sql}: {plan}");
-                let values = if single {
-                    "(0), (1)"
-                } else {
-                    "(0), (1), (0), (1), (2)"
-                };
-                let reference = format!("SELECT {projection} FROM (VALUES {values}) t(x)");
-                assert_eq!(
-                    format!("{:?}", rows(&conn, &sql)?),
-                    format!("{:?}", rows(&conn, &reference)?),
-                    "{sql}"
-                );
-            }
+    for (paths, single) in [
+        (format!("'{d}/0.vortex'"), true),
+        (format!("'{d}/*.vortex'"), false),
+        (format!("['{d}/0.vortex', '{d}/1.vortex']"), false),
+    ] {
+        // Probe each aggregate independently, then the mixed ClickBench shape.
+        for projection in ["SUM(x)", "AVG(x)", "SUM(x), COUNT(*), AVG(x)"] {
+            let sql = format!("SELECT {projection} FROM scandal_vortex({paths})");
+            let plan = rows(&conn, &format!("EXPLAIN (FORMAT JSON) {sql}"))?;
+            let plan = format!("{plan:?}");
+            assert!(!plan.contains("UNGROUPED_AGGREGATE"), "{sql}: {plan}");
+            let values = if single {
+                "(0), (1)"
+            } else {
+                "(0), (1), (0), (1), (2)"
+            };
+            let reference = format!("SELECT {projection} FROM (VALUES {values}) t(x)");
+            assert_eq!(
+                format!("{:?}", rows(&conn, &sql)?),
+                format!("{:?}", rows(&conn, &reference)?),
+                "{sql}"
+            );
         }
     }
     Ok(())
@@ -573,9 +568,7 @@ fn table_scans_reject_a_later_file_with_another_schema() -> VortexResult<()> {
         conn.query(&format!(
             "COPY ({select}) TO '{d}/{name}.parquet' (FORMAT parquet)"
         ))?;
-        conn.query(&format!(
-            "COPY ({select}) TO '{d}/{name}.vortex' (FORMAT vortex)"
-        ))?;
+        fixture(&conn, &select, &format!("{d}/{name}.vortex"))?;
         conn.query(&format!("ATTACH '{d}/{name}.duckdb' AS db_{name}"))?;
         conn.query(&format!("CREATE TABLE db_{name}.t AS {select}"))?;
         conn.query(&format!("DETACH db_{name}"))?;
@@ -809,6 +802,40 @@ fn serve(
             }
         }
     }
+}
+
+#[test]
+fn vortex_over_s3_matches_native() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    if let Err(e) = conn.query("LOAD httpfs") {
+        eprintln!("skipping S3 table scan: httpfs is not installed ({e})");
+        return Ok(());
+    }
+    let bucket = dir.path().join("bucket");
+    std::fs::create_dir(&bucket)?;
+    conn.query("CREATE TABLE native AS SELECT i AS id, i * 2 AS doubled FROM range(1000) t(i)")?;
+    fixture(
+        &conn,
+        "FROM native",
+        &format!("{}/rows.vortex", bucket.display()),
+    )?;
+    // Path-style S3 requests put the bucket and key in the local range server's URL.
+    let server = FileServer::start(dir.path().to_path_buf())?;
+    conn.query(&format!("SET s3_endpoint='{}'", server.addr))?;
+    conn.query("SET s3_use_ssl=false")?;
+    conn.query("SET s3_url_style='path'")?;
+    let source = "scandal_vortex('s3://bucket/rows.vortex')";
+    assert_same(&conn, source, "SELECT id, doubled FROM {t} ORDER BY id")?;
+    assert_same(
+        &conn,
+        source,
+        "SELECT id FROM {t} WHERE id >= 250 AND doubled = id * 2 ORDER BY id",
+    )?;
+    assert!(server.gets.load(Ordering::Relaxed) > 0);
+    Ok(())
 }
 
 #[test]
@@ -1080,28 +1107,25 @@ fn prefix_range_filter_reduces_rows_before_the_join() -> VortexResult<()> {
     )?;
     // Two clusters leave a hole spanning 14 of the 16 sorted Parquet row groups.
     conn.query("CREATE TABLE build(k INTEGER)")?;
-    for (format, options) in [("parquet", ", ROW_GROUP_SIZE 8192"), ("vortex", "")] {
+    for format in ["parquet", "vortex"] {
         conn.query("INSERT INTO build SELECT CASE WHEN i < 128 THEN i-32768 ELSE i+32512 END FROM range(256) t(i)")?;
         let path = dir.path().join(format!("probe.{format}"));
         let path = path.display();
-        conn.query(&format!(
-            "COPY (SELECT * FROM native ORDER BY k) TO '{path}' (FORMAT {format}{options})"
-        ))?;
+        if format == "parquet" {
+            conn.query(&format!(
+                "COPY (SELECT * FROM native ORDER BY k) TO '{path}' (ROW_GROUP_SIZE 8192)"
+            ))?;
+        } else {
+            fixture(&conn, "SELECT * FROM native ORDER BY k", &path.to_string())?;
+        }
         let source = format!("scandal_{format}('{path}')");
         let sql = "SELECT payload FROM {t} JOIN build USING (k) ORDER BY payload";
         assert_same(&conn, &source, sql)?;
         // Both clusters contain matches on either side of the required cutoffs.
         // Dropping the OR admits extra keys, and dropping either arm loses matches.
-        // read_vortex handles the optional join filter outside the Rust scan.
         let disjunction = "SELECT payload FROM {t} JOIN build USING (k)
                            WHERE k < -32700 OR k >= 32700 ORDER BY payload";
         assert_same(&conn, &source, disjunction)?;
-        if format == "vortex" {
-            let reader = format!("read_vortex('{path}')");
-            assert_same(&conn, &reader, sql)?;
-            assert_same(&conn, &reader, disjunction)?;
-        }
-
         // A plan annotation only proves DuckDB offered a filter. Check actual scan output.
         // Each key occurs twice, and the first build key is null in both copies.
         let scanned = join_filter_rows(&conn, format, &sql.replace("{t}", &source), "PRF")?;
@@ -1223,12 +1247,13 @@ fn deferred_fetch_preserves_ties_filters_and_file_positions() -> VortexResult<()
             let input = file_rows(part);
             let path = dir.path().join(format!("part-{part}.{format}"));
             let path = path.display();
-            let options = if format == "parquet" {
-                "parquet, ROW_GROUP_SIZE 20000"
+            if format == "parquet" {
+                conn.query(&format!(
+                    "COPY ({input}) TO '{path}' (ROW_GROUP_SIZE 20000)"
+                ))?;
             } else {
-                format
-            };
-            conn.query(&format!("COPY ({input}) TO '{path}' (FORMAT {options})"))?;
+                fixture(&conn, &input, &path.to_string())?;
+            }
             files.push(input);
             conn.query(&format!(
                 "CREATE OR REPLACE TABLE native AS {}",
@@ -1529,10 +1554,11 @@ fn multi_file_count_star_through_view_pushes_aggregate() -> VortexResult<()> {
     let conn = db.connect()?;
     for (file, n) in [(0, 100), (1, 250), (2, 400)] {
         let path = dir.path().join(format!("part_{file}.vortex"));
-        conn.query(&format!(
-            "COPY (SELECT i::BIGINT AS id FROM range({n}) t(i)) TO '{}' (FORMAT vortex)",
-            path.display()
-        ))?;
+        fixture(
+            &conn,
+            &format!("SELECT i::BIGINT AS id FROM range({n}) t(i)"),
+            &format!("{}", path.display()),
+        )?;
     }
     conn.query(&format!(
         "CREATE VIEW hits AS SELECT * FROM scandal_vortex('{}/part_*.vortex')",
@@ -1562,10 +1588,13 @@ fn multi_file_octet_length_pushes_byte_length() -> VortexResult<()> {
     let conn = db.connect()?;
     for (file, prefix) in [(0, "a"), (1, "abcd")] {
         let path = dir.path().join(format!("part_{file}.vortex"));
-        conn.query(&format!(
-            "COPY (SELECT (i % 7)::INTEGER AS cid, CASE WHEN i % 5 = 0 THEN '' ELSE '{prefix}-' || (i % 13)::VARCHAR END AS url FROM range(200) t(i)) TO '{}' (FORMAT vortex)",
-            path.display()
-        ))?;
+        fixture(
+            &conn,
+            &format!(
+                "SELECT (i % 7)::INTEGER AS cid, CASE WHEN i % 5 = 0 THEN '' ELSE '{prefix}-' || (i % 13)::VARCHAR END AS url FROM range(200) t(i)"
+            ),
+            &format!("{}", path.display()),
+        )?;
     }
     conn.query(&format!(
         "CREATE VIEW hits AS SELECT * FROM scandal_vortex('{}/part_*.vortex')",
@@ -1649,16 +1678,18 @@ fn grouped_and_distinct_aggregate_pushdown_matches_native() -> VortexResult<()> 
     std::fs::create_dir(&edge_dir).map_err(|e| vortex_err!("mkdir: {e}"))?;
     conn.query("CREATE TABLE all_null AS SELECT i::INTEGER AS g, NULL::INTEGER AS v, NULL::VARCHAR AS s FROM range(0, 50) t(i)")?;
     let all_null_vx = edge_dir.join("all_null.vortex");
-    conn.query(&format!(
-        "COPY all_null TO '{}' (FORMAT vortex)",
-        all_null_vx.display()
-    ))?;
+    fixture(
+        &conn,
+        "SELECT * FROM all_null",
+        &format!("{}", all_null_vx.display()),
+    )?;
     conn.query("CREATE TABLE empty_t (g INTEGER, v INTEGER, s VARCHAR)")?;
     let empty_vx = edge_dir.join("empty.vortex");
-    conn.query(&format!(
-        "COPY empty_t TO '{}' (FORMAT vortex)",
-        empty_vx.display()
-    ))?;
+    fixture(
+        &conn,
+        "SELECT * FROM empty_t",
+        &format!("{}", empty_vx.display()),
+    )?;
 
     let queries = [
         // Ungrouped COUNT(DISTINCT ...) (ClickBench Q4 / Q5 shape)
@@ -1774,16 +1805,18 @@ fn grouped_avg_bigint_and_q27_shape_matches_native() -> VortexResult<()> {
          FROM range(0, 5000) t(i)",
     )?;
     let q27_vx = dir.path().join("q27.vortex");
-    conn.query(&format!(
-        "COPY q27_data TO '{}' (FORMAT vortex)",
-        q27_vx.display()
-    ))?;
+    fixture(
+        &conn,
+        "SELECT * FROM q27_data",
+        &format!("{}", q27_vx.display()),
+    )?;
     let empty_vx = dir.path().join("q27_empty.vortex");
     conn.query("CREATE TABLE q27_empty (counter_id INTEGER, url VARCHAR, big_v BIGINT)")?;
-    conn.query(&format!(
-        "COPY q27_empty TO '{}' (FORMAT vortex)",
-        empty_vx.display()
-    ))?;
+    fixture(
+        &conn,
+        "SELECT * FROM q27_empty",
+        &format!("{}", empty_vx.display()),
+    )?;
 
     let q27 = "SELECT counter_id, AVG(STRLEN(url)) AS l, COUNT(*) AS c \
                FROM {t} WHERE url <> '' GROUP BY counter_id HAVING COUNT(*) > 50 \
@@ -1834,10 +1867,11 @@ fn distinct_pushdown_preserves_column_order_and_bindings() -> VortexResult<()> {
          FROM range(0, 500) t(i)",
     )?;
     let vx_path = dir.path().join("distinct_t.vortex");
-    conn.query(&format!(
-        "COPY distinct_t TO '{}' (FORMAT vortex)",
-        vx_path.display()
-    ))?;
+    fixture(
+        &conn,
+        "SELECT * FROM distinct_t",
+        &format!("{}", vx_path.display()),
+    )?;
 
     let src = format!("scandal_vortex('{}')", vx_path.display());
     for q in [
@@ -1875,10 +1909,11 @@ fn grouped_avg_all_null_under_ieee_floating_point_ops_returns_null() -> VortexRe
          FROM range(0, 300) t(i)",
     )?;
     let vx_path = dir.path().join("avg_null_t.vortex");
-    conn.query(&format!(
-        "COPY avg_null_t TO '{}' (FORMAT vortex)",
-        vx_path.display()
-    ))?;
+    fixture(
+        &conn,
+        "SELECT * FROM avg_null_t",
+        &format!("{}", vx_path.display()),
+    )?;
 
     let src = format!("scandal_vortex('{}')", vx_path.display());
     for q in [
@@ -1918,10 +1953,11 @@ fn grouped_topn_dynamic_filter_does_not_misindex_physical_columns() -> VortexRes
          FROM range(0, 6000) t(i)",
     )?;
     let vx_path = dir.path().join("topn_grp_t.vortex");
-    conn.query(&format!(
-        "COPY topn_grp_t TO '{}' (FORMAT vortex)",
-        vx_path.display()
-    ))?;
+    fixture(
+        &conn,
+        "SELECT * FROM topn_grp_t",
+        &format!("{}", vx_path.display()),
+    )?;
 
     let src = format!("scandal_vortex('{}')", vx_path.display());
     let sql = "SELECT ship_day, flag, COUNT(*) AS c \

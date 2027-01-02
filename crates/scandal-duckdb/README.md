@@ -1,17 +1,16 @@
 # scandal-duckdb
 
-This DuckDB v2.0 extension provides ScanDAL table functions and native Vortex integration.
+This DuckDB v2.0 extension provides read-only ScanDAL table functions.
 Call `initialize` to register the readers and optimizer rules.
 
 | Function | Reads |
 | --- | --- |
-| `read_vortex`, `vortex_scan` | Native Vortex reader with filter and aggregate pushdown. `VORTEX_SCAN` or `set_scan_mode` selects its executor. |
 | `scandal_parquet`, `scandal_vortex`, `scandal_arrow`, `scandal_lance_file` | Files, globs and lists of paths through DuckDB's filesystem. |
 | `scandal_duckdb(path, table)` | Tables in checkpointed DuckDB database files. |
 | `scandal_delta`, `scandal_iceberg`, `scandal_lance` | Table snapshots. |
 | `scandal_revision_*`, `scandal_take_*` | Snapshot revisions and physical-position gathers for every registered `scandal_*` function. |
 
-`COPY ... TO ... (FORMAT vortex)` uses the native Vortex writer.
+Read Vortex files with `SELECT * FROM scandal_vortex('events.vortex')`.
 Install and load `httpfs` for HTTP and S3 paths. Use `ORDER BY` with a unique
 tie-breaker for deterministic `LIMIT` results. See [ScanDAL in DuckDB](../../docs/engines/duckdb.md)
 for pushdowns, physical positions, and registration of custom formats.
@@ -34,6 +33,8 @@ cargo test --manifest-path crates/scandal-duckdb/Cargo.toml
 ## Benchmarks
 
 ```bash
-cargo run --manifest-path crates/scandal-duckdb/Cargo.toml --release --example duckdb_native_suites
+python3 benchmarks/build.py upstream
 cargo bench --manifest-path crates/scandal-duckdb/Cargo.toml --bench decimal_export
 ```
+
+See the [benchmark guide](../../benchmarks/README.md) for the ScanDAL and upstream DuckDB examples, including Parquet to Vortex conversion.

@@ -25,7 +25,7 @@ pub use crate::duckdb::ExtractedValue;
 pub use crate::duckdb::LogicalType;
 pub use crate::duckdb::QueryResult;
 pub use allocator::DuckDbAllocator;
-pub use registration::{BindInput, TableScan};
+use registration::TableScan;
 pub use scandal::format::{FileFormat, Formats, TableFormat};
 
 mod convert;
@@ -39,29 +39,10 @@ mod table_scan;
 #[doc(hidden)]
 pub use cpp::duckdb_state;
 
-/// Internal bridge for the bundled extension's native multi-file integration.
-#[cfg(feature = "_extension")]
-#[doc(hidden)]
-pub mod extension {
-    pub mod cpp {
-        pub use crate::cpp::*;
-    }
-    pub mod convert {
-        pub use crate::convert::*;
-    }
-    pub mod exporter {
-        pub use crate::exporter::*;
-    }
-    pub mod native_io {
-        pub use crate::native_io::*;
-    }
-    pub mod projection {
-        pub use crate::projection::*;
-    }
-    pub mod table_function {
-        pub use crate::table_function::*;
-    }
-}
+#[cfg(feature = "_test-harness")]
+pub use exporter::{ArrayExporter, ConversionCache};
+#[cfg(feature = "_test-harness")]
+pub use native_io::{AFTER_PLAN_HIT, AFTER_TABLE_OPEN, BEFORE_SCAN, NATIVE_IO_STATS};
 
 #[rustfmt::skip]
 #[allow(rustdoc::all)]

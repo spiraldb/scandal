@@ -186,17 +186,14 @@ pub fn pushdown_grouped_aggregates<'a>(
 ) -> VortexResult<bool> {
     if bind_data.unnest.is_some()
         || bind_data.has_reduction()
-        || (key_exprs.is_empty()
-            && (measures_in.is_empty()
-                || (!bind_data.pinned_reader
-                    && measures_in.iter().any(|(kind, _)| *kind != "decimal_sum"))))
+        || (key_exprs.is_empty() && measures_in.is_empty())
     {
         return Ok(false);
     }
 
     let mut keys = Vec::with_capacity(key_exprs.len());
     for expr in key_exprs {
-        let Some(vx_expr) = grouped(expr, &bind_data.columns, bind_data.pinned_reader)? else {
+        let Some(vx_expr) = grouped(expr, &bind_data.columns)? else {
             debug!(%expr, "grouped aggregate key failed to convert");
             return Ok(false);
         };
@@ -221,7 +218,7 @@ pub fn pushdown_grouped_aggregates<'a>(
         let Some(expr) = expr_opt else {
             return Ok(false);
         };
-        let Some(vx_expr) = grouped(expr, &bind_data.columns, bind_data.pinned_reader)? else {
+        let Some(vx_expr) = grouped(expr, &bind_data.columns)? else {
             debug!(%expr, %kind, "grouped aggregate measure failed to convert");
             return Ok(false);
         };
@@ -254,7 +251,7 @@ pub fn pushdown_grouped_aggregates<'a>(
     // filters above the GET, from the innermost to the outermost.
     bind_data.required_mut().extend(filters);
     for predicate in predicates {
-        if !bind_data.pinned_reader || !pushdown_complex_filter(bind_data, predicate)? {
+        if !pushdown_complex_filter(bind_data, predicate)? {
             return Ok(false);
         }
     }
