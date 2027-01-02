@@ -5,8 +5,32 @@ use vortex_array::arrays::{Dict, dict::DictArraySlotsExt};
 use vortex_array::{ArrayEq, EqMode, ExecutionCtx};
 
 impl File {
-    // Bound assembly by surviving rank. Use the last page end that
-    // fits, even if the preceding pages lost all their rows.
+    // Express the cost of repeating a domain in equivalent code slots.
+    // A cut only repeats the domain of the page it crosses, so weight each
+    // page by its share of the surviving rows.
+    pub(super) fn repeated_slots(&self, live: &RowSet) -> f64 {
+        let span = live.bounds().unwrap();
+        let ranks = live.ranks();
+        let mut slots = 0.;
+        for (col, pages) in self.known.iter().enumerate() {
+            for j in self.live_pages(col, &span, live) {
+                let page = &pages[j];
+                let Some(slot) = page.get() else { continue };
+                let guard = slot.lock();
+                let Some(dict) = guard.as_ref().and_then(|p| p.array.as_opt::<Dict>()) else {
+                    continue;
+                };
+                let rows = ranks.before(page.rows.end) - ranks.before(page.rows.start);
+                if dict.values().len() as u64 <= rows {
+                    let width = dict.codes().dtype().element_size().unwrap_or(1);
+                    slots += dict.values().nbytes() as f64 / width as f64 * rows as f64;
+                }
+            }
+        }
+        slots / live.len() as f64
+    }
+
+    // Align to a page end only when the tail still fits the remaining batches.
     pub(super) fn spans(&self, live: &RowSet, batch: u64) -> Vec<Range<u64>> {
         let ranks = live.ranks();
         let mut spans = Vec::with_capacity(live.len().div_ceil(batch) as usize);
@@ -25,6 +49,10 @@ impl File {
                     })
                     .filter(|&end| end > start)
                     .max()
+                    .filter(|&end| {
+                        (live.len() - ranks.before(end)).div_ceil(batch)
+                            < (live.len() - at).div_ceil(batch)
+                    })
                     .unwrap_or(limit)
             };
             spans.push(start..end);
