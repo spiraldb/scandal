@@ -104,7 +104,25 @@ impl EncodedSum {
                 });
                 weights = Some(counts);
                 input = runs.values().clone();
-            } else if input.is_canonical() || input.is::<Constant>() {
+            } else if let Some(constant) = input.as_opt::<Constant>() {
+                let weight = weights.as_ref().map_or(input.len(), |w| w.iter().sum());
+                let scalar = constant.scalar();
+                if weight == 0 || scalar.is_null() {
+                    return Ok(Some(None));
+                }
+                let Some(domain) = domains.pop() else {
+                    let value = i64::try_from(scalar)?;
+                    return Ok(Some(Some(i128::from(value) * weight as i128)));
+                };
+                // A constant code references exactly one entry, regardless
+                // of the logical length of the codes or the domain.
+                let code = usize::try_from(scalar)?;
+                if code >= domain.len() {
+                    return Err(vortex_err!("dictionary code out of bounds"));
+                }
+                input = domain.slice(code..code + 1)?;
+                weights = Some(vec![weight]);
+            } else if input.is_canonical() {
                 let Some(domain) = domains.pop() else {
                     break;
                 };
@@ -122,6 +140,11 @@ impl EncodedSum {
                         }
                     }
                 });
+                // Null codes can legally reference an empty domain whose
+                // retained run metadata does not cover any logical rows.
+                if counts.iter().all(|&count| count == 0) {
+                    return Ok(Some(None));
+                }
                 weights = Some(counts);
                 input = domain;
             } else {

@@ -3,7 +3,7 @@ use crate::plan::{NumericOperator, lit, numeric};
 use crate::session::new_scan_session;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::aggregate_fn::{Accumulator, AggregateFnVTableExt, DynAccumulator};
-use vortex_array::arrays::DictArray;
+use vortex_array::arrays::{ConstantArray, DictArray};
 use vortex_array::{IntoArray, VortexSessionExecute};
 
 #[test]
@@ -86,10 +86,13 @@ fn unused_fallible_entries_and_sparse_domains_defer_to_take() -> VortexResult<()
         numeric(NumericOperator::Div, lit(12_i64), vortex_expr::root()).bind(divisors.dtype())?;
     let lazy = crate::fields::apply_bound_rebound(divisors.clone(), &expr)?;
     let function = IntegerSum.bind(SumWidth::Wide);
-    for (values, codes) in [(lazy, vec![0_u8, 0]), (divisors, vec![0])] {
+    for (values, codes, expected) in [(lazy, vec![0_u8, 0], 12), (divisors, vec![0], 2)] {
         let dict =
             DictArray::try_new(PrimitiveArray::from_iter(codes).into_array(), values)?.into_array();
         assert!(EncodedSum.aggregate(&function, &dict, &mut ctx)?.is_none());
+        let mut acc = Accumulator::try_new(IntegerSum, SumWidth::Wide, dict.dtype().clone())?;
+        acc.accumulate(&dict, &mut ctx)?;
+        assert_eq!(IntegerSum::wide_value(&acc.finish()?)?, Some(expected));
     }
     Ok(())
 }
@@ -121,4 +124,57 @@ fn sliced_runs_of_codes_transfer_weights_to_dictionary_entries() -> VortexResult
         ],
         &mut ctx,
     )
+}
+
+#[test]
+fn null_codes_skip_empty_run_domain_with_retained_ends() -> VortexResult<()> {
+    let mut ctx = new_scan_session().create_execution_ctx();
+    let empty = RunEnd::try_new_offset_length(
+        PrimitiveArray::from_iter([2_u16, 5]).into_array(),
+        PrimitiveArray::from_iter([1_i64, 2]).into_array(),
+        4,
+        0,
+        &mut ctx,
+    )?
+    .into_array();
+    let codes = PrimitiveArray::from_option_iter([None::<u8>, None]).into_array();
+    let dict = DictArray::try_new(codes, empty)?.into_array();
+    let function = IntegerSum.bind(SumWidth::Wide);
+    assert!(
+        EncodedSum
+            .aggregate(&function, &dict, &mut ctx)?
+            .unwrap()
+            .is_null()
+    );
+    Ok(())
+}
+
+#[test]
+fn constants_use_logical_multiplicity_without_expanding_rows() -> VortexResult<()> {
+    let mut ctx = new_scan_session().create_execution_ctx();
+    let function = IntegerSum.bind(SumWidth::Wide);
+    let len = 1usize << 30;
+    let codes = ConstantArray::new(Scalar::from(1_u8), len).into_array();
+    let dict = DictArray::try_new(
+        codes,
+        PrimitiveArray::from_iter([0_i64, i64::MAX]).into_array(),
+    )?
+    .into_array();
+    let leaf = ConstantArray::new(Scalar::from(i64::MAX), 2).into_array();
+    let runs = RunEnd::try_new_offset_length(
+        PrimitiveArray::from_iter([3_u32, len as u32]).into_array(),
+        leaf,
+        0,
+        len,
+        &mut ctx,
+    )?
+    .into_array();
+    for input in [dict, runs] {
+        let result = EncodedSum.aggregate(&function, &input, &mut ctx)?.unwrap();
+        assert_eq!(
+            IntegerSum::wide_value(&result)?,
+            Some(i128::from(i64::MAX) * len as i128)
+        );
+    }
+    Ok(())
 }
