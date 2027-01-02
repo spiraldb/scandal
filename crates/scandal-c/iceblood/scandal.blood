@@ -6,89 +6,79 @@ priv fn scandal_nonempty(col: Column) -> bool {
             col.within[0].lo.len() == 1 && col.within[0].lo[0] == 0 && col.within[0].end is .None && col.within[0].shape is .None
 }
 
-/// ScanDAL applies filled and expression filters before counting. The
-/// weighted path needs a sink probe. For text, only_distinct sets once
-/// only for direct distinct counts with no remaining pipeline steps.
-/// serve_too clears it when another pipeline shares the scan.
-priv fn scandal_can_group(spec: ScanSpec) -> bool {
-    if spec.order is .Some(o) {
-        // A nonzero want proves no intervening step can discard a group input.
-        if !o.distinct || spec.columns.len() < 2 || !scandal_can_count_places(spec, o) ||
-           spec.columns.any(|c: Column| -> bool { c.scandal_expr.len() > 0 }) { return false }
-        let key: view Column = spec.columns[o.col]
-        if key.uuid || !(key.kind == .Str || scandal_order_key(key)) { return false }
-    } else if spec.brief { return false }
-    if !spec.totals || spec.in_order || spec.limit_exact != 0 ||
-       spec.numbers is .Some(_) || spec.members.len() > 0 || spec.inside.len() > 0 ||
-       spec.among.len() > 0 || spec.inner.len() > 0 || spec.fields.len() > 0 || spec.search.len() > 0 { return false }
-    // Integer ranges bind through sc_range. The sink must accept weights
-    // with tested=false so no residual screen can be skipped.
-    for c in 0..spec.columns.len() {
-        let col: view Column = spec.columns[c]
-        if !col.output || col.scandal_expr == "skip" || col.counted || col.only_null || col.screened ||
-           col.screened_only || col.unread || col.inside == .Some(true) { return false }
-        if col.kind == .Int {
-            if col.step > 0 || (col.limits is .Some(_) && col.of is .None) { return false }
-        } else if col.kind != .Str || spec.either.len() > 0 || col.measured || col.dull_without is .Some(_) ||
-                  (col.within.len() > 0 && !scandal_nonempty(col)) || col.areas.len() > 0 || is_filtered(spec, c) { return false }
-    }
-    true
+/// Legal deliveries before the sink offers its capabilities. A position
+/// must survive aggregation, but can travel with a ranked row.
+priv struct ScandalConsumer {
+    priv prefix: bool,
+    priv rank: bool,
+    priv totals: bool,
+    priv groups: bool,
+    priv distinct: bool,
 }
 
-/// The sink proves that identical inputs are interchangeable, including
-/// through residual expressions. Shared crews decline that proof. Keep
-/// every projected input so different groups and NULLs stay distinguishable.
-priv fn scandal_can_distinct(spec: ScanSpec) -> bool {
-    if spec.in_order || spec.order is .Some(_) || spec.brief || spec.limit_exact != 0 ||
-       spec.numbers is .Some(_) || spec.members.len() > 0 { return false }
+priv fn scandal_consumer(spec: ScanSpec, subset: bool) -> ScandalConsumer {
+    let complete: bool = !subset && spec.limit_exact == 0 && spec.numbers is .None && spec.members.len() == 0
+    let aggregate: bool = complete && spec.place is .None && !spec.in_order
+    let unordered: bool = spec.order is .None && !spec.brief
+    let simple: bool = spec.inner.len() == 0 && spec.fields.len() == 0
+    let direct: bool = simple && spec.inside.len() == 0 && spec.among.len() == 0 && spec.search.len() == 0
+    // by_line counts physical rows including OFFSET. A ranked scan counts
+    // survivors instead. A zero want means a later step may discard rows.
+    let prefix: bool = !subset && spec.in_order && spec.place is .Some(_) && spec.limit_exact > 0 &&
+        spec.scandal_filters.len() == 0 && simple && spec_exact_preds(spec) && !has_scan_pred(spec)
+    let rank: bool = complete && direct && spec.either.len() == 0 && spec.brief && spec.order is .Some(o) && o.want > 0
+    let groups: bool = aggregate && spec.totals && direct
+    let distinct: bool = aggregate && unordered
     let projected: bool = false
-    for col in spec.columns {
-        if col.scandal_expr == "skip" { continue }
-        if col.counted || col.screened || col.screened_only || col.inside == .Some(true) ||
-           col.step > 0 || (col.limits is .Some(_) && col.of is .None) { return false }
-        projected = true
-    }
-    projected
-}
-
-/// The compiled program proves there is no residual work. An empty list
-/// of measure ordinals means COUNT(*) alone. Scan predicates bind even
-/// when their columns do not contribute to the totals.
-priv fn scandal_can_total(spec: ScanSpec) -> bool {
-    let .Some(summed) = spec.scandal_totals else { return false }
-    // An extremum bar only discards rows that cannot improve this answer.
-    // Keep it for ordinary delivery if the file declines the aggregate.
-    if !spec.scandal_extreme_order && (spec.order is .Some(_) || spec.brief) { return false }
-    if spec.members.len() > 0 || spec.in_order || spec.limit_exact != 0 || spec.numbers is .Some(_) { return false }
-    for col in spec.columns {
-        if col.scandal_validate || col.screened || col.screened_only || col.inside == .Some(true) ||
-           col.step > 0 || (col.limits is .Some(_) && col.of is .None) { return false }
-    }
-    for c in summed {
-        let col: view Column = spec.columns[c]
-        if !col.output || col.scandal_expr == "skip" ||
-           (!col.counted && (col.kind != .Int || col.uuid ||
-            (col.unit != .None && !(col.unit == .Micros && (col.scandal_measures & 1) == 0)))) { return false }
-    }
-    true
-}
-
-/// exec.scan_order counts LIMIT plus OFFSET only through row-preserving
-/// steps. Scan filters run below those steps and must be ruled out separately.
-/// Keep every tie on the first key for the sink to resolve with later keys.
-priv fn scandal_can_count_places(spec: ScanSpec, order: ScanOrder) -> bool {
-    // scan_order sets want to zero for residual filters. A necessary
-    // substring alongside an exact pushed LIKE cannot remove another row.
-    if !spec.brief || order.want == 0 || spec.limit_exact != 0 || spec.numbers is .Some(_) ||
-       spec.members.len() > 0 || spec.either.len() > 0 || spec.inside.len() > 0 || spec.among.len() > 0 ||
-       spec.inner.len() > 0 || spec.fields.len() > 0 || spec.search.len() > 0 { return false }
+    let raw: bool = true
+    // An extremum cutoff cannot discard a row that improves the total.
+    let totals: bool = aggregate && (unordered || spec.scandal_extreme_order) && spec.scandal_totals is .Some(_)
     for c in 0..spec.columns.len() {
         let col: view Column = spec.columns[c]
-        if col.counted || col.only_null || col.screened || col.screened_only || (col.within.len() > 0 && !scandal_nonempty(col)) ||
-           col.areas.len() > 0 || col.inside == .Some(true) || (is_filtered(spec, c) && !(col.holds is .Some(_) && spec.scandal_filters.len() > 0 && col.one_of.len() == 0 && spec.ranges.len() == 0)) || col.step > 0 ||
-           (col.limits is .Some(_) && col.of is .None) { return false }
+        let skipped: bool = col.scandal_expr == "skip"
+        let residual: bool = col.screened_only || col.inside == .Some(true) || col.step > 0 ||
+            (col.limits is .Some(_) && col.of is .None)
+        let screened: bool = residual || col.screened
+        if residual || col.filled { prefix = false }
+        if screened || col.scandal_validate { totals = false }
+        // A repeat-insensitive sink can evaluate residual expressions once
+        // per projected tuple. Skipped inputs do not belong to that tuple.
+        if !skipped {
+            projected = true
+            if screened || col.counted { distinct = false }
+        }
+        if col.scandal_expr.len() > 0 { raw = false }
+        if screened || col.counted || col.only_null {
+            groups = false
+            rank = false
+        }
+        if skipped || !col.output || col.unread { groups = false }
+        // Integer ranges bind through sc_range. Text groups require exact
+        // nonempty checks. Ranking also admits a redundant LIKE literal.
+        if rank || (groups && col.kind != .Int) {
+            let exact: bool = (col.within.len() == 0 || scandal_nonempty(col)) && col.areas.len() == 0
+            let filtered: bool = is_filtered(spec, c)
+            if !exact || (filtered && !(col.holds is .Some(_) && spec.scandal_filters.len() > 0 &&
+                col.one_of.len() == 0 && spec.ranges.len() == 0)) { rank = false }
+            if col.kind != .Int && (col.kind != .Str || spec.either.len() > 0 || col.measured ||
+                col.dull_without is .Some(_) || !exact || filtered) { groups = false }
+        }
     }
-    true
+    if groups && spec.order is .Some(o) {
+        let key: view Column = spec.columns[o.col]
+        groups = rank && o.distinct && spec.columns.len() >= 2 && raw && !key.uuid &&
+            (key.kind == .Str || scandal_order_key(key))
+    } else if spec.brief { groups = false }
+    // An empty measure list represents COUNT(*) alone.
+    if totals && spec.scandal_totals is .Some(summed) {
+        for c in summed {
+            let col: view Column = spec.columns[c]
+            if !col.output || col.scandal_expr == "skip" ||
+               (!col.counted && (col.kind != .Int || col.uuid ||
+                (col.unit != .None && !(col.unit == .Micros && (col.scandal_measures & 1) == 0)))) { totals = false }
+        }
+    }
+    ScandalConsumer { prefix: prefix, rank: rank, totals: totals, groups: groups, distinct: distinct && projected }
 }
 
 /// Range binding uses signed integers and timestamps in microseconds.
@@ -167,17 +157,13 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
         }
         if objstore.ScanDAL.sc_only(h, rows) != 0 { fail bad_table(f.url, "ScanDAL row selection failed") }
     }
-    // by_line includes OFFSET and only counts safe, row-preserving steps.
-    // A file prefix suffices only if every physical row reaches that Top.
-    if spec.scandal_filters.len() == 0 && !subset && spec.in_order && spec.place is .Some(_) && spec.limit_exact > 0 &&
-       spec_exact_preds(spec) && !has_scan_pred(spec) && spec.inner.len() == 0 && spec.fields.len() == 0 &&
-       !spec.columns.any(|c: Column| -> bool { c.filled || c.screened_only || c.inside == .Some(true) || c.step > 0 || (c.limits is .Some(_) && c.of is .None) }) {
+    let consumer = scandal_consumer(spec, subset)
+    if consumer.prefix {
         if objstore.ScanDAL.sc_first(h, spec.limit_exact) != 0 { fail bad_table(f.url, "ScanDAL row limit failed") }
     }
-    let aggregate: bool = !subset && spec.place is .None
     // Probe before omitting filter-only inputs. A shared crew needs the
     // ordinary projection, even when its first branch accepts totals.
-    let totals: bool = aggregate && scandal_can_total(spec) && w.sink.totals(shared, 0, .Offer)
+    let totals: bool = consumer.totals && w.sink.totals(shared, 0, .Offer)
     let count_rows: bool = totals && spec.scandal_totals is .Some(cols) && cols.len() == 0
     for c in 0..spec.columns.len() {
         let col: view Column = spec.columns[c]
@@ -222,7 +208,7 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
         let key: view Column = spec.columns[o.col]
         if key.kind == .Str && !key.counted && !key.uuid && !key.only_null {
             if !o.nulls_first { text_order = .Some(o) }
-            if !subset && !o.distinct && scandal_can_count_places(spec, o) {
+            if consumer.rank && !o.distinct {
                 let rc: i32 = objstore.ScanDAL.sc_topn(h, o.col, if o.descending { 1 } else { 0 }, if o.nulls_first { 1 } else { 0 }, o.want)
                 if rc < 0 { fail bad_table(f.url, "ScanDAL text TopN request failed") }
             }
@@ -238,7 +224,7 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
             let hi: i64 = if o.descending { std.i64.MAX } else { b }
             if objstore.ScanDAL.sc_range(h, o.col, lo, hi, 0, 0) != 0 { fail bad_table(f.url, "ScanDAL order range failed") }
         }
-        if !subset && scandal_can_count_places(spec, o) {
+        if consumer.rank {
             if o.distinct {
                 distinct = .Some(o)
             } else {
@@ -254,7 +240,7 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     let ceded: Option<u64> = w.sink.borrows(shared)
     // A text column marked once needs only its set of values. The ordinary
     // sink merges keys across partial histograms and may borrow their text.
-    let grouped: bool = aggregate && !totals && scandal_can_group(spec) && w.batch.tested.len() > 0
+    let grouped: bool = consumer.groups && !totals && w.batch.tested.len() > 0
     let once: bool = grouped && spec.columns.len() == 1 && spec.columns[0].kind == .Str && spec.columns[0].once
     let weighted: bool = false
     if grouped {
@@ -275,7 +261,7 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
             text_order = .None
         }
     }
-    if aggregate && !totals && !once && !weighted && w.sink.drops_repeats(shared) && scandal_can_distinct(spec) {
+    if consumer.distinct && !totals && !once && !weighted && w.sink.drops_repeats(shared) {
         if objstore.ScanDAL.sc_group(h, 1) != 0 { fail bad_table(f.url, "ScanDAL distinct request failed") }
     }
     let workers: u64 = if spec.in_order || i != 0 || files != plan.files.len() { 1 } else { pool.workers() }

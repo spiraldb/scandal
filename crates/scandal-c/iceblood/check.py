@@ -59,7 +59,7 @@ def query(binary, sql, key=None, *, options=(), expected_files=files, expression
             raise AssertionError(f"missing grouped Top-N for C17: {offers}")
         if key == "grouped ties" and offers != [(b"0", b"2")]:
             raise AssertionError(f"missing grouped Top-N for ties: {offers}")
-        if key in ("unordered C17", "residual text order") and offers:
+        if key in ("unordered C17", "residual text order", "residual grouped order") and offers:
             raise AssertionError(f"unsafe row limit for {key}: {offers}")
         totals = re.findall(rb"scandal total_rows=(\d+) file=(.+)", result.stderr)
         counts["total_rows"] = sum(int(n) for n, _ in totals)
@@ -220,6 +220,14 @@ def check_grouped_ties(directory):
         raise AssertionError(f"wrong grouped winners: {actual!r}")
     if counts["weighted_rows"] != 8 or not 3 <= counts["exported_rows"] < 8:
         raise AssertionError(f"expected weighted partials for all cutoff ties: {counts}")
+
+    # The residual removes the leading key. Counting groups before it runs
+    # would discard both candidates for the first surviving group.
+    sql = (f'SELECT k, s, COUNT(*) FROM "{directory}/ties_*.parquet" '
+           'WHERE k % 2 = 0 GROUP BY k, s ORDER BY k, s LIMIT 1')
+    actual, counts = query(args.patched, sql, "residual grouped order", expected_files=names)
+    if actual != query(args.native, sql) or counts["weighted_rows"] or counts["distinct_rows"] is not None:
+        raise AssertionError(f"unsafe grouped reduction: {actual!r}, {counts}")
 
 
 def check_distinct_tuples(directory):
