@@ -1,5 +1,9 @@
 //! Expression safety and UTF-8 prefix comparisons.
 
+#[cfg(feature = "arrow")]
+mod rounded;
+#[cfg(feature = "arrow")]
+pub use rounded::RoundedFloat;
 pub mod utf8_prefix_in;
 
 pub use utf8_prefix_in::{Utf8PrefixIn, Utf8PrefixInOptions};

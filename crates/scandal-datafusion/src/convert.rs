@@ -9,7 +9,7 @@ use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::ScalarFunctionExpr;
-use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal};
+use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal, TryCastExpr};
 use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr_common::physical_expr::is_volatile;
 use scandal::kernel::decimal::{self, DecimalMath, Output};
@@ -239,28 +239,47 @@ impl ExpressionConverter {
                 &mut self.0.create_execution_ctx(),
             )?));
         }
-        if let Some(cast) = any.downcast_ref::<CastExpr>() {
-            let inner = self.basic(cast.expr(), schema)?;
-            let src_dt = cast.expr().data_type(schema).ok()?;
-            let dst_dt = cast.cast_type();
-            if src_dt.is_integer() && (dst_dt.is_integer() || dst_dt.is_floating()) {
-                let field = expr.return_field(schema).ok()?;
-                let target_dtype = self.0.arrow().from_arrow_field(&field).ok()?;
-                if cast.cast_options().safe {
-                    let source = self
-                        .0
-                        .arrow()
-                        .from_arrow_datatype(&src_dt, target_dtype.nullability())
-                        .ok()?;
-                    if matches!(dst_dt, arrow_schema::DataType::Float16)
-                        || !cast_is_infallible_for_values(&source, &target_dtype)
+        let cast = if let Some(c) = any.downcast_ref::<CastExpr>() {
+            Some((c.expr(), c.cast_type(), c.cast_options().safe))
+        } else {
+            any.downcast_ref::<TryCastExpr>()
+                .map(|c| (c.expr(), c.cast_type(), true))
+        };
+        if let Some((input, dst, safe)) = cast {
+            let inner = self.basic(input, schema)?;
+            let src = input.data_type(schema).ok()?;
+            let field = expr.return_field(schema).ok()?;
+            let target = self.0.arrow().from_arrow_field(&field).ok()?;
+            let source = self
+                .0
+                .arrow()
+                .from_arrow_datatype(&src, target.nullability())
+                .ok()?;
+            if src.is_decimal() {
+                if matches!(dst, DataType::Float32 | DataType::Float64) {
+                    let decimal = source.as_decimal_opt()?;
+                    // Both conversions round only once when the integer and
+                    // power of ten fit exactly in the f64 significand.
+                    if *dst == DataType::Float64
+                        && u32::from(decimal.precision()) <= f64::DIGITS
+                        && decimal.scale().unsigned_abs() <= 22
                     {
-                        return None;
+                        return Some(Cast.new_expr(target, [inner]));
                     }
+                    return Some(scandal::expr::RoundedFloat.new_expr(target.as_ptype(), [inner]));
                 }
-                return Some(Cast.new_expr(target_dtype, [inner]));
+                if !dst.is_decimal() || !cast_is_infallible_for_values(&source, &target) {
+                    return None;
+                }
+            } else if !src.is_integer()
+                || !(dst.is_integer() || dst.is_floating())
+                || safe
+                    && (matches!(dst, DataType::Float16)
+                        || !cast_is_infallible_for_values(&source, &target))
+            {
+                return None;
             }
-            return None;
+            return Some(Cast.new_expr(target, [inner]));
         }
         let binary = any.downcast_ref::<BinaryExpr>()?;
         let left = self.basic(binary.left(), schema)?;

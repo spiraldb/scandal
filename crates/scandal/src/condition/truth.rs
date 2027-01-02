@@ -9,7 +9,8 @@ use vortex_array::scalar_fn::builtin::operators::{
     BooleanOperator, CompareOperator as Op, FloatOrder,
 };
 use vortex_array::scalar_fn::builtin::{
-    boolean::Boolean, compare::Compare, is_not_null::IsNotNull, literal::Literal, not::Not,
+    boolean::Boolean, cast::Cast, compare::Compare, is_not_null::IsNotNull, literal::Literal,
+    not::Not,
 };
 use vortex_functions::between::Between;
 use vortex_functions::is_null::IsNull;
@@ -263,6 +264,18 @@ pub(super) trait Reader {
     fn operand(&mut self, e: &BoundExpression) -> Option<Domain> {
         if let Some(value) = e.as_opt::<Literal>() {
             return Some(Domain::point(value.clone()));
+        }
+        if e.dtype().is_float()
+            && let [child] = e.children()
+            && child.dtype().is_decimal()
+        {
+            let native = e.is::<Cast>() && crate::expr::infallible_cast(e);
+            #[cfg(feature = "arrow")]
+            let native = native || e.is::<crate::expr::RoundedFloat>();
+            if native {
+                let i = self.column(child)?;
+                return Some(self.domain(i).decimal_image(e));
+            }
         }
         let i = self.column(e)?;
         Some(self.domain(i).clone())

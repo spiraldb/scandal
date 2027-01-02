@@ -51,6 +51,10 @@ A filter that remains in DataFusion can reuse a computed output by name. The `sc
 
 DataFusion pushes `WHERE` predicates into `ScandalExec` so ScanDAL can prune files, row groups, and pages and skip decoding non-filter columns for rejected rows ([The evidence lattice](../internals/evidence.md)). An exact filter drops `FilterExec`. An inexact filter prunes inside ScanDAL while `FilterExec` rechecks every row and withholds `LIMIT` from the scan. On tables with a virtual `position` column, `pos = k` and `pos IN (...)` with non-negative 64-bit integer literals restrict the scan directly, drop `FilterExec`, and do not appear in `filters`.
 
+For equality and positive literal `IN` tests on `LEFT(s, k)` or `SUBSTR(s, 1, k)`, ScanDAL matches UTF-8 prefixes in one pass. Shorter literals match whole strings. Zones in gaps between prefixes can be skipped.
+
+ScanDAL evaluates widening decimal casts and casts from decimals to `Float32` or `Float64` with Arrow rounding. A decimal cast that could overflow stays in DataFusion. [Decimal bounds](../internals/evidence.md#why-in-asks-for-more-proof) can exclude a zone without evaluating the cast on its rows.
+
 ```sql
 -- Exact: both conditions push down
 SELECT customer, amount FROM orders WHERE status = 'refunded' AND amount > 100;
@@ -132,8 +136,6 @@ Advertising order from metadata or a declaration requires:
 - For declared order, the table is a file listing rather than a table format and the column is scalar.
 - On a multi-file listing, adjacent non-empty files have monotonic resident min/max bounds, with null counts required only on nullable columns.
 - Dropping `SortPreservingMergeExec` as well as `SortExec` requires `target_partitions = 1`.
-
-For equality and positive literal `IN` tests on `LEFT(s, k)` or `SUBSTR(s, 1, k)`, ScanDAL matches UTF-8 prefixes in one pass. Shorter literals match whole strings. Zones in gaps between prefixes can be skipped.
 
 ## Runtime filters
 

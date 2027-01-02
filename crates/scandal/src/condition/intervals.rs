@@ -45,7 +45,7 @@ struct ParsedInterval {
 impl Conditions {
     pub(super) fn split_conjuncts(expr: &BoundExpression) -> Vec<BoundExpression> {
         let mut raw = Vec::new();
-        Self::collect_conjuncts(expr, &mut raw);
+        Self::collect_conjuncts(&super::decimal::lower(expr.clone()), &mut raw);
         let mut out = Vec::with_capacity(raw.len());
         for c in raw {
             Self::extract_or_common_conjuncts(&c, &mut out);

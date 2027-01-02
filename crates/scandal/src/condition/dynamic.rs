@@ -97,7 +97,9 @@ impl Snapshot {
     pub(super) fn advice(&mut self, expr: &BoundExpression) -> BoundExpression {
         #[cfg(test)]
         super::tests::REBUILDS.set(super::tests::REBUILDS.get() + 1);
-        self.node(expr, true).unwrap_or_else(|_| bound_lit(true))
+        self.node(expr, true)
+            .map(super::decimal::lower)
+            .unwrap_or_else(|_| bound_lit(true))
     }
 
     pub(crate) fn freeze(&mut self, expr: &BoundExpression) -> VortexResult<BoundExpression> {
