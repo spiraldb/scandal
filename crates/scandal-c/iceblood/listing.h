@@ -6,23 +6,20 @@ static void listing_free(listing *l) {
         if (l->fds && l->fds[i] >= 0) close(l->fds[i]);
 #ifdef IBSC_S3
         if (l->urls) curl_free(l->urls[i]);
-        if (l->suffixes && l->suffixes[i].release)
-            l->suffixes[i].release(l->suffixes[i].owner);
 #endif
         if (l->files) scandal_file_free(l->files[i]);
-    }
-    for (size_t i = 0; i < l->samples; ++i) {
-        scandal_load_free(l->loads[i]);
-        scandal_plan_free(l->plans[i]);
+        if (l->loads) scandal_load_free(l->loads[i]);
+        if (l->plans) scandal_plan_free(l->plans[i]);
     }
     free(l->objects);
     free(l->fds);
 #ifdef IBSC_S3
     free(l->urls);
     free(l->sizes);
-    free(l->suffixes);
 #endif
     free(l->files);
+    free(l->loads);
+    free(l->plans);
     free(l);
 }
 
@@ -49,7 +46,7 @@ local *ibsc_listing(ib_session *s, uint64_t max_conns) {
 
 int32_t ibsc_add(local *h, const char *path, size_t len) {
     listing *l = h->listing;
-    if (!l || h->cancelled || h->failed || l->files) return -1;
+    if (!l || h->cancelled || h->failed || l->loads) return -1;
     // An omitted object would silently change the result.
     h->failed = true;
     if (l->len == SCANDAL_MAX_FILES || !path || !len || memchr(path, 0, len)) return -1;
@@ -85,23 +82,15 @@ static bool listing_load(local *h, size_t i, uint64_t size, scandal_buffer *buf)
     scandal_file *file = ready ? scandal_format_open(format, h->session, first, &h->error) : NULL;
     scandal_format_free(format);
     if (!file) return false;
-    size_t slot = 0;
-    while (slot < l->samples && l->sample[slot] != i) ++slot;
-    if (slot == l->samples) {
+    if (l->files && i != l->sample[0] && i != l->sample[1]) {
         l->files[i] = file;
-#ifdef IBSC_S3
-        if (buf) {
-            l->suffixes[i] = *buf;
-            *buf = (scandal_buffer){0};
-        }
-#endif
         return true;
     }
-    l->loads[slot] = scandal_load_new(file, &h->config.resources, &h->error);
+    l->loads[i] = scandal_load_new(file, &h->config.resources, &h->error);
     scandal_file_free(file);
-    if (!l->loads[slot]) return false;
+    if (!l->loads[i]) return false;
     if (!buf) return true;
-    bool ok = scandal_load_supply(l->loads[slot], first, buf, &h->error);
+    bool ok = scandal_load_supply(l->loads[i], first, buf, &h->error);
     *buf = (scandal_buffer){0};
     return ok;
 }
@@ -111,8 +100,7 @@ static bool remote_listing(local *h) {
     listing *l = h->listing;
     l->urls = calloc(l->len, sizeof(*l->urls));
     l->sizes = calloc(l->len, sizeof(*l->sizes));
-    l->suffixes = calloc(l->len, sizeof(*l->suffixes));
-    if (!l->urls || !l->sizes || !l->suffixes || !remote_open(h)) return false;
+    if (!l->urls || !l->sizes || !remote_open(h)) return false;
     if (curl_multi_setopt(h->remote->multi, CURLMOPT_MAX_TOTAL_CONNECTIONS,
                           (long)h->config.reads)) return false;
     for (size_t i = 0; i < l->len; ++i) {
@@ -126,18 +114,25 @@ static bool remote_listing(local *h) {
 
 int32_t ibsc_finish(local *h) {
     listing *l = h->listing;
-    if (!l || h->cancelled || h->failed || !l->len || l->files) return -1;
+    if (!l || h->cancelled || h->failed || !l->len || l->loads) return -1;
     h->failed = true;
     h->alignment = scandal_formats_max_alignment(l->session->formats);
-    l->samples = scandal_directory_sample(l->len, l->sample);
-    l->files = calloc(l->len, sizeof(*l->files));
-    if (!l->samples || !l->files) return -1;
+    l->loads = calloc(l->len, sizeof(*l->loads));
+    l->plans = calloc(l->len, sizeof(*l->plans));
+    if (!l->loads || !l->plans) return -1;
     h->config.resources = (scandal_resources){
         .host = l->session->host, .memory = l->session->memory,
         .objects = l->objects, .objects_len = l->len
     };
     if (l->suffixes_remaining) h->config.resources.link = scandal_object_store();
     else {
+        // Only local listings know every size without fetching a suffix.
+        // Keep remote and mixed suffixes in their original load contexts.
+        l->samples = scandal_directory_sample(l->len, l->sample);
+        if (l->samples < l->len) {
+            l->files = calloc(l->len, sizeof(*l->files));
+            if (!l->files) return -1;
+        }
         h->local_io = true;
         h->config.reads = 1;
     }
@@ -169,8 +164,16 @@ int32_t ibsc_finish(local *h) {
 // Yield to Blood between polls so cancellation covers follow-up footer reads.
 static scandal_progress listing_step(local *h) {
     listing *l = h->listing;
+#ifdef IBSC_S3
+    if (l->suffixes_remaining) {
+        if (!remote_suffixes(h, NULL)) return SCANDAL_ERROR;
+        if (l->suffixes_remaining) return SCANDAL_IDLE;
+    }
+#endif
     bool idle = false;
-    for (size_t i = 0; i < l->samples; ++i) {
+    size_t count = l->files ? l->samples : l->len;
+    for (size_t slot = 0; slot < count; ++slot) {
+        size_t i = l->files ? l->sample[slot] : slot;
         scandal_load *load = l->loads[i];
         if (!load) continue;
         switch (scandal_load_step(load, &h->error)) {
@@ -178,7 +181,7 @@ static scandal_progress listing_step(local *h) {
             idle = true;
             scandal_read *read;
 #ifdef IBSC_S3
-            if (h->remote && l->urls[l->sample[i]]) {
+            if (h->remote && l->urls[i]) {
                 while (remote_capacity(h) && (read = scandal_load_next_read(load)))
                     if (!submit(h, read)) return SCANDAL_IDLE;
                 break;
@@ -198,10 +201,6 @@ static scandal_progress listing_step(local *h) {
         default: return SCANDAL_ERROR;
         }
     }
-#ifdef IBSC_S3
-    if (l->suffixes_remaining)
-        return remote_suffixes(h, NULL) ? SCANDAL_IDLE : SCANDAL_ERROR;
-#endif
     if (idle) {
 #ifdef IBSC_S3
         if (h->remote) return remote_drive(h, true) ? SCANDAL_IDLE : SCANDAL_ERROR;
@@ -214,9 +213,14 @@ static scandal_progress listing_step(local *h) {
 #ifdef IBSC_S3
     if (h->remote && l->fds) ++h->config.reads;
 #endif
-    h->plan = scandal_directory_with_columns(
-        (const scandal_plan *const *)l->plans, l->samples,
-        (const scandal_file *const *)l->files, l->len, NULL, 0, SCANDAL_NAMES_EXACT, &h->error);
+    if (l->files) {
+        const scandal_plan *sample[] = {l->plans[l->sample[0]], l->plans[l->sample[1]]};
+        h->plan = scandal_directory_with_columns(sample, l->samples,
+            (const scandal_file *const *)l->files, l->len, NULL, 0, SCANDAL_NAMES_EXACT, &h->error);
+    } else {
+        h->plan = scandal_directory_union((const scandal_plan *const *)l->plans, l->len,
+                                          NULL, 0, SCANDAL_NAMES_EXACT, &h->error);
+    }
     return h->plan ? SCANDAL_DONE : SCANDAL_ERROR;
 }
 

@@ -74,14 +74,13 @@ typedef struct listing {
 #ifdef IBSC_S3
     char **urls;
     uint64_t *sizes;
-    scandal_buffer *suffixes;
 #endif
     size_t len, capacity;
     scandal_object *objects;
     scandal_file **files;
     size_t sample[2], samples;
-    scandal_load *loads[2];
-    scandal_plan *plans[2];
+    scandal_load **loads;
+    scandal_plan **plans;
     ib_session *session;
 } listing;
 
@@ -228,11 +227,9 @@ static void fail_worker(local *h) {
 
 void ibsc_stats(local *h, uint64_t *out, size_t n) {
     counts c = h->stats;
-    // Listings count actual preads and GETs on the issuing seat. A scan
-    // range can reuse some or all of an already counted suffix.
     // Only the last DONE seat sees all issued reads. A cancelled scan has
     // no final seat, so the leader reports the cancellation snapshot.
-    if (!h->listing && h->scan && (!h->team || h->final_worker ||
+    if (h->scan && (!h->team || h->final_worker ||
                     (h == h->team->leader && atomic_load(&h->team->stopped)))) {
         scandal_stats *stats = scandal_scan_stats(h->scan);
         for (size_t i = 0; i < scandal_stats_len(stats); ++i) {
@@ -276,7 +273,7 @@ static void local_read(local *h, scandal_read *read) {
         scandal_read_fail(read, NULL, bytes("invalid local file object"));
         return;
     }
-    if (!h->scan || h->listing) {
+    if (!h->scan) {
         h->stats.reads++;
         h->stats.bytes += span.len;
     }
@@ -574,12 +571,17 @@ static int64_t load_plan(local *h, bool schema) {
         h->load = NULL;
         if (!h->plan) return -1;
     }
+    bool lazy = h->listing && h->listing->files;
     if (schema) {
-        h->whole = scandal_plan_count(h->plan).physical;
+        h->whole = lazy ? 0 : scandal_plan_count(h->plan).physical;
         return 0;
     }
-    if (h->offer && !h->place_slot && ibq_can_sum(h->builder, h->plan, h->rows_only) &&
-        (h->whole = scandal_plan_count(h->plan).physical)) return -3;
+    if (h->offer && !h->place_slot && ibq_can_sum(h->builder, h->plan, h->rows_only)) {
+        // Blood probes the sink with zero before requesting totals. A lazy
+        // directory has no count to offer until the final worker merges.
+        if (lazy) h->mode = TOTALS;
+        else if ((h->whole = scandal_plan_count(h->plan).physical)) return -3;
+    }
     return start(h) ? -1 : -2;
 }
 

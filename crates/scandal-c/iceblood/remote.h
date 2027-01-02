@@ -20,7 +20,7 @@ typedef struct transfer {
     uint64_t sent, size;
     uint32_t object;
     uint8_t *data;
-    size_t used, len, reused;
+    size_t used, len;
     char range[48];
 } transfer;
 
@@ -115,7 +115,7 @@ static size_t receive(char *data, size_t size, size_t count, void *context) {
 
 static bool start_range(local *h, transfer *t) {
     const char *url = h->listing ? h->listing->urls[t->object] : h->remote->url;
-    t->data = allocate(NULL, t->len + t->reused, h->alignment);
+    t->data = allocate(NULL, t->len, h->alignment);
     t->easy = request(url);
     return t->data && t->easy &&
            !curl_easy_setopt(t->easy, CURLOPT_RANGE, t->range) &&
@@ -164,14 +164,8 @@ static transfer *detach_transfer(local *h, CURLMsg *msg) {
     return t;
 }
 
-static void finish_transfer(local *h, CURLMsg *msg, transfer *t);
-
 static bool finish_suffix(local *h, CURLMsg *msg, scandal_buffer *out) {
     transfer *t = detach_transfer(h, msg);
-    if (t->read) {
-        finish_transfer(h, msg, t);
-        return true;
-    }
     long status = 0;
     curl_easy_getinfo(t->easy, CURLINFO_RESPONSE_CODE, &status);
     bool ok = !msg->data.result && status == 206 && valid_range(t, true);
@@ -203,13 +197,7 @@ static bool remote_suffixes(local *h, scandal_buffer *out) {
     size_t count = h->listing ? h->listing->len : 1;
     while (r->next_suffix < count && remote_capacity(h)) {
         size_t i = r->next_suffix++;
-        // Issue the sample first so its follow-up reads can overlap
-        // the remaining size discovery. Keep object indices unchanged.
-        if (h->listing) {
-            size_t samples = h->listing->samples;
-            i = i < samples ? h->listing->sample[i] : i - 1;
-            if (!h->listing->urls[i]) continue;
-        }
+        if (h->listing && !h->listing->urls[i]) continue;
         transfer *t = calloc(1, sizeof(*t));
         if (!t) return false;
         t->object = i;
@@ -245,37 +233,18 @@ static bool submit(local *h, scandal_read *read) {
         scandal_read_fail(read, NULL, bytes("invalid S3 range"));
         return false;
     }
-    // Only the curl driver accesses retained suffixes. A coalesced
-    // request can begin before the suffix and end anywhere inside it.
-    scandal_buffer *suffix = h->scan && h->listing ? &h->listing->suffixes[span.object] : NULL;
-    size_t reused = 0;
-    if (suffix && suffix->len) {
-        uint64_t start = size - suffix->len;
-        if (span.offset >= start) {
-            scandal_buffer part = {.data = suffix->data + (span.offset - start), .len = span.len};
-            if (span.len == suffix->len) {
-                part = *suffix;
-                *suffix = (scandal_buffer){0};
-            }
-            scandal_read_complete(read, NULL, &part);
-            return false;
-        }
-        if (span.offset + span.len > start) reused = span.offset + span.len - start;
+    if (!h->scan) {
+        h->stats.reads++;
+        h->stats.bytes += span.len;
     }
     transfer *t = calloc(1, sizeof(*t));
     if (!t) goto fail;
-    t->len = span.len - reused;
-    t->reused = reused;
+    t->len = span.len;
     t->object = span.object;
     t->size = size;
     snprintf(t->range, sizeof(t->range), "%" PRIu64 "-%" PRIu64,
-             span.offset, span.offset + t->len - 1);
+             span.offset, span.offset + span.len - 1);
     if (!start_range(h, t)) goto fail;
-    if (reused) memcpy(t->data + t->len, suffix->data, reused);
-    if (!h->scan || h->listing) {
-        h->stats.reads++;
-        h->stats.bytes += t->len;
-    }
     t->sent = now(NULL);
     t->read = read;
     track_transfer(r, t);
@@ -286,7 +255,8 @@ fail:
     return false;
 }
 
-static void finish_transfer(local *h, CURLMsg *msg, transfer *t) {
+static void finish_transfer(local *h, CURLMsg *msg) {
+    transfer *t = detach_transfer(h, msg);
     long status = 0;
     curl_easy_getinfo(t->easy, CURLINFO_RESPONSE_CODE, &status);
     if (msg->data.result || status != 206 || !valid_range(t, false)) {
@@ -295,7 +265,7 @@ static void finish_transfer(local *h, CURLMsg *msg, transfer *t) {
                  msg->data.result ? curl_easy_strerror(msg->data.result) : "invalid range response");
         scandal_read_fail(t->read, &t->sent, bytes(error));
     } else {
-        scandal_buffer buf = {.data = t->data, .len = t->len + t->reused, .release = free, .owner = t->data};
+        scandal_buffer buf = {.data = t->data, .len = t->len, .release = free, .owner = t->data};
         scandal_read_complete(t->read, &t->sent, &buf);
         t->data = NULL;
     }
@@ -329,7 +299,7 @@ static bool remote_drive(local *h, bool idle) {
     if (!msg) msg = curl_multi_info_read(r->multi, &remaining);
     if (idle && !running && !msg) wait_for_progress(h);
     while (msg) {
-        if (msg->msg == CURLMSG_DONE) finish_transfer(h, msg, detach_transfer(h, msg));
+        if (msg->msg == CURLMSG_DONE) finish_transfer(h, msg);
         msg = curl_multi_info_read(r->multi, &remaining);
     }
     return true;

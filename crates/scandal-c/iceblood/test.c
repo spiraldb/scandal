@@ -116,10 +116,10 @@ static void check_shared_count(const char *path, uint64_t rows) {
         assert(!ibsc_finish(h) && !ibsc_request(h, 1) && !ibsc_workers(h, 2));
         int64_t n;
         while ((n = ibsc_next(h, 127)) == -2) {}
-        assert(n == -3 && !ibsc_answer(h, 1) && ibsc_next(h, 127) == -5);
+        assert(n == -5 && !ibsc_whole(h));
         // The interior occurrence has not been read when admission opens.
         // Its exact count must still reach the single merged result.
-        assert(h->listing->files[1] && h->listing->plans[0] && h->listing->plans[1]);
+        assert(h->listing->files[1] && h->listing->plans[0] && h->listing->plans[2]);
         count_worker leader = {.handle = h}, peer = {.handle = ibsc_join(h)};
         assert(peer.handle && !ibsc_join(h));
         if (cancel) {
