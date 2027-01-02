@@ -60,7 +60,7 @@ impl ScandalTable {
                 }]);
             }
         }
-        for filter in predicates.iter().filter(|p| !p.has_residual()) {
+        for filter in predicates {
             let bound = filter.bind(self.0.plan.dtype()).map_err(crate::to_df)?;
             for clause in MembershipClause::extract_all(&bound) {
                 let [value] = clause.literals.as_slice() else {

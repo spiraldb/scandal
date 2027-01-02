@@ -23,7 +23,7 @@ use vortex_expr::ScalarFnExprExt;
 use vortex_expr::{get_item, root};
 
 use super::{
-    PushedPredicate, TranslatedFilter, expr_any, extract_physical_lit, is_lossless_binary_cast,
+    PushedPredicate, expr_any, extract_physical_lit, is_lossless_binary_cast,
     is_lossless_string_view_cast,
 };
 
@@ -252,7 +252,7 @@ pub(super) fn try_translate_substr_prefix(
     remapped: &Arc<dyn PhysicalExpr>,
     table_schema: &Schema,
     table_dtype: &DType,
-) -> Option<TranslatedFilter> {
+) -> Option<PushedPredicate> {
     let any = expr_any(remapped);
     let (col_id, field, prefix_len, needles): (FieldOrdinal, &Field, usize, Vec<&str>) =
         if let Some(bin) = any.downcast_ref::<PhysicalBinaryExpr>()
@@ -309,5 +309,5 @@ pub(super) fn try_translate_substr_prefix(
     if !matches!(bound.dtype(), DType::Bool(_)) {
         return None;
     }
-    Some(TranslatedFilter::Exact(PushedPredicate::new(vx_expr)))
+    Some(PushedPredicate::new(vx_expr))
 }

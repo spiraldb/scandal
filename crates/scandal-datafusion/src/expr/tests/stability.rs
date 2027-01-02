@@ -12,7 +12,7 @@ use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
 
 use crate::convert::ExpressionConverter;
-use crate::expr::{TranslatedFilter, translate_physical_expr};
+use crate::expr::translate_physical_expr;
 
 // Variant extraction is recognized by name. The bound signature must take precedence.
 #[test]
@@ -52,10 +52,7 @@ fn volatile_variant_call_stays_in_datafusion() -> Result<(), Box<dyn std::error:
             .expr
             .downcast_ref::<Column>()
             .is_some();
-        let pushed = matches!(
-            translate_physical_expr(&filter, &[0], &schema, &session),
-            TranslatedFilter::Exact(_)
-        );
+        let pushed = translate_physical_expr(&filter, &[0], &schema, &session).is_some();
         let converted = converter.try_convert(&call, &schema)?.is_some();
         assert_eq!(
             [converted, pushed, projected],

@@ -39,7 +39,7 @@ Each rule maps an operator onto `Query` ([Describing a query](../reference/host-
 
 | Plan shape | `Query` request | What the host still does |
 | --- | --- | --- |
-| `WHERE` or row-position filter | `filter`, or `rows` for positions | Nothing for exact conjuncts. Evaluates unpushed or inexact conjuncts. |
+| `WHERE` or row-position filter | `filter`, or `rows` for positions | Nothing for pushed conjuncts. Evaluates the others. |
 | Column and subfield pruning | `emit: Emit::Project`, or `UnnestSpec::output_fields` | Nothing (ignore unobserved `UNNEST` element fields) |
 | Computed projection (`SELECT expr`) | `emit: Emit::Project` | Nothing if all expressions push and bindings match. Evaluates residuals or aliases. |
 | `LIMIT` and `OFFSET` | `wanted: Wanted::First(limit + offset)`, or `rows` for dense slice | Nothing for one exact global slice. Otherwise slices once across partitions. |

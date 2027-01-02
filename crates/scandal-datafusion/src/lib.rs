@@ -38,8 +38,7 @@ use datafusion::common::{Result as DFResult, ScalarValue, plan_err};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::logical_expr::Expr;
 use expr::{
-    PushedPredicate, TranslatedFilter, remap_physical_expr_to_table, translate_logical_expr,
-    translate_physical_expr,
+    PushedPredicate, remap_physical_expr_to_table, translate_logical_expr, translate_physical_expr,
 };
 pub use join_counts::PreaggregateJoinCounts;
 

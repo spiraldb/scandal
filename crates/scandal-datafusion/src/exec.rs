@@ -341,9 +341,7 @@ impl AggregateSource for ScandalExec {
         next
     }
     fn can_reduce(&self) -> bool {
-        !self.positioned()
-            && !self.filters.iter().any(PushedPredicate::has_residual)
-            && !self.needs_survivor_limit()
+        !self.positioned() && !self.needs_survivor_limit()
     }
     fn aggregate_input(
         self: Arc<Self>,
@@ -377,11 +375,7 @@ impl AggregateSource for ScandalExec {
 
 impl UnnestSource for ScandalExec {
     fn unnest_input(&self) -> Option<UnnestInput<'_>> {
-        if !self.can_emit()
-            || self.limit.is_some()
-            || self.skip != 0
-            || self.filters.iter().any(PushedPredicate::has_residual)
-        {
+        if !self.can_emit() || self.limit.is_some() || self.skip != 0 {
             return None;
         }
         Some(UnnestInput {
@@ -606,7 +600,6 @@ impl ExecutionPlan for ScandalExec {
             || matches!(self.emit, ScanEmit::Aggregate(_) | ScanEmit::GroupBy(_))
             || self.top_n.is_some()
             || !self.dynamic.is_empty()
-            || self.filters.iter().any(PushedPredicate::has_residual)
         {
             return None;
         }

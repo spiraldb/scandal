@@ -276,9 +276,8 @@ async fn signed_zeros_are_distinct_sort_keys_even_under_equality() {
         )])))
         .unwrap();
     let filter = datafusion::prelude::col("k").eq(datafusion::prelude::lit(0.0_f64));
-    let predicate = crate::translate_logical_expr(&filter, &table.schema(), &table.0.session)
-        .into_predicate()
-        .unwrap();
+    let predicate =
+        crate::translate_logical_expr(&filter, &table.schema(), &table.0.session).unwrap();
     let properties = encoded
         .properties(encoded.schema(), Some, &[predicate])
         .unwrap();

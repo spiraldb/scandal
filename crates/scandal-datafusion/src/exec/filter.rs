@@ -1,7 +1,7 @@
 //! Physical filters are expressed in the output coordinates of this leaf.
 use super::*;
 use crate::rules::aggregate::substitute_proj_expr;
-use crate::{TranslatedFilter, translate_physical_expr};
+use crate::translate_physical_expr;
 
 impl ScandalExec {
     pub(super) fn push_filters(
@@ -31,27 +31,17 @@ impl ScandalExec {
                 // Other conjuncts may remain above us. They cannot guard
                 // a fallible expression evaluated inside the scan.
                 if matches!(self.emit, ScanEmit::Columns) && self.position_slot.is_none() {
-                    match translate_physical_expr(
+                    let predicate = translate_physical_expr(
                         expr,
                         &self.projection,
                         &table.schema,
                         &table.session,
-                    ) {
-                        TranslatedFilter::Exact(p) if p.is_infallible(table.plan.dtype()) => {
-                            answer.filters[i] = PushedDown::Yes;
-                            if !next.filters.contains(&p) {
-                                next.filters.push(p);
-                            }
+                    );
+                    if let Some(p) = predicate.filter(|p| p.is_infallible(table.plan.dtype())) {
+                        answer.filters[i] = PushedDown::Yes;
+                        if !next.filters.contains(&p) {
+                            next.filters.push(p);
                         }
-                        TranslatedFilter::Inexact(p) if p.is_infallible(table.plan.dtype()) => {
-                            // Keep PushedDown::No so DataFusion retains FilterExec above us,
-                            // while attaching the sound over-approximation for zone pruning.
-                            let p = p.with_residual();
-                            if !next.filters.contains(&p) {
-                                next.filters.push(p);
-                            }
-                        }
-                        _ => {}
                     }
                 }
                 continue;

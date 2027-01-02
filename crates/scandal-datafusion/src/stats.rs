@@ -66,22 +66,15 @@ impl ScandalTable {
             })
         };
         let estimate = input.map(|input| {
-            input.estimate(
-                dtype,
-                filters
-                    .iter()
-                    .filter(|p| !p.has_residual())
-                    .map(PushedPredicate::expr),
-                |field| facts(field).clone(),
-            )
+            input.estimate(dtype, filters.iter().map(PushedPredicate::expr), |field| {
+                facts(field).clone()
+            })
         });
         if let Some(estimate) = &estimate {
             let rows = precision(estimate.cardinality());
             stats.num_rows = match rows {
                 Precision::Exact(0) => Precision::Exact(0),
-                _ if dynamic || filters.iter().any(PushedPredicate::has_residual) => {
-                    rows.to_inexact()
-                }
+                _ if dynamic => rows.to_inexact(),
                 _ => rows,
             };
             if let Some(limit) = limit {
@@ -248,7 +241,6 @@ mod tests {
         };
         let filter = PushedPredicate::new(gt(col("k"), lit(0i64)));
         assert_eq!(nulls(std::slice::from_ref(&filter)), Precision::Exact(0));
-        assert_ne!(nulls(&[filter.with_residual()]), Precision::Exact(0));
         assert_eq!(nulls(&[]), Precision::Exact(1));
     }
 

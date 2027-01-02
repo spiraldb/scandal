@@ -404,7 +404,7 @@ async fn having_count_needs_every_contribution_to_the_group() -> TestResult<()> 
         } else {
             merge.input().children()[0].children()
         };
-        assert_eq!(leaves.len(), branches as usize);
+        assert_eq!(i64::try_from(leaves.len()).unwrap(), branches);
         for leaf in leaves {
             let query = leaf.downcast_ref::<ScandalExec>().unwrap().query()?;
             assert_eq!(matches!(query.wanted, Wanted::Having(_)), branches == 1);

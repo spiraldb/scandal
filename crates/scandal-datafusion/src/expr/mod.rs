@@ -51,29 +51,16 @@ fn expr_any(expr: &Arc<dyn PhysicalExpr>) -> &dyn Any {
     expr.as_ref()
 }
 
+/// A condition that ScanDAL evaluates in full, so DataFusion needs no `FilterExec` for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PushedPredicate {
     expr: Expression,
-    // DataFusion retains a FilterExec for this predicate and costs it there.
-    residual: bool,
 }
 
 impl PushedPredicate {
     #[must_use]
     pub fn new(expr: Expression) -> Self {
-        Self {
-            expr,
-            residual: false,
-        }
-    }
-
-    pub(crate) fn with_residual(mut self) -> Self {
-        self.residual = true;
-        self
-    }
-
-    pub fn has_residual(&self) -> bool {
-        self.residual
+        Self { expr }
     }
 
     /// Underlying open [`Expression`].
@@ -119,50 +106,16 @@ impl PushedPredicate {
     }
 }
 
-/// Outcome of translating a DataFusion logical or physical filter into ScanDAL.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TranslatedFilter {
-    /// ScanDAL evaluates this predicate exactly. DataFusion may drop `FilterExec`.
-    Exact(PushedPredicate),
-    /// ScanDAL returns a superset of matching rows. DataFusion retains
-    /// a residual filter for exact row semantics.
-    Inexact(PushedPredicate),
-    /// Predicate cannot be pushed down into ScanDAL.
-    Unsupported,
-}
-
-impl TranslatedFilter {
-    /// Extracts the underlying [`PushedPredicate`], if any.
-    #[must_use]
-    pub fn into_predicate(self) -> Option<PushedPredicate> {
-        match self {
-            Self::Exact(p) => Some(p),
-            Self::Inexact(p) => Some(p.with_residual()),
-            Self::Unsupported => None,
-        }
-    }
-
-    /// Returns `true` iff the filter is evaluated with exact DataFusion semantics.
-    #[must_use]
-    pub const fn is_exact(&self) -> bool {
-        matches!(self, Self::Exact(_))
-    }
-}
-
-/// Translates a DataFusion logical [`Expr`] over `table_schema` into a [`TranslatedFilter`] via
+/// Translates a DataFusion logical [`Expr`] over `table_schema` into a [`PushedPredicate`] via
 /// `create_physical_expr` + the session’s expression converter.
 #[must_use]
 pub fn translate_logical_expr(
     expr: &Expr,
     table_schema: &Schema,
     session: &VortexSession,
-) -> TranslatedFilter {
-    let Ok(df_schema) = DFSchema::try_from(table_schema.clone()) else {
-        return TranslatedFilter::Unsupported;
-    };
-    let Ok(table_dtype) = session.arrow().from_arrow_schema(table_schema) else {
-        return TranslatedFilter::Unsupported;
-    };
+) -> Option<PushedPredicate> {
+    let df_schema = DFSchema::try_from(table_schema.clone()).ok()?;
+    let table_dtype = session.arrow().from_arrow_schema(table_schema).ok()?;
     translate_logical_expr_with_cached(expr, table_schema, &df_schema, &table_dtype, session)
 }
 
@@ -174,27 +127,23 @@ pub(crate) fn translate_logical_expr_with_cached(
     df_schema: &DFSchema,
     table_dtype: &DType,
     session: &VortexSession,
-) -> TranslatedFilter {
+) -> Option<PushedPredicate> {
     let props = ExecutionProps::new();
     let planning_ctx = PhysicalPlanningContext::default();
-    let Ok(phys) = create_physical_expr(expr, df_schema, &props, &planning_ctx) else {
-        return TranslatedFilter::Unsupported;
-    };
+    let phys = create_physical_expr(expr, df_schema, &props, &planning_ctx).ok()?;
     translate_remapped_physical_expr_with_dtype(&phys, table_schema, table_dtype, session)
 }
 
 /// Translates a DataFusion physical [`PhysicalExpr`] (whose column indices refer to `projection`
-/// into `table_schema`) into a [`TranslatedFilter`] in table coordinates.
+/// into `table_schema`) into a [`PushedPredicate`] in table coordinates.
 #[must_use]
 pub fn translate_physical_expr(
     expr: &Arc<dyn PhysicalExpr>,
     projection: &[usize],
     table_schema: &Schema,
     session: &VortexSession,
-) -> TranslatedFilter {
-    let Ok(table_dtype) = session.arrow().from_arrow_schema(table_schema) else {
-        return TranslatedFilter::Unsupported;
-    };
+) -> Option<PushedPredicate> {
+    let table_dtype = session.arrow().from_arrow_schema(table_schema).ok()?;
     translate_physical_expr_with_dtype(expr, projection, table_schema, &table_dtype, session)
 }
 
@@ -206,10 +155,8 @@ pub(crate) fn translate_physical_expr_with_dtype(
     table_schema: &Schema,
     table_dtype: &DType,
     session: &VortexSession,
-) -> TranslatedFilter {
-    let Some(remapped) = remap_physical_expr_to_table(expr, projection, table_schema) else {
-        return TranslatedFilter::Unsupported;
-    };
+) -> Option<PushedPredicate> {
+    let remapped = remap_physical_expr_to_table(expr, projection, table_schema)?;
     translate_remapped_physical_expr_with_dtype(&remapped, table_schema, table_dtype, session)
 }
 
@@ -218,16 +165,15 @@ fn translate_remapped_physical_expr_with_dtype(
     table_schema: &Schema,
     table_dtype: &DType,
     session: &VortexSession,
-) -> TranslatedFilter {
+) -> Option<PushedPredicate> {
     if contains_dynamic_filter(remapped) {
-        return TranslatedFilter::Unsupported;
+        return None;
     }
 
     split_physical_conjunction(remapped)
         .into_iter()
         .map(|leaf| translate_leaf(leaf, table_schema, table_dtype, session))
-        .reduce(combine_and)
-        .unwrap_or(TranslatedFilter::Unsupported)
+        .reduce(|a, b| Some(and_pushed_predicates(a?, b?)))?
 }
 
 fn translate_leaf(
@@ -235,50 +181,17 @@ fn translate_leaf(
     table_schema: &Schema,
     table_dtype: &DType,
     session: &VortexSession,
-) -> TranslatedFilter {
+) -> Option<PushedPredicate> {
     let remapped = unwrap_lossless_string_binary_casts(remapped, table_schema);
-    if let Some(in_list_filter) =
+    if let Some(special) =
         try_translate_pure_col_in_list(&remapped, table_schema, table_dtype, session)
+            .or_else(|| try_translate_substr_prefix(&remapped, table_schema, table_dtype))
     {
-        return in_list_filter;
+        return Some(special);
     }
-    if let Some(substr_filter) = try_translate_substr_prefix(&remapped, table_schema, table_dtype) {
-        return substr_filter;
-    }
-    let Ok(Some(vx_expr)) = convert_table_expr(&remapped, table_schema, session) else {
-        return TranslatedFilter::Unsupported;
-    };
-    let Ok(bound) = vx_expr.bind(table_dtype) else {
-        return TranslatedFilter::Unsupported;
-    };
-    if !matches!(bound.dtype(), DType::Bool(_)) {
-        return TranslatedFilter::Unsupported;
-    }
-
-    TranslatedFilter::Exact(PushedPredicate::new(vx_expr))
-}
-
-fn combine_and(lhs: TranslatedFilter, rhs: TranslatedFilter) -> TranslatedFilter {
-    match (lhs, rhs) {
-        (TranslatedFilter::Exact(a), TranslatedFilter::Exact(b)) => {
-            TranslatedFilter::Exact(and_pushed_predicates(a, b))
-        }
-        (
-            TranslatedFilter::Exact(a) | TranslatedFilter::Inexact(a),
-            TranslatedFilter::Exact(b) | TranslatedFilter::Inexact(b),
-        ) => TranslatedFilter::Inexact(and_pushed_predicates(a, b)),
-        (
-            TranslatedFilter::Exact(p) | TranslatedFilter::Inexact(p),
-            TranslatedFilter::Unsupported,
-        )
-        | (
-            TranslatedFilter::Unsupported,
-            TranslatedFilter::Exact(p) | TranslatedFilter::Inexact(p),
-        ) => TranslatedFilter::Inexact(p),
-        (TranslatedFilter::Unsupported, TranslatedFilter::Unsupported) => {
-            TranslatedFilter::Unsupported
-        }
-    }
+    let vx_expr = convert_table_expr(&remapped, table_schema, session).ok()??;
+    let bound = vx_expr.bind(table_dtype).ok()?;
+    matches!(bound.dtype(), DType::Bool(_)).then(|| PushedPredicate::new(vx_expr))
 }
 
 fn and_pushed_predicates(lhs: PushedPredicate, rhs: PushedPredicate) -> PushedPredicate {

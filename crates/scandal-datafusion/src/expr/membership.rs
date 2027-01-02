@@ -17,9 +17,7 @@ use vortex_arrow::ArrowSessionExt;
 use vortex_expr::{get_item, not, root};
 use vortex_session::VortexSession;
 
-use super::{
-    PushedPredicate, TranslatedFilter, expr_any, extract_physical_lit, is_lossless_string_view_cast,
-};
+use super::{PushedPredicate, expr_any, extract_physical_lit, is_lossless_string_view_cast};
 
 /// Translates `col IN (lit_1, ..., lit_k)` (including `FixedSizeBinary(16)` UUID columns and
 /// lossless `Utf8`/`Utf8View` or `Binary`/`BinaryView` cast wrappers) directly into a pure-column
@@ -30,7 +28,7 @@ pub(super) fn try_translate_pure_col_in_list(
     table_schema: &Schema,
     table_dtype: &DType,
     session: &VortexSession,
-) -> Option<TranslatedFilter> {
+) -> Option<PushedPredicate> {
     let in_list = expr_any(remapped).downcast_ref::<PhysicalInListExpr>()?;
     if in_list.list().is_empty() {
         return None;
@@ -94,7 +92,7 @@ pub(super) fn try_translate_pure_col_in_list(
     if !matches!(bound.dtype(), DType::Bool(_)) {
         return None;
     }
-    Some(TranslatedFilter::Exact(PushedPredicate::new(vx_expr)))
+    Some(PushedPredicate::new(vx_expr))
 }
 
 fn try_unwrap_lossless_col<'a>(

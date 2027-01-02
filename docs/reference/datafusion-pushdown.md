@@ -49,7 +49,7 @@ A filter that remains in DataFusion can reuse a computed output by name. The `sc
 
 ## Filters
 
-DataFusion pushes `WHERE` predicates into `ScandalExec` so ScanDAL can prune files, row groups, and pages and skip decoding non-filter columns for rejected rows ([The evidence lattice](../internals/evidence.md)). An exact filter drops `FilterExec`. An inexact filter prunes inside ScanDAL while `FilterExec` rechecks every row and withholds `LIMIT` from the scan. On tables with a virtual `position` column, `pos = k` and `pos IN (...)` with non-negative 64-bit integer literals restrict the scan directly, drop `FilterExec`, and do not appear in `filters`.
+DataFusion pushes `WHERE` predicates into `ScandalExec` so ScanDAL can prune files, row groups, and pages and skip decoding non-filter columns for rejected rows ([The evidence lattice](../internals/evidence.md)). ScanDAL evaluates a pushed filter in full and drops its `FilterExec`. A filter that stays in DataFusion withholds `LIMIT` from the scan. On tables with a virtual `position` column, `pos = k` and `pos IN (...)` with non-negative 64-bit integer literals restrict the scan directly, drop `FilterExec`, and do not appear in `filters`.
 
 For equality and positive literal `IN` tests on `LEFT(s, k)` or `SUBSTR(s, 1, k)`, ScanDAL matches UTF-8 prefixes in one pass. Shorter literals match whole strings. Zones in gaps between prefixes can be skipped.
 
@@ -74,7 +74,7 @@ FilterExec: md5(status) < 8, ...
 
 Logical pushability, physical transfer, and execution order are separate:
 
-- **Logical eligibility at scan creation.** The adapter inspects [conditions](glossary.md#condition "One of the parts of a filter that are joined by AND.") in written order. An expression must be non-volatile, contain no runtime filter, and translate to a boolean Vortex predicate. Once an earlier condition is unpushed or inexact, any later expression that can fail at runtime is declined so it cannot error on rows the earlier condition would have dropped. For example, `md5(status) < '8' AND CAST(note AS INT) > 0` pushes neither condition, whereas `CAST(note AS INT) > 0 AND md5(status) < '8'` pushes the cast and leaves only `md5(status) < '8'` in `FilterExec`.
+- **Logical eligibility at scan creation.** The adapter inspects [conditions](glossary.md#condition "One of the parts of a filter that are joined by AND.") in written order. An expression must be non-volatile, contain no runtime filter, and translate to a boolean Vortex predicate. Once an earlier condition is unpushed, any later expression that can fail at runtime is declined so it cannot error on rows the earlier condition would have dropped. For example, `md5(status) < '8' AND CAST(note AS INT) > 0` pushes neither condition, whereas `CAST(note AS INT) > 0 AND md5(status) < '8'` pushes the cast and leaves only `md5(status) < '8'` in `FilterExec`.
 - **Physical filter transfer after scan creation.** `ScandalExec` accepts a physical parent filter only when all of these hold:
   - The condition is exact and infallible.
   - The scan emits plain columns without projecting `position`.
@@ -107,7 +107,7 @@ Direct pushdown onto `ScandalExec` requires:
 
 - For `limit` at scan creation, every `WHERE` filter is exact so no `FilterExec` remains above the scan.
 - For direct `skip`, there are no `WHERE` or `position` filters and the offset lies inside the table's known dense prefix.
-- For physical `LIMIT` pushdown (`with_fetch`), the scan must emit rows rather than aggregates and have no `top_n`, runtime filters, or inexact filters. It must also run on one partition or already carry a scan `limit` no larger than the new fetch.
+- For physical `LIMIT` pushdown (`with_fetch`), the scan must emit rows rather than aggregates and have no `top_n` or runtime filters. It must also run on one partition or already carry a scan `limit` no larger than the new fetch.
 
 DataFusion keeps parent filters above any operator with a `fetch`. The operator can still push its own filters into its inputs. For example, a Top-N can pass its runtime filter to the scan.
 
@@ -201,7 +201,7 @@ Attaching `top_n` requires:
 
 - `SortExec` has `fetch` set on one partition, or sits beneath `SortPreservingMergeExec` with a `fetch` no larger than the sort's `fetch` and no computed projection or intermediate `fetch` between them.
 - No `FilterExec`, intermediate `LIMIT`, or other row-changing operator sits between `SortExec` and `ScandalExec`.
-- `ScandalExec` emits plain columns or `emit=project(...)` with no `position` column or filter, `limit`, `skip`, `top_n`, runtime filter, or inexact filter.
+- `ScandalExec` emits plain columns or `emit=project(...)` with no `position` column or filter, `limit`, `skip`, `top_n`, or runtime filter.
 - At least the leading `ORDER BY` expression converts to an infallible, non-dynamic Vortex expression of a supported order type: primitive, boolean, UTF-8, binary, decimal, date, timestamp, or integer-backed extension.
 
 When only a leading prefix converts, `complete=false` keeps boundary ties for `SortExec`. With a fallible `WHERE` filter, ScanDAL ranks surviving rows without publishing a pruning cutoff so errors are not hidden.
@@ -283,7 +283,7 @@ Attaching `top_n` requires:
 - Exactly one `AggregateExec` in `Final` or `FinalPartitioned` mode between `SortExec` and `ScandalExec`, with a non-empty single `GROUP BY` whose keys keep their input column slots.
 - No `HAVING` filter, intermediate `fetch`, or computed `ProjectionExec` between `SortExec` and `ScandalExec`.
 - Every `ORDER BY` key at the merge is a plain column, with a leading grouping key of a supported order type. A trailing aggregate column is allowed, whereas a computed sort expression blocks the rule.
-- `ScandalExec` emits `emit=group_by(...)` with no input row slice, `position`, `limit`, `skip`, `top_n`, or inexact filter.
+- `ScandalExec` emits `emit=group_by(...)` with no input row slice, `position`, `limit`, `skip`, or `top_n`.
 
 Seeing `top_n` does not guarantee a pruning cutoff. Only the leading run of direct, non-float grouping fields drives pruning, and any fallible filter, key, or measure input disables the cutoff. Every grouped aggregate pushed by DataFusion permits reordered partials. Pushing grouped `top_n` clears any existing dynamic filter on `ScandalExec`.
 
@@ -356,7 +356,7 @@ ScandalExec: ..., projection=[customer, tag], ..., emit=unnest($tags), element_f
 Pushing `UNNEST` requires:
 
 - `with_projection_pushdown(true)` and non-hash outer partitioning.
-- A plain `ScandalExec` with no `limit`, `skip`, `position`, `top_n`, or inexact filters.
+- A plain `ScandalExec` with no `limit`, `skip`, `position`, or `top_n`.
 - Below `UnnestExec`, non-volatile projections and exact, non-dynamic Vortex filters.
 - Depth-1 expansion of list columns or list fields in structs, keeping the column count unchanged and leaving any enclosing struct intact.
 - Other input expressions disjoint from each expanded list's field path.

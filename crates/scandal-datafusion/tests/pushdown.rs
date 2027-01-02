@@ -304,9 +304,8 @@ async fn computed_projection_pushes_with_dynamic_filter_limit_and_residual() {
             "{residual_limit_sql}"
         );
 
-        // Inexact pushed filter (`has_residual == true`): narrowing projection keeping the residual's
-        // column `d` swaps below `FilterExec` into `ScandalExec(emit=project)`, and `limit` is refused
-        // below the inexact filter.
+        // A wide decimal cast rounds as Arrow does, so the scan takes the filter over in full
+        // together with the computed column and the limit.
         let dec_data = oracle
             .sql(
                 "SELECT cast(k as bigint) AS k, cast(x as bigint) AS x, \
@@ -345,48 +344,47 @@ async fn computed_projection_pushes_with_dynamic_filter_limit_and_residual() {
             )
             .unwrap();
 
-        let inexact_sql =
-            "SELECT k + x AS total, d FROM dec_t WHERE CAST(d AS DOUBLE) >= 1e20 ORDER BY total";
-        let inexact_plan = ours
-            .sql(inexact_sql)
+        let cast_sql =
+            "SELECT k + x AS total, d FROM dec_t WHERE CAST(d AS DOUBLE) >= 15 ORDER BY total";
+        let cast_plan = ours
+            .sql(cast_sql)
             .await
             .unwrap()
             .create_physical_plan()
             .await
             .unwrap();
-        let inexact_text = displayable(inexact_plan.as_ref()).indent(false).to_string();
+        let cast_text = displayable(cast_plan.as_ref()).indent(false).to_string();
         assert!(
-            inexact_text.contains("emit=project") && inexact_text.contains("FilterExec"),
-            "expected emit=project below inexact residual FilterExec:\n{inexact_text}"
+            cast_text.contains("emit=project") && !cast_text.contains("FilterExec"),
+            "expected one scan to filter and project:\n{cast_text}"
         );
         assert_eq!(
-            run_formatted(&ours, inexact_sql).await,
-            run_formatted(&oracle, inexact_sql).await,
-            "{inexact_sql}"
+            run_formatted(&ours, cast_sql).await,
+            run_formatted(&oracle, cast_sql).await,
+            "{cast_sql}"
         );
 
-        let inexact_limit_sql = "SELECT count(*) FROM (SELECT k + x AS total, d FROM dec_t WHERE CAST(d AS DOUBLE) >= 1e20 LIMIT 2)";
-        let inexact_limit_plan = ours
-            .sql(inexact_limit_sql)
+        let cast_limit_sql = "SELECT count(*) FROM (SELECT k + x AS total, d FROM dec_t WHERE CAST(d AS DOUBLE) >= 15 LIMIT 2)";
+        let cast_limit_plan = ours
+            .sql(cast_limit_sql)
             .await
             .unwrap()
             .create_physical_plan()
             .await
             .unwrap();
-        let inexact_limit_text = displayable(inexact_limit_plan.as_ref())
+        let cast_limit_text = displayable(cast_limit_plan.as_ref())
             .indent(false)
             .to_string();
         assert!(
-            inexact_limit_text.contains("FilterExec")
-                && !inexact_limit_text
-                    .lines()
-                    .any(|l| l.contains("ScandalExec") && l.contains("limit=")),
-            "inexact filter with limit must not push limit into scan:\n{inexact_limit_text}"
+            cast_limit_text
+                .lines()
+                .any(|l| l.contains("ScandalExec") && l.contains("limit=2")),
+            "expected the limit inside the scan:\n{cast_limit_text}"
         );
         assert_eq!(
-            run_formatted(&ours, inexact_limit_sql).await,
-            run_formatted(&oracle, inexact_limit_sql).await,
-            "{inexact_limit_sql}"
+            run_formatted(&ours, cast_limit_sql).await,
+            run_formatted(&oracle, cast_limit_sql).await,
+            "{cast_limit_sql}"
         );
 
         // Hash-join dynamic filter remapping through pushed projection (`emit=project`):

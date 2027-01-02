@@ -65,7 +65,7 @@ Plan excerpt with `target_partitions = 1`:
 ScandalExec: partitions=1, projection=[customer, amount], files=1, estimated_rows=..., filters=[($.status = "refunded"), ($.amount > 20i64)], limit=3
 ```
 
-When DataFusion keeps an unsupported or inexact condition, `FilterExec` stays above `ScandalExec` and pulls `limit` off the scan. An inexact condition can still appear in `filters` for pruning while `FilterExec` rechecks it:
+When DataFusion keeps a condition, `FilterExec` stays above `ScandalExec` and pulls `limit` off the scan. The other conditions still appear in `filters`:
 
 ```sql
 EXPLAIN SELECT customer

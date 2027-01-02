@@ -1,7 +1,7 @@
 //! Preserve input coordinates while removing row operators below a reduction.
 use super::{ExecutionPlan, ScandalExec};
 use crate::rules::aggregate::AggregateSource;
-use crate::{TranslatedFilter, translate_physical_expr};
+use crate::translate_physical_expr;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::limit::GlobalLimitExec;
@@ -44,15 +44,9 @@ impl ScandalExec {
                 return None;
             }
             let table = &next.table.0;
-            let TranslatedFilter::Exact(predicate) =
-                translate_physical_expr(expr, &next.projection, &table.schema, &table.session)
-            else {
-                return None;
-            };
+            let predicate =
+                translate_physical_expr(expr, &next.projection, &table.schema, &table.session)?;
             predicate.bind(table.plan.dtype()).ok()?;
-            // The full residual is still in the FilterExec chain. Once
-            // that chain binds exactly, its loose copies are redundant.
-            next.filters.retain(|p| !p.has_residual());
             next.filters.push(predicate);
         }
         // A row cap belongs to the input. Never expose it as a fetch

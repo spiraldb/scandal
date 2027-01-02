@@ -163,7 +163,7 @@ fn project(plan: &Plan, filter: Expression) -> VortexResult<Query> {
 }
 ```
 
-Bind every `vortex_expr` expression to `plan.dtype()` before `Scan::open`. Transfer ownership to ScanDAL only for exact pushed conjuncts, leaving unsupported predicates and inexact originals above the scan with their input columns in `Emit::Project`. Keep any fallible term, such as division or a checked cast, above the scan whenever an earlier guard stayed unpushed or inexact so it cannot fail on excluded rows. Here footer statistics prune the four `2026-03-13` groups, the dictionary settles `status`, and `note` is never decoded.
+Bind every `vortex_expr` expression to `plan.dtype()` before `Scan::open`. Transfer ownership to ScanDAL only for exact pushed conjuncts, leaving the others above the scan with their input columns in `Emit::Project`. Keep any fallible term, such as division or a checked cast, above the scan whenever an earlier guard stayed above it, so it cannot fail on excluded rows. Here footer statistics prune the four `2026-03-13` groups, the dictionary settles `status`, and `note` is never decoded.
 
 ```console
 $ cargo run -p tutorial-engine --bin filter

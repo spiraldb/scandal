@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use crate::{TranslatedFilter, default_scandal_session, translate_logical_expr};
+use crate::{PushedPredicate, default_scandal_session, translate_logical_expr};
 use arrow_schema::{DataType, Field, SchemaRef};
 use async_trait::async_trait;
 use datafusion::catalog::{ScanArgs, ScanResult, Session, TableProvider};
@@ -346,19 +346,12 @@ impl ScandalTable {
         &self.0.files
     }
 
-    fn translate(&self, filter: &Expr) -> TranslatedFilter {
+    fn translate(&self, filter: &Expr) -> Option<PushedPredicate> {
         // The optimizer asks with the name of the table on every column.
         let filter = &unnormalize_col(filter.clone());
         let translated = translate_logical_expr(filter, &self.0.schema, &self.0.session);
         // The type that is scanned may differ from what the schema converts back to.
-        match &translated {
-            TranslatedFilter::Exact(p) | TranslatedFilter::Inexact(p)
-                if p.bind(self.0.plan.dtype()).is_err() =>
-            {
-                TranslatedFilter::Unsupported
-            }
-            _ => translated,
-        }
+        translated.filter(|p| p.bind(self.0.plan.dtype()).is_ok())
     }
 }
 
@@ -376,33 +369,40 @@ impl TableProvider for ScandalTable {
         TableType::Base
     }
 
-    /// Exact filters are evaluated here on every row. DataFusion evaluates the others again.
+    /// A filter is evaluated here on every row or stays in DataFusion.
     fn supports_filters_pushdown(
         &self,
         filters: &[&Expr],
     ) -> Result<Vec<TableProviderFilterPushDown>> {
         // A filter that can fail may rely on those before it, so all of them have to be here in full.
         let mut guarded = true;
-        Ok(filters.iter().map(|filter| {
-            if let Some(schema) = &self.2 {
-                if crate::exec::position::restriction(schema, filter).is_some() {
-                    return TableProviderFilterPushDown::Exact;
+        Ok(filters
+            .iter()
+            .map(|filter| {
+                if let Some(schema) = &self.2 {
+                    if crate::exec::position::restriction(schema, filter).is_some() {
+                        return TableProviderFilterPushDown::Exact;
+                    }
+                    if filter
+                        .column_refs()
+                        .iter()
+                        .any(|c| c.name == *schema.field(self.0.schema.fields().len()).name())
+                    {
+                        guarded = false;
+                        return TableProviderFilterPushDown::Unsupported;
+                    }
                 }
-                if filter.column_refs().iter().any(|c| c.name == *schema.field(self.0.schema.fields().len()).name()) {
-                    guarded = false;
-                    return TableProviderFilterPushDown::Unsupported;
+                let pushed = self
+                    .translate(filter)
+                    .is_some_and(|p| guarded || p.is_infallible(self.0.plan.dtype()));
+                guarded &= pushed;
+                if pushed {
+                    TableProviderFilterPushDown::Exact
+                } else {
+                    TableProviderFilterPushDown::Unsupported
                 }
-            }
-            let translated = self.translate(filter);
-            let safe = guarded || matches!(&translated, TranslatedFilter::Exact(p) | TranslatedFilter::Inexact(p) if p.is_infallible(self.0.plan.dtype()));
-            let support = match translated {
-                TranslatedFilter::Exact(_) if safe => TableProviderFilterPushDown::Exact,
-                TranslatedFilter::Inexact(_) if safe => TableProviderFilterPushDown::Inexact,
-                _ => TableProviderFilterPushDown::Unsupported,
-            };
-            guarded &= support == TableProviderFilterPushDown::Exact;
-            support
-        }).collect())
+            })
+            .collect())
     }
 
     async fn scan(
@@ -448,15 +448,14 @@ impl TableProvider for ScandalTable {
                 });
                 continue;
             }
-            let translated = self.translate(filter);
-            // Rows that DataFusion still has to reject must not count.
-            if !translated.is_exact() {
-                if skip != 0 {
-                    return datafusion::common::plan_err!("OFFSET requires exact scan filters");
-                }
+            if let Some(predicate) = self.translate(filter) {
+                predicates.push(predicate);
+            } else if skip != 0 {
+                return datafusion::common::plan_err!("OFFSET requires exact scan filters");
+            } else {
+                // Rows that DataFusion still has to reject must not count.
                 limit = None;
             }
-            predicates.extend(translated.into_predicate());
         }
         let projection = projection.map_or_else(
             || (0..self.schema().fields().len()).collect(),

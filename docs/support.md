@@ -64,7 +64,7 @@ Iceberg partition pruning supports `identity`, `bucket`, `truncate` and `year`/`
 | Version | 56.1 | 2.0 | >= 2.2 |
 | Remote stores | Any `object_store` on `RuntimeEnv` | DuckDB `FileSystem` | `s3://`, `gs://`, `az://`, `http(s)://` |
 | Store setup | Register on `RuntimeEnv` | Load `httpfs`, set secrets | `storage_options` or `credential_provider` |
-| Filters | Exact and inexact pushdown | Static and complex expressions | Row-local `AND` conditions |
+| Filters | Static and complex expressions | Static and complex expressions | Row-local `AND` conditions |
 | [Runtime filters](reference/glossary.md#runtime-filter "A filter that a join or a Top-N produces while the scan is running.") | Dynamic join and Top-N filters | Int, string, date, decimal joins | Integer keys, semi-join bounds |
 | Aggregates | Scalar, grouped, `FILTER`, `DISTINCT` | Scalar, grouped, `FILTER`, `DISTINCT` | Opt-in, plus grouped under sliced sort |
 | Top-N | Supported leading sort keys | Stable infallible leading keys | `sort` slice, `top_k`, `bottom_k` |

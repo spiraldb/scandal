@@ -22,8 +22,8 @@ use vortex_error::{VortexResult, vortex_bail};
 use vortex_session::VortexSession;
 
 use super::{
-    PushedPredicate, TranslatedFilter, convert_dynamic_filter_to_vortex, expr_any,
-    translate_physical_expr, try_translate_pure_col_in_list,
+    PushedPredicate, convert_dynamic_filter_to_vortex, expr_any, translate_physical_expr,
+    try_translate_pure_col_in_list,
 };
 use arrow_array::Int32Array;
 use scandal::condition::{Advice, Conditions, InclusiveUpper, MembershipClause, Zone, ZoneTable};
@@ -164,9 +164,7 @@ fn repeated_build_rows_produce_one_probe_per_distinct_key() -> Result<(), Box<dy
         false,
         &schema,
     )?);
-    let Some(TranslatedFilter::Exact(pred)) =
-        try_translate_pure_col_in_list(&list, &schema, &dtype, &session)
-    else {
+    let Some(pred) = try_translate_pure_col_in_list(&list, &schema, &dtype, &session) else {
         return Err("lost exact IN filter".into());
     };
     let clauses = MembershipClause::extract_all(&pred.bind(&dtype)?);
@@ -277,8 +275,7 @@ fn decimal_cast_comparison_pushdown_edge_cases() -> VortexResult<()> {
             Operator::Eq,
             ScalarValue::Float64(Some(v)),
         );
-        let TranslatedFilter::Exact(pred) = translate_physical_expr(&e, &proj, &schema, &session)
-        else {
+        let Some(pred) = translate_physical_expr(&e, &proj, &schema, &session) else {
             vortex_bail!("expected exact float comparison");
         };
         assert_eq!(
@@ -293,9 +290,7 @@ fn decimal_cast_comparison_pushdown_edge_cases() -> VortexResult<()> {
         Operator::LtEq,
         ScalarValue::Float64(Some(-0.06)),
     );
-    let TranslatedFilter::Exact(neg_pred) =
-        translate_physical_expr(&neg_le, &proj, &schema, &session)
-    else {
+    let Some(neg_pred) = translate_physical_expr(&neg_le, &proj, &schema, &session) else {
         vortex_bail!("Expected Exact pushdown for negative Float64 cast");
     };
     assert_eq!(
@@ -309,9 +304,7 @@ fn decimal_cast_comparison_pushdown_edge_cases() -> VortexResult<()> {
         Operator::GtEq,
         ScalarValue::Float32(Some(0.06_f32)),
     );
-    let TranslatedFilter::Exact(f32_pred) =
-        translate_physical_expr(&f32_ge, &proj, &schema, &session)
-    else {
+    let Some(f32_pred) = translate_physical_expr(&f32_ge, &proj, &schema, &session) else {
         vortex_bail!("Expected Exact pushdown for Float32 cast");
     };
     assert_eq!(
@@ -325,9 +318,7 @@ fn decimal_cast_comparison_pushdown_edge_cases() -> VortexResult<()> {
         Operator::GtEq,
         ScalarValue::Decimal128(Some(625), 15, 4),
     );
-    let TranslatedFilter::Exact(wide_pred) =
-        translate_physical_expr(&dec_wide, &proj, &schema, &session)
-    else {
+    let Some(wide_pred) = translate_physical_expr(&dec_wide, &proj, &schema, &session) else {
         vortex_bail!("Expected Exact pushdown for infallible Decimal128 scale widening");
     };
     assert_eq!(
@@ -372,9 +363,7 @@ fn decimal_cast_comparison_pushdown_edge_cases() -> VortexResult<()> {
         Operator::Gt,
         ScalarValue::Decimal128(Some(600), 15, 4),
     );
-    let TranslatedFilter::Exact(gt_pred) =
-        translate_physical_expr(&dec_gt, &proj, &schema, &session)
-    else {
+    let Some(gt_pred) = translate_physical_expr(&dec_gt, &proj, &schema, &session) else {
         vortex_bail!("Expected Exact pushdown for Decimal128 scale widening >");
     };
     assert_eq!(
@@ -387,9 +376,7 @@ fn decimal_cast_comparison_pushdown_edge_cases() -> VortexResult<()> {
         Operator::Lt,
         ScalarValue::Decimal128(Some(600), 15, 4),
     );
-    let TranslatedFilter::Exact(lt_pred) =
-        translate_physical_expr(&dec_lt, &proj, &schema, &session)
-    else {
+    let Some(lt_pred) = translate_physical_expr(&dec_lt, &proj, &schema, &session) else {
         vortex_bail!("Expected Exact pushdown for Decimal128 scale widening <");
     };
     assert_eq!(
@@ -402,9 +389,7 @@ fn decimal_cast_comparison_pushdown_edge_cases() -> VortexResult<()> {
         Operator::Eq,
         ScalarValue::Decimal128(Some(600), 15, 4),
     );
-    let TranslatedFilter::Exact(eq_pred) =
-        translate_physical_expr(&dec_eq, &proj, &schema, &session)
-    else {
+    let Some(eq_pred) = translate_physical_expr(&dec_eq, &proj, &schema, &session) else {
         vortex_bail!("Expected Exact pushdown for Decimal128 scale widening =");
     };
     assert_eq!(
@@ -418,10 +403,7 @@ fn decimal_cast_comparison_pushdown_edge_cases() -> VortexResult<()> {
         Operator::GtEq,
         ScalarValue::Decimal128(Some(625), 5, 4),
     );
-    assert!(matches!(
-        translate_physical_expr(&dec_narrow, &proj, &schema, &session),
-        TranslatedFilter::Unsupported
-    ));
+    assert!(translate_physical_expr(&dec_narrow, &proj, &schema, &session).is_none());
     Ok(())
 }
 
@@ -449,10 +431,7 @@ fn decimal_cast_float64_rounds_once() -> VortexResult<()> {
     ] {
         let expr = mk_cmp(op, val);
         assert!(
-            matches!(
-                translate_physical_expr(&expr, &proj, &schema_15, &session),
-                TranslatedFilter::Exact(_)
-            ),
+            translate_physical_expr(&expr, &proj, &schema_15, &session).is_some(),
             "expected Exact for Decimal128(15, 2) {op} {val}"
         );
     }
@@ -464,8 +443,7 @@ fn decimal_cast_float64_rounds_once() -> VortexResult<()> {
         false,
     )]);
     let expr = mk_cmp(Operator::Eq, 90_071_992_547_409.94);
-    let TranslatedFilter::Exact(pred) = translate_physical_expr(&expr, &proj, &schema, &session)
-    else {
+    let Some(pred) = translate_physical_expr(&expr, &proj, &schema, &session) else {
         vortex_bail!("expected a decimal comparison");
     };
     let ty = DecimalDType::new(38, 2);
@@ -510,8 +488,7 @@ fn a_cast_declared_without_nulls_still_passes_them_on() -> Result<(), Box<dyn st
             Arc::new(PhysicalLiteral::new(ScalarValue::Float64(Some(0.5))));
         let expr: Arc<dyn PhysicalExpr> =
             Arc::new(PhysicalBinaryExpr::new(cast, Operator::Gt, limit));
-        let TranslatedFilter::Exact(pred) = translate_physical_expr(&expr, &[0], &schema, &session)
-        else {
+        let Some(pred) = translate_physical_expr(&expr, &[0], &schema, &session) else {
             return Err("expected an exact filter".into());
         };
         let array =
@@ -760,9 +737,7 @@ fn substr_prefix_and_lossless_cast_and_multikey_topk_prefix_bound()
         &false,
         &schema,
     )?;
-    let TranslatedFilter::Exact(pred) =
-        translate_physical_expr(&in_list, &[0, 1, 2], &schema, &session)
-    else {
+    let Some(pred) = translate_physical_expr(&in_list, &[0, 1, 2], &schema, &session) else {
         return Err("expected Exact prefix test for substr IN list".into());
     };
     let phones = VarBinViewArray::from_iter_nullable_str([
@@ -831,9 +806,7 @@ fn substr_prefix_and_lossless_cast_and_multikey_topk_prefix_bound()
             "13-555".into(),
         )))),
     ));
-    let TranslatedFilter::Exact(cast_pred) =
-        translate_physical_expr(&cast_eq, &[0, 1, 2], &schema, &session)
-    else {
+    let Some(cast_pred) = translate_physical_expr(&cast_eq, &[0, 1, 2], &schema, &session) else {
         return Err("expected Exact pushdown for lossless Utf8View->Utf8 cast".into());
     };
     let clauses = MembershipClause::extract_all(&cast_pred.bind(&root_dt)?);
@@ -925,11 +898,11 @@ fn substr_prefix_edge_cases_and_safe_cast_gating() -> Result<(), Box<dyn std::er
     // 1. k = 0 and start != 1 are rejected (Unsupported).
     assert_eq!(
         translate_physical_expr(&mk_substr_eq(1, 0, ""), &[0, 1, 2], &schema, &session),
-        TranslatedFilter::Unsupported
+        None
     );
     assert_eq!(
         translate_physical_expr(&mk_substr_eq(2, 2, "ab"), &[0, 1, 2], &schema, &session),
-        TranslatedFilter::Unsupported
+        None
     );
 
     // 2. Multi-byte UTF-8 ("éa"), surrogate boundary (\u{D7FF} -> \u{E000}), max char (\u{10FFFF}),
@@ -962,9 +935,7 @@ fn substr_prefix_edge_cases_and_safe_cast_gating() -> Result<(), Box<dyn std::er
     let eval_pred = |expr: &Arc<dyn PhysicalExpr>,
                      ctx: &mut vortex_array::ExecutionCtx|
      -> Result<Vec<bool>, Box<dyn std::error::Error>> {
-        let TranslatedFilter::Exact(pred) =
-            translate_physical_expr(expr, &[0, 1, 2], &schema, &session)
-        else {
+        let Some(pred) = translate_physical_expr(expr, &[0, 1, 2], &schema, &session) else {
             return Err(format!("expected Exact translation for {expr}").into());
         };
         let mask = batch
@@ -1064,8 +1035,7 @@ fn utf8_prefix_in_single_pass_handles_ascii_multibyte_short_nulls_and_dict()
     // 1. TPC-H Q22 shape: 7 ASCII 2-byte prefixes (inline BinaryView::prefix() fast path).
     let q22_needles = ["13", "31", "23", "29", "30", "18", "17"];
     let q22_expr = mk_substr_in(2, &q22_needles)?;
-    let TranslatedFilter::Exact(pred) = translate_physical_expr(&q22_expr, &[0], &schema, &session)
-    else {
+    let Some(pred) = translate_physical_expr(&q22_expr, &[0], &schema, &session) else {
         return Err("expected Exact translation for Q22 prefix IN-list".into());
     };
     let rendered = format!("{}", pred.expr());
@@ -1161,9 +1131,7 @@ fn utf8_prefix_in_single_pass_handles_ascii_multibyte_short_nulls_and_dict()
 
     // 2. ASCII prefix_len > 4 (`k = 5`, bytes-slice path).
     let long_expr = mk_substr_in(5, &["alpha", "bravo", "charl", "hi"])?;
-    let TranslatedFilter::Exact(long_pred) =
-        translate_physical_expr(&long_expr, &[0], &schema, &session)
-    else {
+    let Some(long_pred) = translate_physical_expr(&long_expr, &[0], &schema, &session) else {
         return Err("expected Exact translation for k=5 ASCII prefix IN-list".into());
     };
     let long_samples = [
@@ -1195,9 +1163,7 @@ fn utf8_prefix_in_single_pass_handles_ascii_multibyte_short_nulls_and_dict()
 
     // 3. Multi-byte UTF-8 prefixes + shorter exact_eq + empty string + NULL.
     let utf8_expr = mk_substr_in(2, &["éa", "日本", "zz", "a", ""])?;
-    let TranslatedFilter::Exact(utf8_pred) =
-        translate_physical_expr(&utf8_expr, &[0], &schema, &session)
-    else {
+    let Some(utf8_pred) = translate_physical_expr(&utf8_expr, &[0], &schema, &session) else {
         return Err("expected Exact translation for multi-byte UTF-8 prefix IN-list".into());
     };
     let utf8_samples = [
@@ -1252,8 +1218,7 @@ fn left_prefix_matches_unicode() -> Result<(), Box<dyn std::error::Error>> {
             "ab".to_owned(),
         )))),
     ));
-    let TranslatedFilter::Exact(pred) = translate_physical_expr(&eq_expr, &[0], &schema, &session)
-    else {
+    let Some(pred) = translate_physical_expr(&eq_expr, &[0], &schema, &session) else {
         return Err("expected Exact translation for LEFT(s, 2) = 'ab'".into());
     };
     let root_dt = session.arrow().from_arrow_schema(&schema)?;
@@ -1277,10 +1242,7 @@ fn left_prefix_matches_unicode() -> Result<(), Box<dyn std::error::Error>> {
             "日本".to_owned(),
         )))),
     ));
-    assert!(matches!(
-        translate_physical_expr(&mb_eq, &[0], &schema, &session),
-        TranslatedFilter::Exact(_)
-    ));
+    assert!(translate_physical_expr(&mb_eq, &[0], &schema, &session).is_some());
 
     // LEFT(s, 0) and LEFT(s, -1) must stay Unsupported.
     for bad_k in [0_i64, -1_i64] {
@@ -1301,7 +1263,7 @@ fn left_prefix_matches_unicode() -> Result<(), Box<dyn std::error::Error>> {
         ));
         assert_eq!(
             translate_physical_expr(&bad_eq, &[0], &schema, &session),
-            TranslatedFilter::Unsupported
+            None
         );
     }
     Ok(())
@@ -1327,9 +1289,7 @@ fn decimal32_decimal64_and_not_eq_cast_comparison() -> Result<(), Box<dyn std::e
         Operator::NotEq,
         Arc::new(PhysicalLiteral::new(ScalarValue::Float64(Some(1.25)))),
     ));
-    let TranslatedFilter::Exact(pred_d32) =
-        translate_physical_expr(&neq_d32, &[0, 1], &schema, &session)
-    else {
+    let Some(pred_d32) = translate_physical_expr(&neq_d32, &[0, 1], &schema, &session) else {
         return Err("expected Exact translation for CAST(d32 AS Float64) != 1.25".into());
     };
     assert!(pred_d32.bind(&root_dt).is_ok());
@@ -1349,9 +1309,7 @@ fn decimal32_decimal64_and_not_eq_cast_comparison() -> Result<(), Box<dyn std::e
             4,
         ))),
     ));
-    let TranslatedFilter::Exact(pred_d64) =
-        translate_physical_expr(&neq_d64, &[0, 1], &schema, &session)
-    else {
+    let Some(pred_d64) = translate_physical_expr(&neq_d64, &[0, 1], &schema, &session) else {
         return Err("expected Exact translation for CAST(d64 AS Decimal128) != 2.5000".into());
     };
     assert!(pred_d64.bind(&root_dt).is_ok());
@@ -1369,7 +1327,7 @@ fn decimal32_decimal64_and_not_eq_cast_comparison() -> Result<(), Box<dyn std::e
             1.000_000_2_f32,
         )))),
     ));
-    assert!(translate_physical_expr(&neq_d32_f32, &[0, 1], &schema, &session).is_exact());
+    assert!(translate_physical_expr(&neq_d32_f32, &[0, 1], &schema, &session).is_some());
     Ok(())
 }
 

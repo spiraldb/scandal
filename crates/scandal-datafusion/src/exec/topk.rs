@@ -69,7 +69,6 @@ fn attach(
             || scan.skip != 0
             || scan.top_n.is_some()
             || (!merged && !scan.dynamic.is_empty())
-            || scan.filters.iter().any(|p| p.has_residual())
         {
             return Ok(None);
         }

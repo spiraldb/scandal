@@ -31,8 +31,7 @@ use vortex_session::VortexSession;
 
 use super::opaque::{DataFusionExprFn, input_indices, physical_expr_options};
 use super::{
-    PushedPredicate, TranslatedFilter, and_pushed_predicates, expr_any,
-    remap_physical_expr_to_table, translate_leaf,
+    PushedPredicate, and_pushed_predicates, expr_any, remap_physical_expr_to_table, translate_leaf,
 };
 
 /// Returns `true` iff `expr` contains a DataFusion runtime `DynamicFilterPhysicalExpr`.
@@ -298,17 +297,11 @@ impl SharedDynamicState {
             let translated = eff_dtype.and_then(|dtype| {
                 let remapped =
                     remap_physical_expr_to_table(conj, &self.compact_projection, eff_schema)?;
-                Some(translate_leaf(&remapped, eff_schema, dtype, &self.session))
+                translate_leaf(&remapped, eff_schema, dtype, &self.session)
             });
-            match translated.unwrap_or(TranslatedFilter::Unsupported) {
-                TranslatedFilter::Exact(pred) | TranslatedFilter::Inexact(pred) => {
-                    native_parts.push(pred.expr().clone());
-                    continue;
-                }
-                TranslatedFilter::Unsupported => {}
-            }
-
-            if let Some(predicate) = self.opaque_predicate(conj) {
+            if let Some(pred) = translated {
+                native_parts.push(pred.expr().clone());
+            } else if let Some(predicate) = self.opaque_predicate(conj) {
                 opaque_parts.push(predicate);
             }
         }

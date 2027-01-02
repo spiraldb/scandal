@@ -53,7 +53,7 @@ impl ScandalExec {
             || self
                 .filters
                 .iter()
-                .any(|p| p.has_residual() || !p.is_infallible(self.table.0.plan.dtype()))
+                .any(|p| !p.is_infallible(self.table.0.plan.dtype()))
             || !self.schema.field(0).data_type().is_integer()
         {
             return None;

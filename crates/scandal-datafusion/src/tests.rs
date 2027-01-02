@@ -1,6 +1,6 @@
 use crate::rules::AggregatePushdownRule;
 use crate::rules::aggregate::AggregateSource;
-use crate::{TranslatedFilter, translate_physical_expr};
+use crate::translate_physical_expr;
 use datafusion::common::{ScalarValue, config::ConfigOptions};
 use datafusion::functions_aggregate::min_max::max_udaf;
 use datafusion::logical_expr::Operator;
@@ -391,14 +391,12 @@ async fn reduce_exact_physical_filters() -> datafusion::common::Result<()> {
         lit(10i64),
         &batch.schema(),
     )?;
-    let TranslatedFilter::Exact(bound) =
-        translate_physical_expr(&loose, &[0], &batch.schema(), &table.0.session)
+    let Some(bound) = translate_physical_expr(&loose, &[0], &batch.schema(), &table.0.session)
     else {
         panic!("integer bound")
     };
-    let advisory = TranslatedFilter::Inexact(bound).into_predicate().unwrap();
     let mut table = table;
-    for (project, residual, deletes) in [
+    for (project, pushed, deletes) in [
         (false, false, false),
         (true, false, false),
         (true, true, false),
@@ -415,11 +413,7 @@ async fn reduce_exact_physical_filters() -> datafusion::common::Result<()> {
                 .unwrap(),
             );
         }
-        let filters = if residual {
-            vec![advisory.clone()]
-        } else {
-            vec![]
-        };
+        let filters = if pushed { vec![bound.clone()] } else { vec![] };
         let scan = ScandalExec::try_new(table.clone(), vec![0], filters, None, 1)?;
         let schema = scan.schema();
         let predicate = binary(col("k", &schema)?, Operator::Gt, lit(49999i64), &schema)?;
