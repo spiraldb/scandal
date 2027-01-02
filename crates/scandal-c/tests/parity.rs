@@ -53,6 +53,23 @@ fn fixture() -> scandal_plan {
     }
 }
 
+#[test]
+fn cloned_plan_retains_binding_until_last_handle_is_freed() {
+    let binding = fixture();
+    let plan = Arc::downgrade(&binding.plan);
+    let original = Box::into_raw(Box::new(binding));
+    // SAFETY: Each handle is used only while live and freed exactly once.
+    unsafe {
+        let retained = scandal_plan_clone(original);
+        assert!(!retained.is_null());
+        scandal_plan_free(original);
+        assert!(plan.upgrade().is_some());
+        assert_eq!(scandal_plan_positions(retained), 5);
+        scandal_plan_free(retained);
+    }
+    assert!(plan.upgrade().is_none());
+}
+
 extern "C" fn now(_: *mut c_void) -> u64 {
     0
 }
