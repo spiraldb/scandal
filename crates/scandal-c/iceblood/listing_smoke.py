@@ -44,6 +44,8 @@ def check(native, patched, root):
 
         # Each tiny file fits in its suffix. The interior footer is served
         # from that GET and must not appear as another physical read.
+        result = query(f"SELECT COUNT(*) FROM read_parquet([{files}])")
+        assert result.returncode == 0 and result.stdout.splitlines()[1:] == [b"5"], result
         assert b"scandal reads=3 bytes=" in result.stderr, result.stderr
 
         # Remote object indices are sparse. Revisit both a local and a remote
