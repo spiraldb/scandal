@@ -129,7 +129,8 @@ int32_t ibsc_finish(local *h) {
         // Only local listings know every size without fetching a suffix.
         // Keep remote and mixed suffixes in their original load contexts.
         l->samples = scandal_directory_sample(l->len, l->sample);
-        if (l->samples < l->len) {
+        const char *merge = getenv("SCANDAL_UNION_SCHEMA");
+        if (l->samples < l->len && (!merge || strcmp(merge, "1"))) {
             l->files = calloc(l->len, sizeof(*l->files));
             if (!l->files) return -1;
         }
