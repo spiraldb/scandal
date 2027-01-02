@@ -1319,19 +1319,27 @@ impl File {
                     {
                         lanes = 1;
                     }
-                    let batch = if matches!(out, Output::Project(_)) {
+                    let dictionary = if lanes > 1 && matches!(out, Output::Project(_)) {
+                        self.text_dictionary(&live)
+                    } else {
+                        None
+                    };
+                    let batch = if dictionary.is_some() {
+                        program.batch
+                    } else if matches!(out, Output::Project(_)) {
                         d.batch(live.len(), lanes)
                     } else {
                         live.len().div_ceil(lanes as u64)
                     };
                     let spans = if live.len() > batch {
-                        let spans = self.spans(&live, batch);
+                        let spans = self.spans(&live, batch, dictionary);
                         lanes = lanes.min(spans.len());
                         if matches!(out, Output::Project(_)) {
                             self.compact(d, i, &live, Some(batch), &mut vec![])?;
                         }
                         spans
                     } else {
+                        lanes = 1;
                         Vec::new()
                     };
                     assert!(

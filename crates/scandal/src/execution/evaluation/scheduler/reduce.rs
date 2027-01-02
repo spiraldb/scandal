@@ -2,12 +2,36 @@
 use super::*;
 use crate::kernel::project::Evaluated;
 use vortex_array::arrays::{Dict, dict::DictArraySlotsExt};
+use vortex_array::dtype::DType;
 use vortex_array::{ArrayEq, EqMode, ExecutionCtx};
 
 impl File {
+    // Each host batch exports its dictionary again, even when the slices
+    // share storage. Only projected pages with surviving rows incur that cost.
+    pub(super) fn text_dictionary(&self, live: &RowSet) -> Option<usize> {
+        let span = live.bounds()?;
+        (0..self.known.len()).find(|&col| {
+            matches!(self.cols[col].1.dtype(), DType::Utf8(_) | DType::Binary(_))
+                && self.live_pages(col, &span, live).any(|j| {
+                    self.known[col][j].get().is_some_and(|slot| {
+                        slot.lock().as_ref().is_some_and(|p| p.array.is::<Dict>())
+                    })
+                })
+        })
+    }
+
     // Bound assembly by surviving rank. Use the last page end that
     // fits, even if the preceding pages lost all their rows.
-    pub(super) fn spans(&self, live: &RowSet, batch: u64) -> Vec<Range<u64>> {
+    pub(super) fn spans(
+        &self,
+        live: &RowSet,
+        batch: u64,
+        dictionary: Option<usize>,
+    ) -> Vec<Range<u64>> {
+        let boundaries = match dictionary {
+            Some(col) => &self.known[col..=col],
+            None => &self.known[..],
+        };
         let ranks = live.ranks();
         let mut spans = Vec::with_capacity(live.len().div_ceil(batch) as usize);
         let mut at = 0;
@@ -17,7 +41,7 @@ impl File {
                 live.bounds().unwrap().end
             } else {
                 let limit = ranks.select(at + batch).unwrap();
-                self.known
+                boundaries
                     .iter()
                     .filter_map(|pages| {
                         let i = pages.partition_point(|p| p.rows.end <= limit);
