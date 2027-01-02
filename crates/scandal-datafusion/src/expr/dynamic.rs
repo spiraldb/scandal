@@ -31,7 +31,7 @@ use vortex_expr::traversal::{NodeExt, Transformed as VortexTransformed};
 use vortex_expr::{Expression, and_collect, get_item, lit, root};
 use vortex_session::VortexSession;
 
-use super::opaque::{DataFusionExprFn, SelectivityGate, input_indices, physical_expr_options};
+use super::opaque::{DataFusionExprFn, input_indices, physical_expr_options};
 use super::topk::extract_topk_lex_prefix_bound;
 use super::{
     PushedPredicate, TranslatedFilter, and_pushed_predicates, expr_any,
@@ -82,15 +82,6 @@ struct CachedSnapshot {
     override_mask: u64,
     native: Expression,
     opaque: Expression,
-    gate: Arc<SelectivityGate>,
-}
-
-#[derive(Default)]
-struct DynamicCache {
-    /// Highest generation observed and its single shared selectivity gate.
-    latest_gate: Option<(u64, Arc<SelectivityGate>)>,
-    /// Most recent translated snapshot (never regresses to an older generation).
-    snapshot: Option<CachedSnapshot>,
 }
 
 struct SharedDynamicState {
@@ -103,7 +94,7 @@ struct SharedDynamicState {
     compact_dtype: Option<DType>,
     projected_schema: SchemaRef,
     session: VortexSession,
-    cached: Mutex<DynamicCache>,
+    cached: Mutex<Option<CachedSnapshot>>,
 }
 
 impl SharedDynamicState {
@@ -139,37 +130,13 @@ impl SharedDynamicState {
             compact_dtype,
             projected_schema: Arc::clone(projected_schema),
             session: session.clone(),
-            cached: Mutex::new(DynamicCache::default()),
+            cached: Mutex::new(None),
         }
-    }
-
-    fn is_gate_disabled(&self, generation: u64) -> bool {
-        self.cached
-            .lock()
-            .latest_gate
-            .as_ref()
-            .is_some_and(|(g, gate)| *g == generation && gate.is_disabled())
-    }
-
-    fn gate_for_generation(&self, generation: u64) -> Arc<SelectivityGate> {
-        let mut cache = self.cached.lock();
-        if let Some((g, gate)) = &cache.latest_gate {
-            if *g == generation {
-                return Arc::clone(gate);
-            }
-            if *g > generation {
-                // Stale generation: never regress `latest_gate`.
-                return Arc::new(SelectivityGate::default());
-            }
-        }
-        let gate = Arc::new(SelectivityGate::default());
-        cache.latest_gate = Some((generation, Arc::clone(&gate)));
-        gate
     }
 
     fn store_snapshot(&self, snap: CachedSnapshot) -> CachedSnapshot {
         let mut cache = self.cached.lock();
-        if let Some(existing) = &cache.snapshot {
+        if let Some(existing) = cache.as_ref() {
             if existing.generation > snap.generation {
                 // Never overwrite a newer generation with a stale snapshot.
                 return snap;
@@ -180,17 +147,13 @@ impl SharedDynamicState {
                 return existing.clone();
             }
         }
-        cache.snapshot = Some(snap.clone());
+        *cache = Some(snap.clone());
         snap
     }
 
     // An opaque snapshot conjunct (e.g. a hash probe) should materialize
     // only its own columns, even if the live source declares more inputs.
-    fn opaque_predicate(
-        &self,
-        conj: &Arc<dyn PhysicalExpr>,
-        gate: &Arc<SelectivityGate>,
-    ) -> Option<Expression> {
+    fn opaque_predicate(&self, conj: &Arc<dyn PhysicalExpr>) -> Option<Expression> {
         let indices = input_indices(conj);
         if indices.is_empty() {
             return None;
@@ -211,11 +174,7 @@ impl SharedDynamicState {
             Arc::new(Field::new("predicate", DataType::Boolean, true)),
             DType::Bool(Nullability::Nullable),
         )?;
-        let is_hash_lookup = expr_any(conj).is::<HashTableLookupExpr>();
-        options.dynamic_hash_lookup = is_hash_lookup;
-        if is_hash_lookup {
-            options.selectivity_gate = Some(Arc::clone(gate));
-        }
+        options.dynamic_hash_lookup = expr_any(conj).is::<HashTableLookupExpr>();
         Some(DataFusionExprFn.new_expr(options, inputs))
     }
 
@@ -258,7 +217,7 @@ impl SharedDynamicState {
         }
         {
             let guard = self.cached.lock();
-            if let Some(cached) = guard.snapshot.as_ref()
+            if let Some(cached) = guard.as_ref()
                 && cached.generation == generation
                 && cached.override_mask == override_mask
             {
@@ -266,15 +225,12 @@ impl SharedDynamicState {
             }
         }
 
-        let gate = self.gate_for_generation(generation);
-
         let Ok(snapshot) = snapshot_physical_expr(Arc::clone(&self.expression)) else {
             return Ok(self.store_snapshot(CachedSnapshot {
                 generation,
                 override_mask,
                 native: lit(true),
                 opaque: lit(true),
-                gate,
             }));
         };
         if let Some(l) = expr_any(&snapshot).downcast_ref::<PhysicalLiteral>()
@@ -285,7 +241,6 @@ impl SharedDynamicState {
                 override_mask,
                 native: lit(false),
                 opaque: lit(true),
-                gate,
             }));
         }
 
@@ -332,17 +287,13 @@ impl SharedDynamicState {
                             override_mask,
                             native: lit(false),
                             opaque: lit(true),
-                            gate,
                         }));
                     }
                     _ => {}
                 }
             }
-            // Keep HashTableLookupExpr in the separate opaque conjunct so
-            // ScanDAL can evaluate cheap native bounds first
-            // and the selectivity circuit breaker can disable probing cleanly.
             if expr_any(conj).is::<HashTableLookupExpr>()
-                && let Some(predicate) = self.opaque_predicate(conj, &gate)
+                && let Some(predicate) = self.opaque_predicate(conj)
             {
                 opaque_parts.push(predicate);
                 continue;
@@ -388,7 +339,7 @@ impl SharedDynamicState {
                 }
             }
 
-            if let Some(predicate) = self.opaque_predicate(conj, &gate) {
+            if let Some(predicate) = self.opaque_predicate(conj) {
                 opaque_parts.push(predicate);
             }
         }
@@ -402,7 +353,6 @@ impl SharedDynamicState {
             override_mask,
             native,
             opaque,
-            gate,
         }))
     }
 }
@@ -411,7 +361,7 @@ impl SharedDynamicState {
 enum DynamicFilterKind {
     /// Cheap native comparisons / `BETWEEN` / TopK bounds.
     NativeBounds,
-    /// Expensive opaque probes (`HashTableLookupExpr`) with selectivity circuit breaker.
+    /// Separate the probe for independent pricing and bitmap pruning.
     OpaqueLookup,
 }
 
@@ -434,13 +384,7 @@ impl fmt::Display for ScandalDynamicFilterSource {
 
 impl DynamicExpressionSource for ScandalDynamicFilterSource {
     fn generation(&self) -> u64 {
-        let base = snapshot_generation(&self.shared.expression);
-        match self.kind {
-            DynamicFilterKind::NativeBounds => base,
-            DynamicFilterKind::OpaqueLookup => {
-                base.wrapping_mul(2) | u64::from(self.shared.is_gate_disabled(base))
-            }
-        }
+        snapshot_generation(&self.shared.expression)
     }
 
     fn current(&self, scope: &DType) -> VortexResult<BoundExpression> {
@@ -449,12 +393,7 @@ impl DynamicExpressionSource for ScandalDynamicFilterSource {
             DynamicFilterKind::NativeBounds => {
                 find_between(snap.native.bind(scope)?).map(prepare_membership)
             }
-            DynamicFilterKind::OpaqueLookup => {
-                if snap.gate.is_disabled() {
-                    return lit(true).bind(scope);
-                }
-                snap.opaque.bind(scope)
-            }
+            DynamicFilterKind::OpaqueLookup => snap.opaque.bind(scope),
         }
     }
 }

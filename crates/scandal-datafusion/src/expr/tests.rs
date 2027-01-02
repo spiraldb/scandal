@@ -21,7 +21,6 @@ use vortex_buffer::Buffer;
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_session::VortexSession;
 
-use super::opaque::{HASH_LOOKUP_SAMPLE_ROWS, SelectivityGate};
 use super::{
     PushedPredicate, TranslatedFilter, convert_dynamic_filter_to_vortex, expr_any,
     translate_physical_expr, try_translate_pure_col_in_list,
@@ -465,30 +464,6 @@ fn decimal_cast_float64_exact_and_inexact_verification() -> VortexResult<()> {
     ));
 
     Ok(())
-}
-
-#[test]
-fn selectivity_gate_trips_for_non_selective_and_keeps_selective_active() {
-    // Selective probe (25% pass rate) stays active even well past the sample window.
-    let selective = SelectivityGate::default();
-    for _ in 0..4 {
-        selective.record(HASH_LOOKUP_SAMPLE_ROWS / 2, HASH_LOOKUP_SAMPLE_ROWS / 8);
-    }
-    assert!(!selective.is_disabled());
-
-    // Non-selective probe (60% pass rate) stays active until the sample window is
-    // reached, then trips permanently.
-    let non_selective = SelectivityGate::default();
-    non_selective.record(
-        HASH_LOOKUP_SAMPLE_ROWS / 2,
-        HASH_LOOKUP_SAMPLE_ROWS * 3 / 10,
-    );
-    assert!(!non_selective.is_disabled());
-    non_selective.record(
-        HASH_LOOKUP_SAMPLE_ROWS / 2,
-        HASH_LOOKUP_SAMPLE_ROWS * 3 / 10,
-    );
-    assert!(non_selective.is_disabled());
 }
 
 #[test]
@@ -1233,9 +1208,7 @@ fn left_prefix_translates_to_exact_utf8_range() -> Result<(), Box<dyn std::error
         let bad_eq: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
             bad_fn,
             Operator::Eq,
-            Arc::new(PhysicalLiteral::new(ScalarValue::Utf8(Some(
-                "".to_owned(),
-            )))),
+            Arc::new(PhysicalLiteral::new(ScalarValue::Utf8(Some("".to_owned())))),
         ));
         assert_eq!(
             translate_physical_expr(&bad_eq, &[0], &schema, &session),

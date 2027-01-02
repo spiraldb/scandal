@@ -135,7 +135,7 @@ Advertising order from metadata or a declaration requires:
 
 ## Runtime filters
 
-`ScandalExec` subscribes to live [runtime filters](glossary.md#runtime-filter "A filter that a join or a Top-N produces while the scan is running.") from `HashJoinExec` and `SortExec` above it to prune files, row groups, and pages ([Runtime filters](../internals/runtime-filters.md)). When a single-column integer hash join supplies a build-side key-range bitmap on a bare column of matching integer type, ScanDAL can also probe that bitmap to skip key gaps.
+`ScandalExec` subscribes to live [runtime filters](glossary.md#runtime-filter "A filter that a join or a Top-N produces while the scan is running.") from `HashJoinExec` and `SortExec` above it to prune files, row groups, and pages ([Runtime filters](../internals/runtime-filters.md)). When a single-column integer hash join supplies a build-side key-range bitmap on a bare column of matching integer type, ScanDAL can also probe that bitmap to skip key gaps. ScanDAL prices row-level hash probes separately from the key bounds, using the cost and rejection measured for the current filter.
 
 ```sql
 SELECT o.amount FROM small_customers c JOIN orders o ON c.customer_id = o.customer_id;
