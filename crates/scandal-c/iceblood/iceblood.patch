@@ -10,7 +10,7 @@
 +    fn sc_cancel(h: u64) = "ibsc_cancel"
 +    fn sc_stats(h: u64, mut counts: [u64]) = "ibsc_stats"
 +    fn sc_open(session: u64, path: [u8]) -> u64 = "ibsc_open"
-+    fn sc_listing(session: u64, capacity: u64) -> u64 = "ibsc_listing"
++    fn sc_scan(bound: u64, budget: u64, capacity: u64, files: u64) -> u64 = "ibsc_scan"
 +    fn sc_add(h: u64, path: [u8]) -> i32 = "ibsc_add"
 +    fn sc_finish(h: u64) -> i32 = "ibsc_finish"
 +    fn sc_field(h: u64, index: u64, mut name: [u8]) -> i32 = "ibsc_field"
@@ -61,26 +61,11 @@
  }
 --- a/pkg/scan/sched.blood
 +++ b/pkg/scan/sched.blood
-@@ -49,2 +49,3 @@
- priv struct Local {
-+    priv scandal_session: u64 = 0,
-     priv parked: Vec<Option<Parked>>,
-@@ -275,2 +276,3 @@
+@@ -275,2 +275,3 @@
  priv struct State {
 +    priv scandal: Option<ScandalScan> = .None,
      priv next_file: u64,
-@@ -606,2 +608,5 @@
- {
-+    let session: u64 = objstore.ScanDAL.sc_session(if plans.len() > 0 { plans[0].opt.memory } else { 0 })
-+    if session == 0 { fail bad_table("", "ScanDAL session allocation failed") }
-+    defer objstore.ScanDAL.sc_free(session)
-     let states: Vec<State> = Vec.new_linear<State>()
-@@ -641,3 +646,3 @@
-         pool.with<()>(k, |mut io: objstore.Loop| {
--            let net = Local { parked: [], free: [], coming: 0, asked: 0, slots: pool.cfg.max_conns / pool.callers(), helper: !pool.crew.calls_out(k), file: Vec.new_linear<std.sync.Shared<std.os.Fd>>(), map: Vec.new_linear<std.ReadMap>(), walked: Vec.new_linear<std.sync.Shared<parquet.WalkedMap>>(), meta: Vec.new_linear<std.sync.Shared<parquet.FileMetaData>>(), meta_prep: Vec.new_linear<std.sync.Shared<FilePrep>>(), scan_metas: scan_metas.share(), held: Vec.new_linear<std.ReadMap>(), held_count: held_count.share(), multi_plan: plans.len() > 1 }
-+            let net = Local { scandal_session: session, parked: [], free: [], coming: 0, asked: 0, slots: pool.cfg.max_conns / pool.callers(), helper: !pool.crew.calls_out(k), file: Vec.new_linear<std.sync.Shared<std.os.Fd>>(), map: Vec.new_linear<std.ReadMap>(), walked: Vec.new_linear<std.sync.Shared<parquet.WalkedMap>>(), meta: Vec.new_linear<std.sync.Shared<parquet.FileMetaData>>(), meta_prep: Vec.new_linear<std.sync.Shared<FilePrep>>(), scan_metas: scan_metas.share(), held: Vec.new_linear<std.ReadMap>(), held_count: held_count.share(), multi_plan: plans.len() > 1 }
-             io.begin()
-@@ -922,2 +927,20 @@
+@@ -922,2 +923,20 @@
  ) -> Step needs { std.sys.Fs, objstore.Host } {
 +    if plan.files.len() > 0 && plan.files[0].format == .Scandal && !pool.stopped() {
 +        let joined: Option<ScandalScan> = lock.with(|mut s: State| -> Option<ScandalScan> {
@@ -101,16 +86,16 @@
 +        }
 +    }
      if plan.spec.brief && w.sink.full(shared) {
-@@ -1018,3 +1041,7 @@
+@@ -1018,3 +1037,7 @@
          .File(i) => {
 -            try { start_file(mut w, shared, mut io, mut net, lock, plan, pool, i)? } catch { e => abort_scan(lock, pool.crew, e) }
 +            if plan.files[i].format != .Scandal {
 +                try { start_file(mut w, shared, mut io, mut net, lock, plan, pool, i)? } catch { e => abort_scan(lock, pool.crew, e) }
 +            } else {
-+                try { scandal_file(mut w, shared, lock, plan, pool, i, net.scandal_session)? } catch { e => abort_scan(lock, pool.crew, e) }
++                try { scandal_file(mut w, shared, lock, plan, pool, i)? } catch { e => abort_scan(lock, pool.crew, e) }
 +            }
          }
-@@ -1180,2 +1207,8 @@
+@@ -1180,2 +1203,8 @@
      if opens {
 +        // Claim the entire listing before another caller can take a file.
 +        if s.next_file == 0 && scandal_listing(plan) {
@@ -128,19 +113,27 @@
 +    pub scandal_small: bool = false,
 +    pub scandal_validate: bool = false,
      pub field_id: i32,
-@@ -234,2 +237,5 @@
+@@ -234,2 +238,5 @@
  pub struct ScanSpec {
 +    pub scandal_extreme_order: bool = false,
 +    pub scandal_totals: Option<Vec<u64>> = .None,
 +    pub scandal_filters: Vec<str> = [],
      pub columns: Vec<Column>,
-@@ -1082,2 +1087,5 @@
+@@ -489,2 +496,3 @@
+ pub enum Format {
++    Scandal
+     Parquet
+@@ -514,2 +522,3 @@
+ pub struct DataFile {
++    pub scandal_binding: u64 = 0,
+     pub url: str,
+@@ -1082,2 +1091,5 @@
  pub fn ScanOptions.takes(o: ScanOptions, s: Shortcut) -> bool {
 +    // Joined winners, complete groups and sort elimination require additional
 +    // scan guarantees. Keep these operations in the executor.
 +    if s is .JoinedWinners | .CompleteGroups | .SortElim { return false }
      // Asked for every file, and going through the names copies them.
-@@ -1091,2 +1098,8 @@
+@@ -1091,2 +1103,8 @@
  pub struct ScanStats {
 +    pub scandal_files: u64 = 0,
 +    pub scandal_reads: u64 = 0,
@@ -149,7 +142,7 @@
 +    pub scandal_rows: u64 = 0,
 +
      pub files: u64 = 0,
-@@ -1171,2 +1184,7 @@
+@@ -1171,2 +1189,7 @@
      a.past_bar += b.past_bar
 +    a.scandal_files += b.scandal_files
 +    a.scandal_reads += b.scandal_reads
@@ -715,18 +708,12 @@
 -    let place: str = std.text.join(patterns, ", ")
 -    let table_at: u64 = open_set_files(path, place, files, o, asked, mentioned, pool, mut out, .None)?
 -    sets.push(FileSet { patterns: patterns.clone(), options: o.clone(), table: table_at })
-+    let (fields, sample): (Vec<tabular.Field>, u64) = scan.scandal_schema(files[0].name) catch { e => fail file_error(e) }
-+    let entries: Vec<tabular.Entry> = [scan.scandal_relation(files, sample)]
++    let (fields, sample, slot): (Vec<tabular.Field>, u64, u64) = scan.scandal_schema(files[0].name, pool) catch { e => fail file_error(e) }
++    let entries: Vec<tabular.Entry> = [scan.scandal_relation(files, sample, slot)]
 +    let t: tabular.Table = scan.plain_table(std.text.join(patterns, ", "), fields, [], [], true)
 +    sets.push(FileSet { patterns: patterns.clone(), options: o.clone(), table: out.len() })
 +    out.push(TableInfo { path: path.clone(), table: move t, files: move entries, origin: .AdminOnly { what: "reading files or URLs" } })
  }
---- a/pkg/scan/spec.blood
-+++ b/pkg/scan/spec.blood
-@@ -489,2 +489,3 @@
- pub enum Format {
-+    Scandal
-     Parquet
 --- a/pkg/scan/table.blood
 +++ b/pkg/scan/table.blood
 @@ -735,2 +735,5 @@
@@ -741,9 +728,10 @@
      if name == "parquet" { return .Some(.Parquet) }
 --- a/pkg/tabular/files.blood
 +++ b/pkg/tabular/files.blood
-@@ -66,2 +66,6 @@
+@@ -66,2 +66,7 @@
  pub struct Entry {
 +    /// Opaque to the planner. Only scan resolves these pinned names.
++    pub scandal_binding: u64 = 0,
 +    pub scandal_manifest: Vec<str> = [],
 +    /// Relation estimate for costing only. Never sets counted or rows.
 +    pub scandal_estimate: u64 = 0,
@@ -827,3 +815,55 @@
 -                if lone_scan(x) is .None { return false }
 +                if !can_sample_groups(r, x) { return false }
                  sides.push((reading(mut r, x), quiet_guess(mut r, x)))
+--- a/pkg/objstore/pool.blood
++++ b/pkg/objstore/pool.blood
+@@ -4,2 +4,4 @@
+ pub struct Pool {
++    pub scandal_session: u64,
++    priv bindings: std.sync.Mutex<Vec<(str, u64)>>,
+     pub cfg: StoreConfig,
+@@ -357,4 +359,27 @@
++/// Table entries can be copied and saved. Only the pool owns the handles.
++/// A saved entry must still name the same file in this statement.
++pub fn Pool.keep_binding(p: Pool, path: str, h: u64) -> u64 {
++    p.bindings.with(|mut bs: Vec<(str, u64)>| -> u64 {
++        bs.push((path.clone(), h))
++        bs.len()
++    })
++}
++
++pub fn Pool.binding(p: Pool, slot: u64, path: str) -> u64 {
++    p.bindings.with(|mut bs: Vec<(str, u64)>| -> u64 {
++        if slot > 0 && slot <= bs.len() && bs[slot - 1].0 == path { bs[slot - 1].1 } else { 0 }
++    })
++}
++
++/// One statement uses a pool at a time. Its workers have joined before this runs.
++pub fn Pool.close_bindings(p: Pool) needs { ScanDAL } {
++    let old: Vec<(str, u64)> = p.bindings.with(|mut bs: Vec<(str, u64)>| -> Vec<(str, u64)> { std.mem.take(mut bs) })
++    for b in old { ScanDAL.sc_close(b.1) }
++}
++
+ /// A pool for `workers` workers. Call [[Pool.close]] when done.
+ pub fn Pool.open(cfg: StoreConfig, workers: u64) -> Pool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { StoreError } requires workers > 0 {
+-    let p = Pool { worker_count: std.NonZeroU64(workers), cfg: cfg.clone(), cache: Cache.under(if cfg.shared_dir.len() > 0 { CACHE_BYTES_SHARED } else { CACHE_BYTES }, disk_for(cfg, "ends"), cfg), data: Cache.under(if cfg.shared_dir.len() > 0 { 0 } else { cfg.cache_bytes }, disk_for(cfg, "data"), cfg), pages: Vec.new_linear<pages.Cache>(), footers: parquet.Footers.new(), opened: OpenFiles.new(), keys: keyset.Shelf.new(cfg.cache_bytes / KEYS_PART), loops: [], validator: [], senders: [], sent: std.sync.Mutex.new<Vec<TransportStats>>([]), doubts: std.sync.Mutex.new<Doubts>(Doubts {}), doubted: std.sync.Semaphore.new(0), notes: Vec.new_linear<Shared<Mutex<Noted>>>(), validated: std.sync.Mutex.new<TransportStats>(TransportStats {}), gauge: Gauge.new(cfg.cache_bytes), trash: new_trash(), halt: std.sync.Atomic.new(false), cancelled: std.sync.Atomic.new(false), settled: std.sync.Atomic.new(false), told: new_halt(), trace: trace.Recorder.new(), progress: Progress.new(), crew: Crew.new(), sequences: std.sync.Mutex.new<Vec<sequence.Sequence>>([]), seen: std.sync.Mutex.new<Map<str, KeptSeen>>(Map.new()), files: std.sync.Mutex.new<Map<str, KeptEnd>>(Map.new()), grants: std.sync.Mutex.new<Vec<Grant>>(initial_grants(cfg)), matches: std.sync.Mutex.new<Map<str, Vec<Found>>>(Map.new()), listings: iceberg.Listings.new(listing_bytes(cfg.cache_bytes)), key_columns: std.sync.Mutex.new<Map<str, Vec<i32>>>(Map.new()), unpacked: std.sync.Mutex.new<Map<str, Map<i32, f64>>>(Map.new()), fs_on: std.sync.Atomic.new(false), fs_events: std.sync.Mutex.new<Vec<FsEvent>>([]), parked: std.sync.Mutex.new<Vec<Parked>>(Vec.new_linear<Parked>()) }
++    let session: u64 = provide { ScanDAL } { ScanDAL.sc_session(0) }
++    if session == 0 { fail .Local { path: "ScanDAL session" } }
++    let p = Pool { scandal_session: session, bindings: std.sync.Mutex.new<Vec<(str, u64)>>([]), worker_count: std.NonZeroU64(workers), cfg: cfg.clone(), cache: Cache.under(if cfg.shared_dir.len() > 0 { CACHE_BYTES_SHARED } else { CACHE_BYTES }, disk_for(cfg, "ends"), cfg), data: Cache.under(if cfg.shared_dir.len() > 0 { 0 } else { cfg.cache_bytes }, disk_for(cfg, "data"), cfg), pages: Vec.new_linear<pages.Cache>(), footers: parquet.Footers.new(), opened: OpenFiles.new(), keys: keyset.Shelf.new(cfg.cache_bytes / KEYS_PART), loops: [], validator: [], senders: [], sent: std.sync.Mutex.new<Vec<TransportStats>>([]), doubts: std.sync.Mutex.new<Doubts>(Doubts {}), doubted: std.sync.Semaphore.new(0), notes: Vec.new_linear<Shared<Mutex<Noted>>>(), validated: std.sync.Mutex.new<TransportStats>(TransportStats {}), gauge: Gauge.new(cfg.cache_bytes), trash: new_trash(), halt: std.sync.Atomic.new(false), cancelled: std.sync.Atomic.new(false), settled: std.sync.Atomic.new(false), told: new_halt(), trace: trace.Recorder.new(), progress: Progress.new(), crew: Crew.new(), sequences: std.sync.Mutex.new<Vec<sequence.Sequence>>([]), seen: std.sync.Mutex.new<Map<str, KeptSeen>>(Map.new()), files: std.sync.Mutex.new<Map<str, KeptEnd>>(Map.new()), grants: std.sync.Mutex.new<Vec<Grant>>(initial_grants(cfg)), matches: std.sync.Mutex.new<Map<str, Vec<Found>>>(Map.new()), listings: iceberg.Listings.new(listing_bytes(cfg.cache_bytes)), key_columns: std.sync.Mutex.new<Map<str, Vec<i32>>>(Map.new()), unpacked: std.sync.Mutex.new<Map<str, Map<i32, f64>>>(Map.new()), fs_on: std.sync.Atomic.new(false), fs_events: std.sync.Mutex.new<Vec<FsEvent>>([]), parked: std.sync.Mutex.new<Vec<Parked>>(Vec.new_linear<Parked>()) }
+     p.pages.push_linear(pages.Cache.new(cfg.cache_bytes))
+@@ -389,3 +414,8 @@
+ pub fn Pool.close(move p: Pool) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+-    let Pool { worker_count: _, loops, validator, senders, sent, doubts, doubted, notes, validated, cache, data, pages, footers, opened, keys, trace: log, cfg: _, gauge, trash, halt: _, cancelled: _, settled: _, told, crew: _, sequences, seen, files, grants, matches, listings, key_columns, unpacked, fs_on: _, fs_events, parked } = move p
++    provide { ScanDAL } {
++        p.close_bindings()
++        ScanDAL.sc_free(p.scandal_session)
++    }
++    let Pool { scandal_session: _, bindings, worker_count: _, loops, validator, senders, sent, doubts, doubted, notes, validated, cache, data, pages, footers, opened, keys, trace: log, cfg: _, gauge, trash, halt: _, cancelled: _, settled: _, told, crew: _, sequences, seen, files, grants, matches, listings, key_columns, unpacked, fs_on: _, fs_events, parked } = move p
++    let _ = bindings.into_inner()
+     close_parked(parked.into_inner())
+--- a/pkg/engine/change.blood
++++ b/pkg/engine/change.blood
+@@ -58,2 +58,3 @@
+ pub fn execute(text: str, values: Vec<Value>, mut lake: Lake, pool: objstore.Pool, limits: Limits, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
++    defer pool.close_bindings()
+     let most: Limits = lake.limits(limits)
