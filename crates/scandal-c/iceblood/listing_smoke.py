@@ -42,11 +42,17 @@ def check(native, patched, root):
         assert result.stderr.count(b"scandal total_rows=") == 1, result.stderr
         assert b"scandal total_rows=5 file=" in result.stderr, result.stderr
 
-        # Each tiny file fits in its suffix. The interior footer is served
-        # from that GET and must not appear as another physical read.
-        result = query(f"SELECT COUNT(*) FROM read_parquet([{files}])")
-        assert result.returncode == 0 and result.stdout.splitlines()[1:] == [b"5"], result
-        assert b"scandal reads=3 bytes=" in result.stderr, result.stderr
+        # The CLI runs both statements on one pool. Each statement binds a
+        # fresh first file and reuses that suffix during execution. The last
+        # occurrence of a remains independent. Count GETs at the server too.
+        count = f"SELECT COUNT(*) AS n FROM read_parquet([{files}])"
+        result = query(f"{count}; {count}")
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines().count(b"5") == 2, result.stdout
+        sizes = [(bucket / f"{name}.parquet").stat().st_size for name in "aba"]
+        assert sorted(requests) == sorted(sizes * 2), requests
+        trace = f"scandal reads=3 bytes={sum(sizes)} ".encode()
+        assert result.stderr.count(trace) == 2, result.stderr
 
         # Remote object indices are sparse. Revisit both a local and a remote
         # path after intervening objects and force data reads on both stores.
