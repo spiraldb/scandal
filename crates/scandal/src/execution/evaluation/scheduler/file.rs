@@ -229,7 +229,13 @@ impl Scheduler {
             };
             // Apportion measured return time between rows and the domain
             // exported once per batch. Initially price one unit per field.
-            let row = rate.map_or(columns, |ns| ns * host / (host + ns * repeated));
+            let row = rate.map_or(columns, |ns| {
+                if host <= 0. || repeated == 0. {
+                    ns
+                } else {
+                    ns * host / (host + ns * repeated)
+                }
+            });
             cpu += row;
             (
                 1.,
