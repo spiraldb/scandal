@@ -456,8 +456,10 @@ impl<'a> AggregateExprCse<'a> {
             return Ok(cached.clone());
         }
 
-        let evaluated = if expr.pure_field_path().is_some() {
-            extract_pure_field_path(batch, expr)?
+        let evaluated = if let Some(field) = field_values(batch, expr)? {
+            field
+        } else if crate::recipes::is_guarded(expr)? {
+            crate::recipes::apply(batch, expr, ctx)?
         } else if let Some(pushed) = dict_pushdown(batch, expr, ctx)? {
             pushed
         } else if !expr.children().is_empty()
@@ -502,30 +504,36 @@ impl<'a> AggregateExprCse<'a> {
     }
 }
 
-fn extract_pure_field_path(batch: &ArrayRef, expr: &BoundExpression) -> VortexResult<ArrayRef> {
-    if let Some(fp) = expr.pure_field_path() {
-        let mut cur = batch.clone();
-        let mut ok = true;
-        for part in fp.parts() {
-            let Field::Name(name) = part else {
-                ok = false;
-                break;
-            };
-            if let Some(st) = cur.as_opt::<Struct>()
-                && matches!(st.validity()?, Validity::NonNullable | Validity::AllValid)
-                && let Some(child) = st.unmasked_field_by_name_opt(name)
+/// The stored array of a plain field, with its encoding, where no enclosing row can be null.
+pub(crate) fn field_values(
+    batch: &ArrayRef,
+    expr: &BoundExpression,
+) -> VortexResult<Option<ArrayRef>> {
+    let Some(path) = expr.pure_field_path() else {
+        return Ok(None);
+    };
+    let mut array = batch.clone();
+    for part in path.parts() {
+        let Field::Name(name) = part else {
+            return Ok(None);
+        };
+        let child = match array.as_opt::<Struct>() {
+            Some(fields)
+                if matches!(
+                    fields.validity()?,
+                    Validity::NonNullable | Validity::AllValid
+                ) =>
             {
-                cur = child.clone();
-            } else {
-                ok = false;
-                break;
+                fields.unmasked_field_by_name_opt(name).cloned()
             }
-        }
-        if ok {
-            return Ok(cur);
-        }
+            _ => None,
+        };
+        let Some(child) = child else {
+            return Ok(None);
+        };
+        array = child;
     }
-    crate::fields::apply_bound_rebound(batch.clone(), expr)
+    Ok(Some(array))
 }
 
 fn align_scalar_nullability(scalar: &Scalar, expected_dt: &DType) -> VortexResult<Scalar> {

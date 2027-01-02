@@ -9,11 +9,9 @@ use vortex_array::arrays::scalar_fn::{AnyScalarFn, ScalarFnArrayExt};
 use vortex_array::arrays::{
     Dict, FixedSizeList, List, ListView, RunEnd, ScalarFn, ScalarFnArray, Struct,
 };
-
 use vortex_array::matcher::Matcher;
 use vortex_array::{ArrayEq, ArrayRef, ArraySlots, Canonical, EqMode, ExecutionCtx, IntoArray};
 use vortex_error::{VortexError, VortexResult};
-
 use vortex_functions::list_transform::ListTransform;
 
 pub fn contains_scalar_fn(arr: &ArrayRef) -> bool {

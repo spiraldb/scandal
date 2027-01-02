@@ -119,6 +119,10 @@ fn run_on(
         Ok(ByteBuffer::from(vec![0; (span.end - span.start) as usize]))
     })
     .unwrap();
+    (rows_of(out), reads)
+}
+
+fn rows_of(out: image::Answer) -> Vec<Vec<Scalar>> {
     let mut ctx = ExecutionCtx::new(SESSION.clone());
     let mut rows = vec![];
     for batch in out.batches {
@@ -131,7 +135,7 @@ fn run_on(
             );
         }
     }
-    (rows, reads)
+    rows
 }
 
 /// DuckDB differential seed 94. Column zero and the delete flag are

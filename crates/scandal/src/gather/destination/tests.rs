@@ -1,12 +1,12 @@
 use super::*;
 #[cfg(feature = "arrow")]
 use crate::kernel::arrow::ScanArrowExt;
-#[cfg(feature = "arrow")]
-use vortex_array::arrays::{StructArray, VarBinViewArray};
 use vortex_array::arrays::{ChunkedArray, DecimalArray, DictArray, FilterArray, PrimitiveArray};
 #[cfg(feature = "arrow")]
-use vortex_array::dtype::{DType, Nullability};
+use vortex_array::arrays::{StructArray, VarBinViewArray};
 use vortex_array::dtype::DecimalDType;
+#[cfg(feature = "arrow")]
+use vortex_array::dtype::{DType, Nullability};
 use vortex_array::{ExecutionCtx, IntoArray};
 #[cfg(feature = "arrow")]
 use vortex_arrow::{ArrowExportOptions, ArrowSessionExt, ExecuteArrowExt};
@@ -78,8 +78,8 @@ fn varbinview_dict_fallback_and_corrupt_oob_code() -> VortexResult<()> {
         PrimitiveArray::from_iter([1u32, 99, 0, 1]).into_array(),
         Mask::from_iter([true, false, true, true]),
     );
-    let dict_ok = DictArray::try_new(codes_unselected_oob.into_array(), dict_values.clone())?
-        .into_array();
+    let dict_ok =
+        DictArray::try_new(codes_unselected_oob.into_array(), dict_values.clone())?.into_array();
     let (views, buffers) = Column(&dict_ok, &ctx)
         .varbinview()
         .transpose()?
@@ -102,8 +102,7 @@ fn varbinview_dict_fallback_and_corrupt_oob_code() -> VortexResult<()> {
         PrimitiveArray::from_iter([0u32, 1, 99]).into_array(),
         Mask::from_iter([true, false, true]),
     );
-    let dict_err =
-        DictArray::try_new(codes_selected_oob.into_array(), dict_values)?.into_array();
+    let dict_err = DictArray::try_new(codes_selected_oob.into_array(), dict_values)?.into_array();
     assert!(
         Column(&dict_err, &ctx)
             .varbinview()

@@ -75,7 +75,7 @@ pub(super) fn singletons<E: EvaluationError>(
     let columns = keys
         .iter()
         .map(|key| {
-            let array = eval_expr_preserving_encoding(batch, key)?;
+            let array = eval_expr_preserving_encoding(batch, key, ctx)?;
             if crate::project::contains_scalar_fn(&array) {
                 chunks::prepare(array, ctx, values)
             } else {

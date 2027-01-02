@@ -77,6 +77,7 @@ use crate::AggRequest;
 use crate::BoundFieldExt;
 #[cfg(test)]
 use crate::TotalOrderFloatExtremum;
+use crate::agg::field_values;
 use crate::fields::apply_bound_rebound;
 use crate::minute::{Minute, MinuteOp};
 use crate::output;
@@ -223,7 +224,7 @@ fn eval_group_by_chunk_inner<E: EvaluationError>(
     if let [key] = keys
         && let Some(op) = key.as_opt::<Minute>()
     {
-        let input = eval_expr_preserving_encoding(batch, key.child(0))?;
+        let input = eval_expr_preserving_encoding(batch, key.child(0), ctx)?;
         let ordinals = op.ordinals(input, ctx)?;
         let result = if let Some(out) =
             try_integer_groups(batch, std::slice::from_ref(&ordinals), aggs, scratch, ctx)?
@@ -251,7 +252,7 @@ fn eval_group_by_chunk_inner<E: EvaluationError>(
     let key_arrays: Vec<ArrayRef> = keys
         .iter()
         .map(|k| {
-            let key = eval_expr_preserving_encoding(batch, k)?;
+            let key = eval_expr_preserving_encoding(batch, k, ctx)?;
             // Run detection, direct indexing, hashing and representative
             // gathers can otherwise each execute the same lazy key.
             let key = if matches!(policy, PolicyHandle::Adaptive)
@@ -475,6 +476,7 @@ fn build_empty_group_batch(
 fn eval_expr_preserving_encoding(
     batch: &ArrayRef,
     expr: &BoundExpression,
+    ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let align = |array: ArrayRef| {
         if array.dtype() == expr.dtype() {
@@ -492,27 +494,11 @@ fn eval_expr_preserving_encoding(
     if expr.is_root() {
         return align(batch.clone());
     }
-    if let Some(fp) = expr.pure_field_path() {
-        let mut cur = batch.clone();
-        let mut ok = true;
-        for part in fp.parts() {
-            let vortex_array::dtype::Field::Name(name) = part else {
-                ok = false;
-                break;
-            };
-            if let Some(st) = cur.as_opt::<Struct>()
-                && matches!(st.validity()?, Validity::NonNullable | Validity::AllValid)
-                && let Some(child) = st.unmasked_field_by_name_opt(name)
-            {
-                cur = child.clone();
-            } else {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            return align(cur);
-        }
+    if let Some(field) = field_values(batch, expr)? {
+        return align(field);
+    }
+    if crate::recipes::is_guarded(expr)? {
+        return align(crate::recipes::apply(batch, expr, ctx)?);
     }
     align(apply_bound_rebound(batch.clone(), expr)?)
 }

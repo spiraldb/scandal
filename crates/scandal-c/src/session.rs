@@ -348,8 +348,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        scandal_buffer_pool_free, scandal_error_free, scandal_session_free,
-        scandal_session_new,
+        scandal_buffer_pool_free, scandal_error_free, scandal_session_free, scandal_session_new,
     };
 
     extern "C" fn dummy_alloc(_: *mut c_void, size: usize, align: usize) -> *mut c_void {
@@ -446,7 +445,9 @@ mod tests {
                 bind: Some(bind_lookup),
                 release: None,
             };
-            assert!(scandal_session_set_integer_lookup(session, &lookup, &mut err));
+            assert!(scandal_session_set_integer_lookup(
+                session, &lookup, &mut err
+            ));
             // Setting a second time must fail.
             assert!(!scandal_session_set_integer_lookup(
                 session, &lookup, &mut err

@@ -14,41 +14,15 @@ use vortex_mask::Mask;
 
 use super::Expansion;
 use super::filter::{filter_virtual_row_preserving_run_end, materialize_gather_take};
-use crate::kernel::positions::{apply_bound_with_row_idx, expr_contains_row_idx};
 use crate::scan::Batch;
 use scandal_list::{Kind, Resolved};
-use scandal_vortex_kernels::fields::{apply_bound_rebound, mask::rebind_bound_expr};
 use scandal_vortex_kernels::project::execute_projected_array;
-use vortex_array::arrays::PrimitiveArray;
-use vortex_array::expr::BoundExpression;
 
 pub(super) fn build_ends_array(ends: &[u64], last: u64, alloc: &BufferAllocatorRef) -> ArrayRef {
     if last <= i32::MAX as u64 {
         output::primitive(alloc, ends.iter().map(|&end| end as u32)).into_array()
     } else {
         output::primitive(alloc, ends.iter().copied()).into_array()
-    }
-}
-
-impl Batch {
-    pub(crate) fn apply(
-        &self,
-        expr: &BoundExpression,
-        alloc: &BufferAllocatorRef,
-    ) -> VortexResult<ArrayRef> {
-        if !expr_contains_row_idx(expr) {
-            return apply_bound_rebound(self.array.clone(), expr);
-        }
-        let mut ids = alloc.with_capacity::<u64>(self.rows.len() as usize);
-        self.rows.visit_runs(|run| ids.extend(run));
-        let ids = PrimitiveArray::new(ids.freeze(), Validity::NonNullable).into_array();
-        let ids = if let Some(ends) = self.rows.ends() {
-            wrap_in_run_end(ends.clone(), ids, self.array.len())
-        } else {
-            ids
-        };
-        let rebound = rebind_bound_expr(expr, self.array.dtype())?;
-        apply_bound_with_row_idx(&rebound, &self.array, &ids)
     }
 }
 
@@ -246,7 +220,7 @@ impl VirtualRows<'_> {
 }
 
 #[inline]
-pub(super) fn wrap_in_run_end(ends: ArrayRef, values: ArrayRef, total_len: usize) -> ArrayRef {
+pub(crate) fn wrap_in_run_end(ends: ArrayRef, values: ArrayRef, total_len: usize) -> ArrayRef {
     // SAFETY: `ends` is a non-nullable unsigned integer `PrimitiveArray` of strictly increasing
     // positive values whose length equals `values.len()` and whose last value equals `total_len`.
     unsafe { RunEnd::new_unchecked(ends, values, 0, total_len) }.into_array()
@@ -279,10 +253,7 @@ fn finish_unnest_virtual_row(
 ) -> VortexResult<Option<Batch>> {
     batch.rows.repeat(ends_arr.clone());
     if let Some(post_expr) = &spec.post_filter {
-        let post = batch.apply(
-            post_expr.as_ref().map_err(Clone::clone)?,
-            exec_ctx.allocator(),
-        )?;
+        let post = batch.apply(post_expr.as_ref().map_err(Clone::clone)?, exec_ctx)?;
         let post_mask = post
             .execute::<BoolArray>(exec_ctx)?
             .to_mask_fill_null_false(exec_ctx)?;
@@ -316,8 +287,7 @@ fn finish_unnest_virtual_row(
     }
     let projection = spec.projection.as_ref().map_err(Clone::clone)?;
     if !projection.is_root() {
-        batch.array =
-            execute_projected_array(batch.apply(projection, exec_ctx.allocator())?, exec_ctx)?;
+        batch.array = batch.apply(projection, exec_ctx)?;
     }
     Ok(Some(batch))
 }

@@ -540,15 +540,8 @@ mod tests {
         // start > 0, raw_len >= 128, strictly increasing prefixes
         let mut views = BufferMut::<BinaryView>::empty();
         let mut increasing = Some(0u64);
-        let has_non_inlined = PlainDecoder::append_plain_range(
-            &raw,
-            1,
-            2,
-            0,
-            true,
-            &mut views,
-            &mut increasing,
-        )?;
+        let has_non_inlined =
+            PlainDecoder::append_plain_range(&raw, 1, 2, 0, true, &mut views, &mut increasing)?;
         assert!(has_non_inlined);
         assert_eq!(views.len(), 2);
         assert!(increasing.is_some());

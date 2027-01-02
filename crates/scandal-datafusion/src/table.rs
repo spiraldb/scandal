@@ -563,13 +563,12 @@ mod tests {
             .await
             .unwrap();
         // Unsupported/inexact filter with skip != 0 must fail closed rather than skipping unfiltered rows.
-        let filter = datafusion::prelude::Expr::BinaryExpr(
-            datafusion::logical_expr::BinaryExpr::new(
+        let filter =
+            datafusion::prelude::Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(
                 Box::new(datafusion::prelude::col("s")),
                 datafusion::logical_expr::Operator::RegexMatch,
                 Box::new(datafusion::prelude::lit("^[a-z]$")),
-            ),
-        );
+            ));
         let filters = [filter];
         let args = datafusion::catalog::ScanArgs::default()
             .with_filters(Some(&filters))

@@ -201,8 +201,8 @@ fn attach(
         rule,
         merged,
     )?
-        .map(|c| replace(plan, c))
-        .transpose()
+    .map(|c| replace(plan, c))
+    .transpose()
 }
 
 fn push(plan: &Plan, global: Option<usize>, rule: &PushTopN) -> Result<Option<Plan>> {

@@ -340,7 +340,7 @@ pub fn count_partial(
     filter: Option<&crate::histogram::BinFilter>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
-    let array = eval_expr_preserving_encoding(batch, key)?;
+    let array = eval_expr_preserving_encoding(batch, key, ctx)?;
     let Some(dict) = array.as_opt::<Dict>() else {
         return Ok(None);
     };

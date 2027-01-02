@@ -130,18 +130,15 @@ pub(super) fn try_translate_decimal_cast_comparison(
         }
         other => {
             let (target_p, target_s, v2, lit_s) = match other {
-                (
-                    &DataType::Decimal32(tp, ts),
-                    &ScalarValue::Decimal32(Some(v2), _, ls),
-                ) => (tp, ts, i128::from(v2), ls),
-                (
-                    &DataType::Decimal64(tp, ts),
-                    &ScalarValue::Decimal64(Some(v2), _, ls),
-                ) => (tp, ts, i128::from(v2), ls),
-                (
-                    &DataType::Decimal128(tp, ts),
-                    &ScalarValue::Decimal128(Some(v2), _, ls),
-                ) => (tp, ts, v2, ls),
+                (&DataType::Decimal32(tp, ts), &ScalarValue::Decimal32(Some(v2), _, ls)) => {
+                    (tp, ts, i128::from(v2), ls)
+                }
+                (&DataType::Decimal64(tp, ts), &ScalarValue::Decimal64(Some(v2), _, ls)) => {
+                    (tp, ts, i128::from(v2), ls)
+                }
+                (&DataType::Decimal128(tp, ts), &ScalarValue::Decimal128(Some(v2), _, ls)) => {
+                    (tp, ts, v2, ls)
+                }
                 _ => return None,
             };
             if target_s != lit_s || target_s < col_s || (target_s - col_s) > 38 {

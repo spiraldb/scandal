@@ -2,6 +2,7 @@
 mod filter;
 mod output;
 mod zip;
+pub(crate) use output::wrap_in_run_end;
 
 use scandal_list::{Kind, Mapping, Resolved};
 

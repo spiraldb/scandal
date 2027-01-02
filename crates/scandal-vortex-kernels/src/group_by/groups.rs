@@ -123,10 +123,11 @@ impl Integers {
             return None;
         }
         // Never evaluate a computed expression speculatively.
-        if !expr.is_root() && expr.pure_field_path().is_none() {
-            return None;
-        }
-        let arr = eval_expr_preserving_encoding(batch, expr).ok()?;
+        let arr = if expr.is_root() {
+            batch.clone()
+        } else {
+            field_values(batch, expr).ok()??
+        };
         if !matches!(
             arr.validity().ok()?,
             Validity::NonNullable | Validity::AllValid
@@ -373,7 +374,7 @@ fn eval_expr_preserving_dict(
     if let Some(pushed) = try_eval_dict_pushdown_canonical(batch, expr, ctx)? {
         return Ok(pushed);
     }
-    eval_expr_preserving_encoding(batch, expr)
+    eval_expr_preserving_encoding(batch, expr, ctx)
 }
 
 fn aggregate_lists(
