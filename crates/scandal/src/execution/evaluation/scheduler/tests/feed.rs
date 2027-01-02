@@ -770,6 +770,47 @@ fn measured_demand_can_cover_later_footers_with_one_worker() {
 }
 
 #[test]
+fn parallel_projection_exports_a_text_dictionary_only_at_host_batch_boundaries() {
+    for batch_rows in [65536, 40000] {
+        let entries = VarBinArray::from_strs(vec!["east", "west"]).into_array();
+        let codes = PrimitiveArray::from_iter((0..65536u32).map(|i| i % 2)).into_array();
+        let dict = DictArray::try_new(codes, entries).unwrap().into_array();
+        let plan = table(vec![
+            ColumnPlan::resident(PrimitiveArray::from_iter(0..65536i64).into_array()),
+            ColumnPlan::resident(dict),
+        ]);
+        let query = Query {
+            rows: None,
+            ordered: false,
+            filter: None,
+            wanted: Wanted::All,
+            emit: Path::project(
+                plan.dtype(),
+                vec![FieldOrdinal(0).into(), FieldOrdinal(1).into()],
+            )
+            .unwrap(),
+        };
+        let config = Config {
+            workers: 8,
+            batch_rows,
+            ..Config::new(crate::session::new_scan_session())
+        };
+        let scan = scan::Scan::open(plan, query, config).unwrap();
+        let mut worker = scan.worker();
+        let mut lengths = Vec::new();
+        while let Progress::Output(batch) = advance(&mut worker).unwrap() {
+            let fields = batch.array.as_::<Struct>();
+            assert!(fields.unmasked_field(1).is::<Dict>());
+            lengths.push(batch.array.len());
+        }
+        lengths.sort_unstable();
+        assert_eq!(lengths.iter().sum::<usize>(), 65536);
+        assert_eq!(lengths.len(), 65536usize.div_ceil(batch_rows));
+        assert_eq!(lengths.last(), Some(&batch_rows));
+    }
+}
+
+#[test]
 fn a_dense_filter_shares_the_dictionary_across_output_batches() {
     let entries = PrimitiveArray::from_iter(0..256i64).into_array();
     let codes = PrimitiveArray::from_iter((0..4096u32).map(|i| i % 256)).into_array();
