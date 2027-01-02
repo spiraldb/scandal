@@ -44,6 +44,7 @@ nav = [
     { "Add a file format" = "extend/file-format.md" },
     { "Add a table format" = "extend/table-format.md" },
     { "Embed it in an engine" = "extend/engine.md" },
+    { "Optimizer rules" = "extend/optimizer-rules.md" },
     { "Test an integration" = "extend/testing.md" },
   ] },
   { "Reference" = [

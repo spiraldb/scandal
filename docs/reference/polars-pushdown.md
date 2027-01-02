@@ -1,6 +1,6 @@
 # Polars pushdown reference
 
-Every `scandal.scan_*` frame accepts Polars' scan hooks and runs automatic rewrites during `.join()` and `.collect()`. Opt into the remaining rewrites with `scandal.collect(...)`, `scandal.StreamingEngine()`, or `scandal.InMemoryEngine()`, directly or via `pl.Config(engine_affinity=...)` ([ScanDAL in Polars](../engines/polars.md)). When a condition fails, Polars runs the operator itself unless a section notes a partial fallback.
+Every `scandal.scan_*` frame accepts Polars' scan hooks and runs automatic rewrites during `.join()` and `.collect()`. Opt into the remaining rewrites with `scandal.collect(...)`, `scandal.StreamingEngine()`, or `scandal.InMemoryEngine()`, directly or via `pl.Config(engine_affinity=...)` ([ScanDAL in Polars](../engines/polars.md)). When a condition fails, Polars runs the operator itself unless a section notes a partial fallback. [Optimizer rules](../extend/optimizer-rules.md) explains what these rewrites have in common across engines.
 
 | Query shape | What the scan does | Section |
 | --- | --- | --- |

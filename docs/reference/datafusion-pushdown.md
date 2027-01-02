@@ -1,6 +1,6 @@
 # DataFusion pushdown reference
 
-DataFusion's standard hooks push column pruning, scalar projections, logical and physical filters, runtime filters, `LIMIT`, `OFFSET`, and existing sort order into `ScandalExec`. DataFusion runs any remaining operators above the scan. Plan excerpts use `...` for omitted fields.
+DataFusion's standard hooks push column pruning, scalar projections, logical and physical filters, runtime filters, `LIMIT`, `OFFSET`, and existing sort order into `ScandalExec`. DataFusion runs any remaining operators above the scan. Plan excerpts use `...` for omitted fields. [Optimizer rules](../extend/optimizer-rules.md) explains what these rewrites have in common across engines.
 
 | Query shape | Look for | Hook or rule | Disable with |
 | --- | --- | --- | --- |
@@ -233,7 +233,7 @@ Both aggregate forms require:
 
 On one partition, `ScandalExec(..., emit=aggregate(...))` replaces ordinary `AggregateExec` completely. On multiple partitions, `AggregateExec(Final)` stays above `CoalescePartitionsExec`. Decimal `AVG` and ungrouped `DISTINCT` `COUNT`, `SUM`, and `AVG` always keep `AggregateExec(Final)` even on one partition, whereas `MIN(DISTINCT ...)` and `MAX(DISTINCT ...)` run as ordinary extrema.
 
-For an ungrouped `COUNT(DISTINCT expr)` over an `Int64` expression, including a nested field, ScanDAL can pass lists of distinct non-null keys directly to DataFusion's final merge. Ordinary counts can travel alongside those lists. This requires a plan that delivers partial states to the final aggregate without an intervening operator that needs individual keys.
+For an ungrouped `COUNT(DISTINCT expr)`, `SUM(DISTINCT expr)`, or `AVG(DISTINCT expr)` over an `Int64` expression, including a nested field, ScanDAL can pass lists of distinct non-null keys directly to DataFusion's final merge. Ordinary counts can travel alongside those lists. This requires a plan that delivers partial states to the final aggregate without an intervening operator that needs individual keys.
 
 ## Grouped aggregates
 
