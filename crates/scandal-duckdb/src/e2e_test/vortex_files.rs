@@ -13,7 +13,7 @@ use geo_types::LineString;
 use geo_types::Polygon;
 use num_traits::AsPrimitive;
 use rstest::rstest;
-use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS;
+use scandal_duckdb_adapter::NATIVE_IO_STATS;
 use tempfile::NamedTempFile;
 use vortex::array::IntoArray;
 use vortex::array::VortexSessionExecute;
@@ -48,8 +48,8 @@ use wkb::writer::WriteOptions;
 use super::explain_plan;
 use super::load_spatial;
 use crate::ExtractedValue;
-use crate::RUNTIME;
-use crate::SESSION;
+use crate::common::RUNTIME;
+use crate::common::SESSION;
 use crate::duckdb::Connection;
 use crate::duckdb::Database;
 
@@ -172,7 +172,6 @@ async fn write_vortex_file_with_encodings() -> NamedTempFile {
     temp_file_path
 }
 
-#[expect(clippy::cognitive_complexity)]
 #[test]
 fn test_vortex_encodings_roundtrip() {
     let file = RUNTIME.block_on(write_vortex_file_with_encodings());
@@ -608,7 +607,7 @@ fn isolated_native_io_test(name: &str, run: fn() -> Result<()>) -> Result<()> {
 #[test]
 fn test_scandal_vortex_uses_duckdb_filesystem_and_async_tasks() -> Result<()> {
     isolated_native_io_test(
-        "e2e_test::vortex_scan_test::test_scandal_vortex_uses_duckdb_filesystem_and_async_tasks",
+        "e2e_test::vortex_files::test_scandal_vortex_uses_duckdb_filesystem_and_async_tasks",
         check_native_io,
     )
 }
@@ -643,7 +642,7 @@ fn check_native_io() -> Result<()> {
 #[test]
 fn test_scandal_vortex_multi_file_native_io() -> Result<()> {
     isolated_native_io_test(
-        "e2e_test::vortex_scan_test::test_scandal_vortex_multi_file_native_io",
+        "e2e_test::vortex_files::test_scandal_vortex_multi_file_native_io",
         check_multi_file_native_io,
     )
 }

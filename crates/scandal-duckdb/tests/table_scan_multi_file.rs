@@ -24,7 +24,7 @@ use std::time::{Duration, SystemTime};
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use parquet::arrow::ArrowWriter;
 use scandal_duckdb::{ConnectionRef, Database, ExtractedValue};
-use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS;
+use scandal_duckdb_adapter::NATIVE_IO_STATS;
 use tempfile::tempdir;
 use vortex::array::memory::MemorySessionExt;
 use vortex::buffer::BufferMut;

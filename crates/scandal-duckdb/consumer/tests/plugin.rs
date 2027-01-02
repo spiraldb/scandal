@@ -23,6 +23,37 @@ fn values(conn: &ConnectionRef, sql: &str) -> VortexResult<Vec<i64>> {
 }
 
 #[test]
+fn custom_format_uses_the_registered_optimizer() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("input.seq");
+    fs::write(&path, [10])?;
+    let db = Database::open_in_memory()?;
+    sequence::register(&db)?;
+    let conn = db.connect()?;
+    let sql = format!(
+        "SELECT max(payload) FROM scandal_sequence('{}')",
+        path.display()
+    );
+    for pushed in [true, false] {
+        if !pushed {
+            conn.query("SET scandal_aggregate_pushdown=false")?;
+        }
+        let plan = conn
+            .query(&format!("EXPLAIN (FORMAT JSON) {sql}"))?
+            .into_iter()
+            .next()
+            .unwrap();
+        let text = plan.get_vector(1).get_value(0, plan.len()).unwrap();
+        assert_eq!(
+            text.as_string().as_str().contains("UNGROUPED_AGGREGATE"),
+            !pushed
+        );
+        assert_eq!(values(&conn, &sql)?, [13]);
+    }
+    Ok(())
+}
+
+#[test]
 fn table_function_owns_both_overloads_and_isolates_bindings() -> VortexResult<()> {
     let dir = tempdir()?;
     let path = dir.path().display();

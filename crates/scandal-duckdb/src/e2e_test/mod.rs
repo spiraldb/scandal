@@ -68,7 +68,7 @@ mod s3_test;
 #[cfg(all(test, duckdb_release))]
 mod spatial_pushdown_test;
 #[cfg(test)]
-mod vortex_scan_test;
+mod vortex_files;
 
 use crate::Connection;
 use vortex::error::VortexResult;

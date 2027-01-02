@@ -404,8 +404,6 @@ Comparisons on `ST_Distance` and calls to `ST_DWithin`, `ST_Intersects`, `ST_Con
 Load DuckDB's `spatial` extension first. Call `db.register_spatial_overrides()?` after `LOAD spatial` for `ST_DWithin`, or to push `ST_Intersects`, `ST_Contains`, or `ST_Within` through a view. `ST_Distance` pushes without overrides.
 
 ```rust
-use scandal_duckdb::DatabaseExt;
-
 conn.query("LOAD spatial")?;
 db.register_spatial_overrides()?;
 ```

@@ -53,9 +53,7 @@ impl TableBindState {
             .collect::<Option<Vec<_>>>()?;
         let (facts, distinct, rejects_null) = if let [field] = path.as_slice() {
             let facts = self.column_facts(*field);
-            let scan = self
-                .bind
-                .estimate(self.bind.first_cardinality, |key| self.column_facts(key));
+            let scan = self.bind.estimate(|key| self.column_facts(key));
             let distinct = scan.distinct(*field, &facts, None).map_or(0, |n| n.rows());
             (facts, distinct, scan.rejects_null(*field))
         } else {

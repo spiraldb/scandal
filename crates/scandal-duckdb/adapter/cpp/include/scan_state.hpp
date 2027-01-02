@@ -40,3 +40,18 @@ struct TableFunctionUngroupedAggregateInput {
     // Column scan index -> aggregate expression
     const vector<std::pair<idx_t, const Expression &>> &projections;
 };
+
+bool aggregate_pushdown(const TableFunctionUngroupedAggregateInput &input);
+bool grouped_aggregate_pushdown(const LogicalGet &get,
+                                const vector<unique_ptr<Expression>> &keys,
+                                const vector<const char *> &measure_kinds,
+                                const vector<unique_ptr<Expression>> &measure_exprs,
+                                idx_t offset, idx_t limit, const vector<unique_ptr<Expression>> &predicates);
+struct UnnestColumn {
+    idx_t slot;
+    idx_t storage;
+    LogicalType element;
+};
+bool unnest_pushdown(LogicalGet &get, const vector<UnnestColumn> &columns);
+bool unnest_pushdown_filter(const LogicalGet &get, const Expression &expr);
+void unnest_set_projected_subfields(const LogicalGet &get, const vector<size_t> &subfields);

@@ -92,11 +92,6 @@ bool duckdb_vx_topn_key(void *bind,
                         size_t count);
 
 extern
-void duckdb_table_function_cardinality(const void *bind,
-                                       uint64_t file_count,
-                                       duckdb_vx_node_statistics *stats);
-
-extern
 duckdb_vx_data duckdb_table_function_serialize(const void *bind,
                                                const uint8_t **state_out,
                                                size_t *state_len_out,
@@ -193,6 +188,22 @@ void duckdb_position_revision(duckdb_client_context context,
                               void *result,
                               void (*assign)(void*, const uint8_t*, size_t),
                               duckdb_vx_error *error);
+
+extern
+bool duckdb_vx_unnest_pushdown(void *bind_data,
+                               const size_t *indices,
+                               const duckdb_logical_type *elem_types,
+                               size_t len);
+
+extern
+bool duckdb_vx_unnest_pushdown_filter(void *bind_data,
+                                      duckdb_vx_expr expr,
+                                      duckdb_vx_error *error_out);
+
+extern
+void duckdb_vx_unnest_set_projected_subfields(void *bind_data,
+                                              const size_t *indices,
+                                              size_t count);
 
 #ifdef __cplusplus
 }  // extern "C"

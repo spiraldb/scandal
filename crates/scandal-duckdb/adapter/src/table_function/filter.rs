@@ -18,11 +18,7 @@ pub fn pushdown_complex_filter(
     expr: &ExpressionRef,
 ) -> VortexResult<bool> {
     let mut filters = FilterConjuncts::default();
-    let ctx = if bind_data.pinned_reader {
-        ConvertCtx::Scan(&bind_data.columns)
-    } else {
-        ConvertCtx::Output(&bind_data.columns)
-    };
+    let ctx = ConvertCtx::Scan(&bind_data.columns);
     if !filters.collect_bound_filter(expr, ctx)? {
         return Ok(false);
     }

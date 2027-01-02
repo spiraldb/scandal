@@ -38,7 +38,7 @@ const EXTRACT_MARKER: &str = ".vx-extract-complete";
 /// Marks a source tree extracted by [`extract_prebuilt_source`].
 const PARTIAL_EXTRACT_MARKER: &str = ".vx-extract-partial-complete";
 
-const SOURCE_FILES: [&str; 8] = [
+const SOURCE_FILES: [&str; 20] = [
     "cpp/duckdb.cpp",
     "cpp/scan_state.cpp",
     "cpp/expr.cpp",
@@ -47,11 +47,23 @@ const SOURCE_FILES: [&str; 8] = [
     "cpp/table_filter.cpp",
     "cpp/table_scan.cpp",
     "cpp/vector.cpp",
+    "cpp/optimizer.cpp",
+    "cpp/spatial_overrides.cpp",
+    "cpp/rules/aggregate.cpp",
+    "cpp/rules/aggregate_pushdown.cpp",
+    "cpp/rules/binding_remap.cpp",
+    "cpp/rules/distinct.cpp",
+    "cpp/rules/grouped_aggregate.cpp",
+    "cpp/rules/limit.cpp",
+    "cpp/rules/project.cpp",
+    "cpp/rules/reuse.cpp",
+    "cpp/rules/topk.cpp",
+    "cpp/rules/unnest.cpp",
 ];
 
 // Duckdb C API function we use.
 // This lowers codegen'd src/cpp.rs by four times.
-const DUCKDB_C_API_FUNCTIONS: [&str; 141] = [
+const DUCKDB_C_API_FUNCTIONS: [&str; 140] = [
     "duckdb_array_type_array_size",
     "duckdb_array_type_child_type",
     "duckdb_array_vector_get_child",
@@ -156,7 +168,6 @@ const DUCKDB_C_API_FUNCTIONS: [&str; 141] = [
     "duckdb_get_value_type",
     "duckdb_get_varchar",
     "duckdb_is_null_value",
-    "duckdb_library_version",
     "duckdb_list_type_child_type",
     "duckdb_list_vector_get_child",
     "duckdb_list_vector_get_size",
@@ -753,7 +764,12 @@ fn main() {
 
 fn compile_adapter(crate_dir: &Path, duckdb_include: &Path) {
     println!("cargo:include={}", duckdb_include.display());
-    println!("cargo:adapter={}", crate_dir.display());
+    println!("cargo:rerun-if-changed=cpp/rules");
     native::cbindgen_rust2c(crate_dir, "adapter.h");
-    native::compile_cpp(duckdb_include, &SOURCE_FILES, &[], "scandal-duckdb-adapter");
+    native::compile_cpp(
+        duckdb_include,
+        &SOURCE_FILES,
+        &[Path::new("cpp")],
+        "scandal-duckdb-adapter",
+    );
 }

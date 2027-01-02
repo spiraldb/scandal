@@ -7,19 +7,10 @@
 
 using namespace duckdb;
 
-/*
- * Vortex shadows some spatial (`ST_*`) scalar functions with tweaked copies, because as
- * spatial registers them their filters can never push into Vortex scans.
- *
- * `duckdb_vx_register_spatial_overrides` (spatial_overrides.h) installs the copies after
- * `LOAD spatial`. `RestoreSpatialOverrides` below hands join conditions back to spatial's
- * originals: Vortex never pushes join conditions, and spatial's join machinery expects its
- * own functions.
- */
 
 // Rebinds overridden spatial calls in join conditions back to spatial's original, so spatial's
 // own machinery handles joins. Filters are left untouched: they keep the override and push to
-// Vortex scans.
+// ScanDAL scans.
 struct SpatialOverrideRestore final : LogicalOperatorVisitor {
     ClientContext &context;
 

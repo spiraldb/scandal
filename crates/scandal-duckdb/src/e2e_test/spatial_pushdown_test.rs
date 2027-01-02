@@ -20,9 +20,8 @@ use vortex_spatial::extension::SpatialMetadata;
 
 use super::explain_plan;
 use super::load_spatial;
-use crate::DatabaseExt;
-use crate::RUNTIME;
-use crate::SESSION;
+use crate::common::RUNTIME;
+use crate::common::SESSION;
 use crate::duckdb::Connection;
 use crate::duckdb::Database;
 

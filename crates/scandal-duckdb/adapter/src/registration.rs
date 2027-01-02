@@ -7,69 +7,18 @@ use vortex::error::{VortexResult, vortex_ensure};
 use vortex::session::VortexSession;
 
 use crate::convert::opaque::DuckScalar;
+use crate::{cpp, duckdb_try};
 use scandal::format::{Formats, Source as FormatSource};
 
-/// One DuckDB bind. Arguments exclude the leading file path or path list.
-pub struct BindInput<'a> {
-    pub args: &'a [String],
-    pub session: &'a VortexSession,
-    /// Native glob results in DuckDB order.
-    pub paths: &'a [String],
-    pub remote: bool,
-}
-
-pub(crate) struct Source {
+pub(crate) struct TableScan {
     pub(crate) format: FormatSource,
     pub(crate) formats: Formats,
-}
-
-/// Registration for [`crate::DatabaseRef::register_table_scan`]. A registration
-/// may be bound concurrently.
-pub struct TableScan {
-    pub(crate) arguments: usize,
     pub(crate) session: VortexSession,
-    pub(crate) source: Source,
-    pub(crate) replayable: bool,
 }
 
 impl TableScan {
-    fn new(arguments: usize, source: Source) -> Self {
-        Self {
-            arguments,
-            session: crate::SESSION.clone(),
-            source,
-            replayable: false,
-        }
-    }
-
-    fn of(format: FormatSource, formats: &Formats) -> Self {
-        let arguments = format.options().iter().filter(|spec| spec.required).count();
-        Self::new(
-            arguments,
-            Source {
-                format,
-                formats: formats.clone(),
-            },
-        )
-    }
-
-    /// Use this session for decoding and evaluation.
-    #[must_use]
-    pub fn with_session(mut self, session: VortexSession) -> Self {
-        self.session = session;
-        self
-    }
-
-    /// Permit file scan serialization only when paths and arguments fully
-    /// determine the reader.
-    #[must_use]
-    pub fn with_file_replay(mut self) -> Self {
-        self.replayable = true;
-        self
-    }
-
     pub(crate) fn extension(&self) -> Option<&str> {
-        match &self.source.format {
+        match &self.format {
             FormatSource::File(file) => {
                 Some(file.extensions().first().copied().unwrap_or_default())
             }
@@ -99,20 +48,27 @@ impl crate::DatabaseRef {
                 vortex_ensure!(!reserved, "reserved scandal_{stem} option {key}");
             }
         }
+        duckdb_try!(
+            unsafe { cpp::duckdb_vx_optimizer_extension_register(self.as_ptr()) },
+            "Failed to register ScanDAL optimizer"
+        );
         for (stem, format) in functions {
-            let scan = TableScan::of(format, &formats)
-                .with_session(session.clone())
-                .with_file_replay();
+            let scan = TableScan {
+                format,
+                formats: formats.clone(),
+                session: session.clone(),
+            };
             self.register_table_scan(&stem, scan)?;
         }
         Ok(())
     }
 
-    pub fn register_formats_with(
-        &self,
-        session: VortexSession,
-        formats: Formats,
-    ) -> VortexResult<()> {
-        self.register_formats(session, formats)
+    /// Call after `LOAD spatial` to enable spatial filter pushdown through views.
+    pub fn register_spatial_overrides(&self) -> VortexResult<()> {
+        duckdb_try!(
+            unsafe { cpp::duckdb_vx_register_spatial_overrides(self.as_ptr()) },
+            "Failed to register the spatial function overrides"
+        );
+        Ok(())
     }
 }

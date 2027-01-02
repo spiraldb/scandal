@@ -33,6 +33,9 @@ use crate::table_function::pushdown_projection_expression;
 use crate::table_function::serialize;
 use crate::table_function::to_string;
 use crate::table_function::{Ranking, SortKey};
+use crate::table_function::{
+    pushdown_unnest, pushdown_unnest_filter, set_unnest_projected_subfields,
+};
 use crate::table_scan::Reader;
 use crate::table_scan::TableBindState;
 use crate::table_scan::TableGlobalState;
@@ -206,7 +209,7 @@ pub unsafe extern "C-unwind" fn duckdb_vx_scan_rows(bind: *const c_void) -> bool
     let Some(bind) = (unsafe { bind.cast::<BindState>().as_ref() }) else {
         return false;
     };
-    bind.pinned_reader && bind.unnest.is_none() && !bind.has_reduction()
+    bind.unnest.is_none() && !bind.has_reduction()
 }
 
 /// # Safety
@@ -275,7 +278,7 @@ pub unsafe extern "C-unwind" fn duckdb_vx_group_topn_key(
     ordinal: usize,
 ) -> bool {
     let bind = unsafe { &mut *bind.cast::<BindState>() };
-    if !bind.pinned_reader || bind.aggregate_rows().is_some() || !bind.filters.advisory.is_empty() {
+    if bind.aggregate_rows().is_some() || !bind.filters.advisory.is_empty() {
         return false;
     }
     let Some(expr) = bind.grouped_agg().and_then(|g| g.keys.get(slot)) else {
@@ -362,18 +365,6 @@ pub unsafe extern "C-unwind" fn duckdb_vx_topn_key(
     });
     top.complete = top.keys.len() == count;
     true
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn duckdb_table_function_cardinality(
-    bind: *const c_void,
-    file_count: u64,
-    stats: *mut cpp::duckdb_vx_node_statistics,
-) {
-    let bind = unsafe { bind.cast::<BindState>().as_ref() }.vortex_expect("null pointer");
-    let stats = unsafe { stats.as_mut() }.vortex_expect("null pointer");
-
-    report_cardinality(cardinality(bind, file_count, |_| Default::default()), stats);
 }
 
 fn report_cardinality(rows: Cardinality, stats: &mut cpp::duckdb_vx_node_statistics) {
@@ -549,7 +540,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_cardinality(
     let table = unsafe { &*table.cast::<TableBindState>() };
     let stats = unsafe { &mut *stats };
     let rows = catch_unwind(AssertUnwindSafe(|| {
-        cardinality(&table.bind, 1, |field| table.column_facts(field))
+        cardinality(&table.bind, |field| table.column_facts(field))
     }));
     if let Ok(rows) = rows {
         report_cardinality(rows, stats);
@@ -774,7 +765,7 @@ pub unsafe extern "C-unwind" fn duckdb_position_expression(
     }
     // SAFETY: this is the mutable bind of the same logical GET.
     let bind = unsafe { &mut *bind.cast::<BindState>() };
-    let Ok((ids, range)) = crate::convert::try_from_v2_virtual_column_filter(expr) else {
+    let Ok((ids, range)) = crate::convert::position_predicate(expr) else {
         return false;
     };
     let rows = match ids {
@@ -817,4 +808,60 @@ pub unsafe extern "C-unwind" fn duckdb_position_revision(
         assign(result, revision.as_ptr(), revision.len());
         Ok(())
     });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_vx_unnest_pushdown(
+    bind_data: *mut c_void,
+    indices: *const usize,
+    elem_types: *const cpp::duckdb_logical_type,
+    len: usize,
+) -> bool {
+    if bind_data.is_null() || indices.is_null() || elem_types.is_null() || len == 0 {
+        return false;
+    }
+    let bind = unsafe { &mut *bind_data.cast::<BindState>() };
+    let indices = unsafe { std::slice::from_raw_parts(indices, len) };
+    let types = unsafe { std::slice::from_raw_parts(elem_types, len) };
+    if types.iter().any(|ty| ty.is_null()) {
+        return false;
+    }
+    let types = types
+        .iter()
+        .map(|&ty| unsafe { LogicalType::borrow(ty) }.to_owned())
+        .collect();
+    pushdown_unnest(bind, indices, types)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_vx_unnest_pushdown_filter(
+    bind_data: *mut c_void,
+    expr: cpp::duckdb_vx_expr,
+    error_out: *mut cpp::duckdb_vx_error,
+) -> bool {
+    if bind_data.is_null() || expr.is_null() {
+        return false;
+    }
+    let bind = unsafe { &mut *bind_data.cast::<BindState>() };
+    let expr = unsafe { Expression::borrow(expr) };
+    try_or(unsafe { &mut *error_out }, || {
+        pushdown_unnest_filter(bind, expr)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_vx_unnest_set_projected_subfields(
+    bind_data: *mut c_void,
+    indices: *const usize,
+    count: usize,
+) {
+    let Some(bind) = (unsafe { bind_data.cast::<BindState>().as_mut() }) else {
+        return;
+    };
+    let indices = if count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(indices, count) }
+    };
+    set_unnest_projected_subfields(bind, indices);
 }

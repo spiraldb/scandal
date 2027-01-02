@@ -4,8 +4,6 @@ use std::ops::Range;
 
 use num_traits::AsPrimitive as _;
 use vortex::dtype::DType;
-use vortex::dtype::Nullability;
-use vortex::dtype::PType;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
@@ -13,16 +11,9 @@ use vortex::expr::BoundExpression;
 use vortex::expr::Expression;
 use vortex::expr::and_collect;
 use vortex::expr::col;
-#[cfg(test)]
-use vortex::expr::get_item;
-use vortex::expr::lit;
 use vortex::expr::pack;
 use vortex::expr::root;
-use vortex::expr::select;
-use vortex::layout::layouts::row_idx::row_idx;
-use vortex::scalar::Scalar;
 use vortex::scan::selection::Selection;
-use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::convert::ConvertCtx;
 use crate::convert::FilterConjuncts;
@@ -30,7 +21,7 @@ use crate::convert::try_from_table_filter;
 use crate::convert::try_from_virtual_column_filter;
 use crate::duckdb::LogicalType;
 use crate::duckdb::TableFilterSetRef;
-use crate::table_function::{ColumnAggregate, UnnestPushdown};
+use crate::table_function::UnnestPushdown;
 
 // See MultiFileReader for constants
 
@@ -73,120 +64,32 @@ pub struct Projection {
     pub file_row_number_column_pos: Option<usize>,
 }
 
-#[cfg_attr(test, derive(Clone))]
-pub struct ProjectionInput<'a> {
-    /// Columns Duckdb wants us to read. These are usually columns that are
-    /// part of projection (i.e. SELECT) but also, due to a bug in
-    /// MultiFileReader, columns in WHERE which are present in LOGICAL_GET's
-    /// table_filters. MultiFileReader wants output to have all columns from
-    /// column_ids.
-    pub column_ids: &'a [u64],
-    /// Empty (then you need to use column_ids) or otherwise columns which
-    /// are part of SELECT. If projection_ids are non-empty, we avoid reading
-    /// and decoding columns which are in column_ids but not in projection_ids.
-    pub projection_ids: &'a [u64],
-    pub column_fields: &'a [DuckdbField],
-}
-
 impl Projection {
-    pub fn new(input: ProjectionInput<'_>, positions_from_batch: bool) -> Self {
-        let projection_ids: HashSet<u64> = input.projection_ids.iter().copied().collect();
-        // If projection ids are empty, use column_ids.
-        // See duckdb/src/planner/operator/logical_get.cpp#L168
-        let is_projected =
-            |pos: usize| projection_ids.is_empty() || projection_ids.contains(&(pos as u64));
-
-        let mut exprs = Vec::with_capacity(input.column_ids.len() + 1);
+    /// DuckDB supplies the output slots in order. ScanDAL delivers positions
+    /// separately from the projected values.
+    pub fn new(column_ids: &[u64], fields: &[DuckdbField]) -> Self {
+        let mut exprs = Vec::with_capacity(column_ids.len());
         let mut file_row_number_column_pos = None;
         let mut is_star = true;
-        let mut real_column_count = 0;
-
-        // DuckDB uses u64 as column indices but Rust uses usize
-        for (column_pos, &column_id) in input.column_ids.iter().enumerate() {
-            if column_id == FILE_ROW_NUMBER_COLUMN_IDX {
-                is_star = false;
-                if is_projected(column_pos) {
-                    file_row_number_column_pos = Some(exprs.len());
-                } else {
-                    // filter-only column needs to be emitted only for output
-                    // vector position match, it will never be read
-                    let dtype = DType::Primitive(PType::U64, Nullability::Nullable);
-                    exprs.push(("file_row_number", lit(Scalar::null(dtype))));
-                }
-                continue;
+        for &id in column_ids {
+            if id == FILE_ROW_NUMBER_COLUMN_IDX {
+                file_row_number_column_pos = Some(exprs.len());
+            } else if !is_virtual_column(id) {
+                let index: usize = id.as_();
+                let field = &fields[index];
+                is_star &= index == exprs.len() && field.projection_expr.is_none();
+                exprs.push((field.name.as_str(), field.expression()));
             }
-
-            if is_virtual_column(column_id) {
-                continue;
-            }
-
-            let field_idx: usize = column_id.as_();
-            let column_field = &input.column_fields[field_idx];
-            let name = column_field.name.as_str();
-
-            if !is_projected(column_pos) {
-                is_star = false;
-                // filter-only column needs to be emitted only for output
-                // vector position match, it will never be read
-                exprs.push((name, lit(Scalar::null(column_field.dtype.as_nullable()))));
-                continue;
-            }
-
-            // In SELECT * DuckDB requests all columns from 0 to column_fields in
-            // increasing order. After removing virtual columns, compare column_id
-            // with (0..column_fields.len()) range.
-            is_star &= column_id == real_column_count;
-
-            is_star &= column_field.projection_expr.is_none();
-            exprs.push((name, column_field.expression()));
-            real_column_count += 1;
         }
-        // Duckdb can request less columns than there are in table i.e. [0, 1] with
-        // 5 columns total.
-        is_star &= real_column_count == input.column_fields.len() as u64;
-
-        if is_star {
-            return Projection {
-                projection: root(),
-                file_row_number_column_pos: None,
+        let projection =
+            if is_star && exprs.len() == fields.len() && file_row_number_column_pos.is_none() {
+                root()
+            } else {
+                pack(exprs, false.into())
             };
-        }
-        if file_row_number_column_pos.is_some() && !positions_from_batch {
-            // row_idx will be moved to correct position in scan(), prepend here
-            exprs.insert(0, ("file_row_number", row_idx()));
-        }
         Self {
-            projection: pack(exprs, false.into()),
-            file_row_number_column_pos,
-        }
-    }
-
-    // Create a projection for aggregate scan
-    pub fn new_aggregate(aggregates: &[ColumnAggregate], fields: &[DuckdbField]) -> Self {
-        let mut exprs = Vec::with_capacity(aggregates.len());
-        let mut seen: HashSet<u64> = HashSet::with_capacity(aggregates.len());
-        let mut has_columns_with_expr = false;
-        for aggregate in aggregates {
-            let ColumnAggregate::Real { projection_id, .. } = aggregate else {
-                continue;
-            };
-            if !seen.insert(*projection_id) {
-                continue;
-            }
-            let projection_id: usize = projection_id.as_();
-            let field = &fields[projection_id];
-            has_columns_with_expr |= field.projection_expr.is_some();
-            exprs.push((field.name.as_str(), field.expression()));
-        }
-        let projection = if has_columns_with_expr {
-            pack(exprs, false.into())
-        } else {
-            let names = exprs.into_iter().map(|(name, _)| name).collect::<Vec<_>>();
-            select(names, root())
-        };
-        Projection {
             projection,
-            file_row_number_column_pos: None,
+            file_row_number_column_pos,
         }
     }
 }
@@ -225,13 +128,9 @@ impl FilterConjuncts {
     fn bind(
         mut self,
         dtype: &DType,
-        allow_advisory: bool,
     ) -> VortexResult<(Option<BoundExpression>, Option<BoundExpression>)> {
         // A required occurrence takes precedence over any optional duplicate.
         self.advisory.retain(|expr| !self.required.contains(expr));
-        if !allow_advisory {
-            self.required.append(&mut self.advisory);
-        }
         let bind = |expressions: Vec<Expression>| {
             and_collect(expressions)
                 .map(|expr| expr.bind(dtype)?.optimize_recursive())
@@ -249,7 +148,6 @@ impl Filter {
         column_ids: &[u64],
         column_fields: &[DuckdbField],
         additional_filters: &FilterConjuncts,
-        allow_advisory: bool,
         dtype: &DType,
         unnest_col: Option<(&UnnestPushdown, &DType)>,
     ) -> VortexResult<(Self, Vec<Expression>, Option<BoundExpression>)> {
@@ -303,7 +201,7 @@ impl Filter {
             }
         };
 
-        let (filter, advisory) = filters.bind(dtype, allow_advisory)?;
+        let (filter, advisory) = filters.bind(dtype)?;
 
         let out = Self {
             filter,
@@ -337,7 +235,7 @@ pub fn extract_schema_from_dtype(dtype: &DType) -> VortexResult<Vec<DuckdbField>
 #[cfg(test)]
 mod tests {
     use vortex::dtype::DType;
-    use vortex::expr::and;
+    use vortex::dtype::{Nullability, PType};
     use vortex::expr::gt;
     use vortex::expr::lit;
     use vortex::expr::pack;
@@ -356,142 +254,24 @@ mod tests {
     }
 
     #[test]
-    fn test_select_star() {
-        let ids = [0, 1, 2];
-        let fields = [field("a"), field("b"), field("c")];
-
-        let mut input = ProjectionInput {
-            column_ids: &ids,
-            projection_ids: &[],
-            column_fields: &fields,
-        };
-        assert_eq!(Projection::new(input.clone(), false).projection, root());
-
-        // file_row_number turns star into an explicit pack with row_idx first
-        let ids = [FILE_ROW_NUMBER_COLUMN_IDX, 0, 1, 2];
-        input.column_ids = &ids;
-        let result = Projection::new(input.clone(), false);
-        let expected = pack(
-            [
-                ("file_row_number", row_idx()),
-                ("a", get_item("a", root())),
-                ("b", get_item("b", root())),
-                ("c", get_item("c", root())),
-            ],
-            false.into(),
-        );
-        assert_eq!(result.projection, expected);
-        assert_eq!(result.file_row_number_column_pos, Some(0));
-
-        input.column_ids = &[0, 1];
-        assert_eq!(
-            Projection::new(input.clone(), false).projection,
-            pack(
-                [("a", get_item("a", root())), ("b", get_item("b", root()))],
-                false.into()
-            )
-        );
-
-        input.column_ids = &[0, 2, 2];
-        assert_eq!(
-            Projection::new(input.clone(), false).projection,
-            pack(
-                [
-                    ("a", get_item("a", root())),
-                    ("c", get_item("c", root())),
-                    ("c", get_item("c", root()))
-                ],
-                false.into()
-            )
-        );
-
-        input.column_ids = &[2, 1, 0];
-        assert_eq!(
-            Projection::new(input.clone(), false).projection,
-            pack(
-                [
-                    ("c", get_item("c", root())),
-                    ("b", get_item("b", root())),
-                    ("a", get_item("a", root()))
-                ],
-                false.into()
-            )
-        );
-
-        // If any column has a projection expression, we can't use SELECT *
+    fn projection_respects_slot_order_positions_and_expressions() {
         let mut fields = [field("a"), field("b"), field("c")];
-        fields[0].projection_expr = Some(lit(true));
-        let input = ProjectionInput {
-            column_ids: &[0, 1, 2],
-            projection_ids: &[],
-            column_fields: &fields,
-        };
+        assert_eq!(Projection::new(&[0, 1, 2], &fields).projection, root());
+        let output = Projection::new(&[2, FILE_ROW_NUMBER_COLUMN_IDX, 0], &fields);
+        assert_eq!(output.file_row_number_column_pos, Some(1));
         assert_eq!(
-            Projection::new(input, false).projection,
+            output.projection,
+            pack([("c", col("c")), ("a", col("a"))], false.into())
+        );
+        assert_ne!(Projection::new(&[0, 1, 1], &fields).projection, root());
+        fields[1].projection_expr = Some(lit(2i32));
+        assert_eq!(
+            Projection::new(&[0, 1, 2], &fields).projection,
             pack(
-                [
-                    ("a", lit(true)),
-                    ("b", get_item("b", root())),
-                    ("c", get_item("c", root())),
-                ],
+                [("a", col("a")), ("b", lit(2i32)), ("c", col("c"))],
                 false.into()
             )
         );
-    }
-
-    #[test]
-    fn test_projections() {
-        let fields = [field("a"), field("b"), field("c")];
-
-        let input = ProjectionInput {
-            column_ids: &[0, 1, 2],
-            projection_ids: &[0, 2],
-            column_fields: &fields,
-        };
-        let projection = Projection::new(input, false).projection;
-        let expected = pack(
-            [
-                ("a", get_item("a", root())),
-                ("b", lit(Scalar::null(DType::Null))),
-                ("c", get_item("c", root())),
-            ],
-            false.into(),
-        );
-        assert_eq!(projection, expected);
-
-        let input = ProjectionInput {
-            column_ids: &[FILE_ROW_NUMBER_COLUMN_IDX, 0],
-            projection_ids: &[1],
-            column_fields: &fields,
-        };
-        let result = Projection::new(input, false);
-        let frn_dtype = DType::Primitive(PType::U64, Nullability::Nullable);
-        let expected = pack(
-            [
-                ("file_row_number", lit(Scalar::null(frn_dtype))),
-                ("a", get_item("a", root())),
-            ],
-            false.into(),
-        );
-        assert_eq!(result.projection, expected);
-        assert_eq!(result.file_row_number_column_pos, None);
-
-        let input = ProjectionInput {
-            column_ids: &[0, FILE_ROW_NUMBER_COLUMN_IDX, 1],
-            projection_ids: &[0, 1],
-            column_fields: &fields,
-        };
-        let result = Projection::new(input, false);
-        let expected = pack(
-            [
-                ("file_row_number", row_idx()),
-                ("a", get_item("a", root())),
-                ("b", lit(Scalar::null(DType::Null))),
-            ],
-            false.into(),
-        );
-        assert_eq!(result.projection, expected);
-        assert_eq!(result.file_row_number_column_pos, Some(1));
     }
 
     #[test]
@@ -504,14 +284,9 @@ mod tests {
         filters.push(advisory.clone(), true);
         filters.push(required.clone(), false);
 
-        let (exact, hint) = filters.clone().bind(&dtype, true)?;
+        let (exact, hint) = filters.bind(&dtype)?;
         assert_eq!(exact, Some(required.bind(&dtype)?.optimize_recursive()?));
         assert_eq!(hint, Some(advisory.bind(&dtype)?.optimize_recursive()?));
-
-        let (exact, hint) = filters.bind(&dtype, false)?;
-        let combined = and(required, advisory);
-        assert_eq!(exact, Some(combined.bind(&dtype)?.optimize_recursive()?));
-        assert!(hint.is_none());
 
         let mut virtual_filter = FilterConjuncts::default();
         let range = gt(row_idx(), lit(3u64));

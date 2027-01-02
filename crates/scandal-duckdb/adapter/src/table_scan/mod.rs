@@ -32,6 +32,7 @@ use crate::duckdb::duckdb_vector_size;
 use vortex::session::VortexSession;
 
 pub(crate) use self::readers::Reader;
+use crate::TableScan;
 use crate::convert::opaque;
 use crate::cpp;
 use crate::duckdb::BindResultRef;
@@ -40,14 +41,11 @@ use crate::duckdb::TableInitInput;
 use crate::exporter::ArrayExporter;
 use crate::exporter::ConversionCache;
 use crate::native_io::ReaderScan;
-use crate::registration::Source;
 use crate::table_function::Cardinality;
-use crate::{BindInput, TableScan};
 pub(crate) use scan::TakeState;
 
 use crate::native_io::Polled;
 use crate::native_io::Waiting;
-use crate::native_io::is_remote_path;
 use crate::table_function::BindState;
 #[derive(Clone)]
 pub(crate) struct TableBindState {
@@ -74,38 +72,26 @@ pub(crate) fn table_scan_bind(
     positioned: bool,
     result: &mut BindResultRef,
 ) -> VortexResult<TableBindState> {
-    let session = &registration.session;
-    let remote = paths.iter().any(|path| is_remote_path(path));
-    let input = BindInput {
-        args: &args,
-        paths: &paths,
-        session,
-        remote,
-    };
-    let Source { format, formats } = &registration.source;
+    let file_count = paths.len() as u64;
     let query = files::Query::current(client_context).filter(|_| allow_statistics);
-    let mut file = scan::Bound::bind(format, formats, result, input, client_context, query)?;
+    let mut file = scan::Bound::bind(registration, result, paths, &args, client_context, query)?;
     if positioned {
         file.pin_positions(client_context)?;
     }
     let dtype = file.plan.dtype().clone();
     let rows = file.cardinality();
-    let mut bind = BindState::from_dtype(dtype, rows, session.clone(), remote, result)?;
-    bind.pinned_reader = true;
-    bind.multi_file = paths.len() > 1;
-    if registration.replayable {
-        static UNVERSIONED: AtomicU64 = AtomicU64::new(0);
-        bind.revision = file.revision(query).unwrap_or_else(|| {
-            UNVERSIONED
-                .fetch_add(1, Ordering::Relaxed)
-                .to_le_bytes()
-                .to_vec()
-        });
-    }
+    let mut bind = BindState::from_dtype(dtype, rows, registration.session.clone(), result)?;
+    static UNVERSIONED: AtomicU64 = AtomicU64::new(0);
+    bind.revision = file.revision(query).unwrap_or_else(|| {
+        UNVERSIONED
+            .fetch_add(1, Ordering::Relaxed)
+            .to_le_bytes()
+            .to_vec()
+    });
     Ok(TableBindState {
         bind,
         source: Arc::new(file),
-        file_count: paths.len() as u64,
+        file_count,
     })
 }
 

@@ -23,7 +23,7 @@ use answer::Answer;
 #[cfg(not(feature = "upstream"))]
 use scandal_duckdb::{ConnectionRef, Database, ExtractedValue as Cell};
 #[cfg(not(feature = "upstream"))]
-use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS as IO;
+use scandal_duckdb_adapter::NATIVE_IO_STATS as IO;
 #[cfg(feature = "upstream")]
 use vortex_duckdb::duckdb::{ConnectionRef, Database, ExtractedValue as Cell};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};

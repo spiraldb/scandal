@@ -4,7 +4,7 @@ use std::thread;
 use std::time::Instant;
 
 use parquet::file::reader::{FileReader, SerializedFileReader};
-use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS as IO;
+use scandal_duckdb_adapter::NATIVE_IO_STATS as IO;
 
 use super::*;
 

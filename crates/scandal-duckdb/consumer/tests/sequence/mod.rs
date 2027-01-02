@@ -45,5 +45,5 @@ impl FileFormat for SequenceFormat {
 }
 
 pub fn register(db: &DatabaseRef) -> VortexResult<()> {
-    db.register_formats_with(new_scan_session(), Formats::new().file(SequenceFormat))
+    db.register_formats(new_scan_session(), Formats::new().file(SequenceFormat))
 }

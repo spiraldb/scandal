@@ -1,6 +1,6 @@
 //! The scan counts exact survivors. DuckDB applies OFFSET and rechecks candidates.
 
-use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS as IO;
+use scandal_duckdb_adapter::NATIVE_IO_STATS as IO;
 use std::sync::atomic::Ordering;
 
 use super::{Database, VortexResult, assert_same, fixture, rows, tempdir};

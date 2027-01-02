@@ -89,10 +89,9 @@ struct ScanStore final : ClientContextState {
 
 // DuckDB's catalog and bound function copies share ownership of the Rust factory.
 struct TableScanInfo final : TableFunctionInfo {
-    TableScanInfo(string name_p, const char *extension_p, shared_ptr<CData> registration_p, idx_t extra_args_p)
+    TableScanInfo(string name_p, const char *extension_p, shared_ptr<CData> registration_p)
         : name(std::move(name_p)), lists_files(extension_p != nullptr),
-          extension(extension_p ? extension_p : ""), registration(std::move(registration_p)),
-          extra_args(extra_args_p) {
+          extension(extension_p ? extension_p : ""), registration(std::move(registration_p)) {
     }
 
     string name;
@@ -101,7 +100,6 @@ struct TableScanInfo final : TableFunctionInfo {
     shared_ptr<CData> registration;
     vector<pair<string, LogicalType>> required;
     vector<pair<string, LogicalType>> options;
-    idx_t extra_args;
 };
 
 // Keep the physical schema from before any pushdowns (e.g. unnest changes the output type).
@@ -297,7 +295,7 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
         }
         input.named_parameters.erase(rev);
     }
-    const idx_t args = !input.input_table_types.empty() ? 1 + info.extra_args : input.inputs.size();
+    const idx_t args = !input.input_table_types.empty() ? 1 + info.required.size() : input.inputs.size();
     for (idx_t idx = 1; idx < args; idx++) {
         if (input.inputs.at(idx).IsNull()) {
             throw BinderException("%s: %s must not be NULL", info.name, info.required.at(idx - 1).first);
@@ -984,10 +982,10 @@ static idx_t FileConstant(const TableScanBindData &bind, column_t column) {
     return 0;
 }
 
-TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_args,
-                            vector<LogicalType> arguments, bool replayable) {
-    for (idx_t idx = 0; idx < extra_args; idx++) {
-        arguments.emplace_back(info->required.at(idx).second);
+TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info,
+                            vector<LogicalType> arguments) {
+    for (const auto &arg : info->required) {
+        arguments.emplace_back(arg.second);
     }
     TableFunction fn(Identifier(info->name), std::move(arguments), TableScanFunction, TableScanBind);
     ScanOptions(fn, info);
@@ -1027,10 +1025,8 @@ TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_a
     fn.to_string = TableScanToString;
     fn.get_metrics = TableScanMetrics;
     fn.table_scan_progress = TableScanProgress;
-    if (replayable) {
-        fn.serialize = TableScanSerialize;
-        fn.deserialize = TableScanDeserialize;
-    }
+    fn.serialize = TableScanSerialize;
+    fn.deserialize = TableScanDeserialize;
     fn.get_virtual_columns = TableScanVirtualColumns;
 
     return fn;
@@ -1143,16 +1139,14 @@ extern "C" duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
                                                       const char *name,
                                                       const char *extension,
                                                       duckdb_vx_data registration,
-                                                      idx_t extra_args,
                                                       const duckdb_vx_table_option *options,
-                                                      size_t option_count,
-                                                      bool replayable) {
+                                                      size_t option_count) {
     D_ASSERT(ffi_db && name && registration);
     const DatabaseWrapper &wrapper = *reinterpret_cast<DatabaseWrapper *>(ffi_db);
     DatabaseInstance &db = *wrapper.database->instance;
     try {
         shared_ptr<CData> owner(reinterpret_cast<CData *>(registration));
-        auto info = make_shared_ptr<TableScanInfo>("scandal_" + string(name), extension, std::move(owner), extra_args);
+        auto info = make_shared_ptr<TableScanInfo>("scandal_" + string(name), extension, std::move(owner));
         for (size_t i = 0; i < option_count; ++i) {
             const auto &opt = options[i];
             const auto type = opt.kind == DUCKDB_TYPE_BIGINT ? LogicalType::BIGINT
@@ -1162,9 +1156,9 @@ extern "C" duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
             target.emplace_back(opt.name, type);
         }
         TableFunctionSet functions {Identifier(info->name)};
-        functions.AddFunction(MakeTableScan(info, extra_args, {LogicalType::VARCHAR}, replayable));
+        functions.AddFunction(MakeTableScan(info, {LogicalType::VARCHAR}));
         if (info->lists_files) {
-            functions.AddFunction(MakeTableScan(info, extra_args, {LogicalType::LIST(LogicalType::VARCHAR)}, replayable));
+            functions.AddFunction(MakeTableScan(info, {LogicalType::LIST(LogicalType::VARCHAR)}));
         }
         auto &catalog = Catalog::GetSystemCatalog(db);
         auto transaction = CatalogTransaction::GetSystemTransaction(db);

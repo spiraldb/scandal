@@ -218,7 +218,7 @@ pub(super) fn try_from_bound_function(
         }
         name => {
             let children: Vec<_> = func.children().collect();
-            if matches!(ctx, ConvertCtx::Measure(_, _)) {
+            if matches!(ctx, ConvertCtx::Measure(_)) {
                 let minute = match (name, children.as_slice()) {
                     ("minute", [t]) => Some((MinuteOp::Extract, *t)),
                     ("date_trunc", [unit, t])

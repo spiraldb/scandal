@@ -6,6 +6,6 @@
 
 namespace duckdb {
 
-LogicalOperatorPtr TryReplaceAggregate(ClientContext &context, LogicalOperatorPtr op);
+LogicalOperatorPtr TryReplaceAggregate(LogicalOperatorPtr op);
 
 } // namespace duckdb

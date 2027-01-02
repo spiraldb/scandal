@@ -13,9 +13,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, SystemTime};
 
 use scandal_duckdb::{Database, ExtractedValue};
-use scandal_duckdb_adapter::extension::native_io::{
-    AFTER_PLAN_HIT, BEFORE_SCAN, NATIVE_IO_STATS as IO,
-};
+use scandal_duckdb_adapter::{AFTER_PLAN_HIT, BEFORE_SCAN, NATIVE_IO_STATS as IO};
 use tempfile::tempdir;
 use vortex_error::VortexResult;
 

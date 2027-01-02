@@ -36,13 +36,14 @@ use super::readers::{AsyncPool, Bells, Readers, Reading};
 use super::reduction::Reduction;
 use super::{Cardinality, Engine, ReaderScan};
 use crate::duckdb::{DataChunkRef, TableInitInput};
+use crate::native_io::is_remote_path;
 use crate::native_io::{
     ClientContextPtr, FsFile, Latch, NATIVE_IO_STATS, Polled, SharedLocalFsFile, Snapshot, Waiting,
     WorkerWaitState,
 };
 use crate::scan_request::FileRows;
 use crate::table_function::{ColumnAggregate, bind_output, write_aggregates};
-use crate::{BindInput, cpp};
+use crate::{TableScan, cpp};
 use vortex::array::memory::MemorySessionExt;
 mod lookup;
 
@@ -129,16 +130,16 @@ impl Bound {
     }
 
     pub fn bind(
-        format: &Source,
-        formats: &Formats,
+        registration: &TableScan,
         result: &BindResultRef,
-        input: BindInput<'_>,
+        paths: Vec<String>,
+        args: &[String],
         context: cpp::duckdb_client_context,
         query: Option<super::files::Query>,
     ) -> VortexResult<Self> {
-        let session = input.session.clone();
-        let options = format.parse_encoded(input.args)?;
-        let format = format.bind(&options)?;
+        let session = registration.session.clone();
+        let options = registration.format.parse_encoded(args)?;
+        let format = registration.format.bind(&options)?;
         let args = cache_args(&options);
         let (limit, bank) = memory(context);
         let store = connection_store(context, limit)?;
@@ -148,16 +149,17 @@ impl Bound {
             .get_or_init(|| Arc::downgrade(&store));
         let files = Arc::new(Files {
             store,
-            footers: input.paths.iter().map(|_| OnceLock::new()).collect(),
-            list: scandal::files::Files::new(input.paths.to_vec(), |p| {
+            footers: paths.iter().map(|_| OnceLock::new()).collect(),
+            remote: paths.iter().any(|path| is_remote_path(path)),
+            list: scandal::files::Files::new(paths, |p| {
                 scandal::files::object_name(p.as_bytes(), &args)
             }),
             format,
-            formats: formats.clone(),
+            formats: registration.formats.clone(),
             session: session.clone(),
-            remote: input.remote,
         });
-        if input.paths.is_empty() {
+        let paths = files.list.locations.as_slice();
+        if paths.is_empty() {
             let dtype = DType::Struct(
                 StructFields::new(
                     ["empty"].into_iter().collect(),
@@ -178,10 +180,10 @@ impl Bound {
         let link = files.link();
         let file = File::new(Arc::clone(&files), context);
         if let Source::Table(table) = &files.format {
-            let [path] = input.paths else {
+            let [path] = paths else {
                 vortex_bail!("{} expects a single location", table.name());
             };
-            let open = table.open(path, &options, formats, &session, link)?;
+            let open = table.open(path, &options, &registration.formats, &session, link)?;
             *file.opening.lock() = Some(Box::default());
             let (table, metadata) = open.run(&file)?;
             let snapshot = file.opening.into_inner().map(|key| key.finalize());
@@ -218,7 +220,7 @@ impl Bound {
             let file = Arc::clone(&file);
             move |i| file.bind_footer(i, Arc::clone(&bank), link)
         };
-        let n = input.paths.len();
+        let n = paths.len();
         let mut ctx = ExecutionCtx::new(session);
         let directory = Arc::clone(&files);
         // Each typed column is its name followed by one value per file.
@@ -231,13 +233,13 @@ impl Bound {
         let mut pos = 0;
         while let Some(name) = value(pos) {
             pos += 1;
-            let values = (pos..pos + input.paths.len())
+            let values = (pos..pos + paths.len())
                 .map(|i| {
                     Scalar::try_from(value(i).ok_or_else(|| vortex_err!("short partition column"))?)
                 })
                 .collect::<VortexResult<Vec<_>>>()?;
             columns.push((name.as_string().to_string(), values));
-            pos += input.paths.len();
+            pos += paths.len();
         }
         let plan = if union {
             Directory::union(
@@ -350,7 +352,7 @@ impl Bound {
         if let Some(edit) = crate::native_io::BEFORE_SCAN.take() {
             edit(self.files.list.locations.first().map_or("", String::as_str));
         }
-        let (filter, advisory, emit, row_number) = bind_output(input, true, output, &[])?;
+        let (filter, advisory, emit, row_number) = bind_output(input, output)?;
         let context = input.client_context();
         // DuckDB may fetch payloads with a second GET that has different
         // predicates. Both must number files in the same complete snapshot.
@@ -450,7 +452,7 @@ impl Bound {
         Host::new(
             context,
             Arc::clone(&files),
-            bind.is_remote,
+            self.files.remote,
             output,
             |config| Scan::open(plan, query, config),
             config,

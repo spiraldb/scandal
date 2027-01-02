@@ -1,6 +1,6 @@
 //! Run alone with --test-threads=1 for process-wide FileHandle counters.
 #[cfg(unix)]
-use scandal_duckdb_adapter::extension::native_io::AFTER_TABLE_OPEN;
+use scandal_duckdb_adapter::AFTER_TABLE_OPEN;
 use std::ffi::c_void;
 use std::io::{Seek, SeekFrom};
 #[cfg(unix)]
@@ -9,7 +9,7 @@ use std::thread;
 
 use parquet::file::properties::WriterProperties;
 use parquet::file::reader::{FileReader, SerializedFileReader};
-use scandal_duckdb_adapter::extension::native_io::{BEFORE_SCAN, NATIVE_IO_STATS as IO};
+use scandal_duckdb_adapter::{BEFORE_SCAN, NATIVE_IO_STATS as IO};
 
 use scandal::format::{Argument, FileFormat, Formats, OptionSpec};
 use scandal::plan::{Cell, Plan, Span};

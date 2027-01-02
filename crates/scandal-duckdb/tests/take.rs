@@ -3,7 +3,7 @@
 mod common;
 use common::fixture;
 use scandal_duckdb::{Database, ExtractedValue};
-use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS;
+use scandal_duckdb_adapter::NATIVE_IO_STATS;
 use std::sync::atomic::Ordering;
 use tempfile::tempdir;
 use vortex_error::VortexResult;

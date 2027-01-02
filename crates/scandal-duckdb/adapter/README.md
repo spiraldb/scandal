@@ -6,7 +6,7 @@ Register ScanDAL readers in an embedded DuckDB application or a standalone exten
 db.register_formats(session, Formats::new().file(reader).table(catalog))?;
 ```
 
-Each reader installs one SQL function. File functions accept a path, glob or path list. A table function takes a location, required arguments in declaration order and optional arguments by name. If a file and table share a name, the file function gains the suffix `_file`.
+Registration installs the ScanDAL optimizer rules and merge aggregates once per database. Each reader installs a scan, revision and take function. File functions accept a path, glob or path list. A table function takes a location, required arguments in declaration order and optional arguments by name. If a file and table share a name, the file function gains the suffix `_file`.
 
 DuckDB owns registrations, lists objects and performs reads through its filesystem. The adapter validates metadata before reuse. A prepared statement rebinds so a replacement cannot invalidate the optimizer's file statistics. Keep objects stable during each execution.
 

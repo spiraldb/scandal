@@ -6,8 +6,7 @@
 #include "duckdb/planner/operator/logical_limit.hpp"
 #include "scan_state.hpp"
 
-extern "C" bool duckdb_vx_scan_rows(const void *bind);
-extern "C" bool duckdb_vx_exact_limit(const void *bind);
+#include "adapter.h"
 
 namespace duckdb {
 
