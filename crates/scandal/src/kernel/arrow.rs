@@ -2,14 +2,17 @@
 use crate::destination::Column;
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef as ArrowArray, Decimal128Array, StructArray};
+use arrow_array::{
+    ArrayRef as ArrowArray, BinaryViewArray, Decimal128Array, StringViewArray, StructArray,
+};
 use arrow_schema::{DataType, Field};
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{Chunked, Dict, Struct};
 use vortex_array::dtype::{DType, DecimalType, PType};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex_arrow::{ArrowExportOptions, ExecuteArrowExt};
+use vortex_arrow::{ArrowExportOptions, CompactBuffers, ExecuteArrowExt};
+use vortex_buffer::{Buffer, ByteBuffer};
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_temporal::datetime::{AnyTemporal, TemporalMetadata, TimeUnit};
 
@@ -53,7 +56,7 @@ impl ScanArrowExt for ArrayRef {
         vortex_ensure!(fields.len() == inputs.len(), "wrong Arrow field count");
         let mut columns = Vec::with_capacity(fields.len());
         for (array, field) in inputs.into_iter().zip(fields) {
-            let column = match direct(&array, field, ctx) {
+            let column = match direct(&array, field, options, ctx) {
                 Some(values) => values?,
                 None => array.execute_arrow_with_options(Some(field), options, ctx)?,
             };
@@ -75,7 +78,12 @@ impl ScanArrowExt for ArrayRef {
 
 /// Join plain and dictionary pages at the output width. Check every page
 /// before allocating: a late null or cast needs the session exporter.
-fn direct(array: &ArrayRef, field: &Field, ctx: &ExecutionCtx) -> Option<VortexResult<ArrowArray>> {
+fn direct(
+    array: &ArrayRef,
+    field: &Field,
+    options: &ArrowExportOptions,
+    ctx: &ExecutionCtx,
+) -> Option<VortexResult<ArrowArray>> {
     if field.extension_type_name().is_some() {
         return None;
     }
@@ -107,7 +115,42 @@ fn direct(array: &ArrayRef, field: &Field, ctx: &ExecutionCtx) -> Option<VortexR
                     }))
                 }};
             }
+            let compact_buffers = options.get_or_default::<CompactBuffers>().0;
             let p = match (ty, dt) {
+                (DType::Utf8(_), DataType::Utf8View) if !compact_buffers => {
+                    let out = Column(array, ctx).varbinview()?;
+                    return Some(out.map(|(views, buffers)| {
+                        let views = Buffer::<u128>::from_byte_buffer(views.into_byte_buffer())
+                            .into_arrow_scalar_buffer();
+                        let buffers: Vec<_> = buffers
+                            .into_iter()
+                            .map(ByteBuffer::into_arrow_buffer)
+                            .collect();
+                        // SAFETY: Every view and backing buffer originates from validated all-valid
+                        // Vortex `VarBinViewArray`s with `DType::Utf8`, and non-inlined
+                        // `buffer_index` values were offset by the exact number of preceding buffers.
+                        Arc::new(unsafe {
+                            StringViewArray::new_unchecked(views, buffers.into(), None)
+                        }) as ArrowArray
+                    }));
+                }
+                (DType::Binary(_), DataType::BinaryView) if !compact_buffers => {
+                    let out = Column(array, ctx).varbinview()?;
+                    return Some(out.map(|(views, buffers)| {
+                        let views = Buffer::<u128>::from_byte_buffer(views.into_byte_buffer())
+                            .into_arrow_scalar_buffer();
+                        let buffers: Vec<_> = buffers
+                            .into_iter()
+                            .map(ByteBuffer::into_arrow_buffer)
+                            .collect();
+                        // SAFETY: Every view and backing buffer originates from validated all-valid
+                        // Vortex `VarBinViewArray`s, and non-inlined `buffer_index` values were
+                        // offset by the exact number of preceding buffers.
+                        Arc::new(unsafe {
+                            BinaryViewArray::new_unchecked(views, buffers.into(), None)
+                        }) as ArrowArray
+                    }));
+                }
                 (DType::Extension(t), DataType::Date32)
                     if matches!(
                         t.metadata_opt::<AnyTemporal>(),
@@ -140,6 +183,7 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::arrays::{
         ChunkedArray, DecimalArray, DictArray, ExtensionArray, PrimitiveArray, StructArray as Rows,
+        VarBinViewArray,
     };
     use vortex_array::dtype::{DecimalDType, Nullability};
     use vortex_arrow::ArrowSessionExt;
@@ -212,6 +256,112 @@ mod tests {
             let actual = rows.export_struct(&target, &opts, &mut ctx)?;
             assert_eq!(actual.to_data(), expected.to_data());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn varbinview_dict_and_chunked_match_arrow() -> VortexResult<()> {
+        let session = new_scan_session();
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let opts = ArrowExportOptions::default().with(CompactBuffers(false));
+
+        let dict_vals_a = VarBinViewArray::from_iter_str([
+            "tiny",
+            "outlined string from first buffer",
+            "12bytesexact",
+        ])
+        .into_array();
+        let dict_a = DictArray::try_new(
+            PrimitiveArray::from_iter([1u32, 0, 2, 1, 0, 2]).into_array(),
+            dict_vals_a.clone(),
+        )?
+        .into_array();
+
+        let plain_b = VarBinViewArray::from_iter_str([
+            "ok",
+            "second buffer outlined string value",
+            "another long string in buffer two",
+        ])
+        .into_array();
+
+        let dict_vals_c = VarBinViewArray::from_iter_str([
+            "third buffer outlined string value",
+            "mid",
+        ])
+        .into_array();
+        let dict_c = DictArray::try_new(
+            PrimitiveArray::from_iter([0u32, 1, 0, 0, 1]).into_array(),
+            dict_vals_c,
+        )?
+        .into_array();
+
+        let mixed_utf8 = ChunkedArray::try_new(
+            [dict_a, plain_b, dict_c],
+            dict_vals_a.dtype().clone(),
+        )?
+        .into_array();
+
+        let bin_vals = VarBinViewArray::from_iter_bin([
+            b"abc".as_slice(),
+            b"binary payload longer than twelve bytes".as_slice(),
+        ])
+        .into_array();
+        let dict_bin = DictArray::try_new(
+            PrimitiveArray::from_iter([1u32, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0]).into_array(),
+            bin_vals,
+        )?
+        .into_array();
+
+        let rows = Rows::from_fields(&[
+            ("mixed_utf8", mixed_utf8),
+            ("dict_bin", dict_bin),
+        ])?
+        .into_array();
+        let target = session.arrow().default_arrow_export_field(rows.dtype())?;
+        let expected = rows
+            .clone()
+            .execute_arrow_with_options(Some(&target), &opts, &mut ctx)?;
+        let actual = rows.export_struct(&target, &opts, &mut ctx)?;
+        assert_eq!(actual.to_data(), expected.to_data());
+        Ok(())
+    }
+
+    #[test]
+    fn varbinview_compact_buffers_option_is_honored() -> VortexResult<()> {
+        let session = new_scan_session();
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let compact_opts = ArrowExportOptions::default().with(CompactBuffers(true));
+
+        let big_unused = "x".repeat(4096);
+        let dict_vals = VarBinViewArray::from_iter_str([
+            big_unused.as_str(),
+            "kept outlined string payload",
+        ])
+        .into_array();
+        let dict = DictArray::try_new(
+            PrimitiveArray::from_iter([1u32, 1, 1]).into_array(),
+            dict_vals,
+        )?
+        .into_array();
+        let rows = Rows::from_fields(&[("s", dict)])?.into_array();
+        let target = session.arrow().default_arrow_export_field(rows.dtype())?;
+        let expected = rows
+            .clone()
+            .execute_arrow_with_options(Some(&target), &compact_opts, &mut ctx)?;
+        let actual = rows.export_struct(&target, &compact_opts, &mut ctx)?;
+        assert_eq!(actual.to_data(), expected.to_data());
+
+        let struct_arr = actual
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .ok_or_else(|| vortex_error::vortex_err!("expected StructArray"))?;
+        let view_arr = struct_arr
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .ok_or_else(|| vortex_error::vortex_err!("expected StringViewArray"))?;
+        let total_bytes: usize = view_arr.data_buffers().iter().map(|b| b.len()).sum();
+        assert!(total_bytes < 4096);
         Ok(())
     }
 }
