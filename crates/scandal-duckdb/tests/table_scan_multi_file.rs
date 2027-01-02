@@ -805,6 +805,40 @@ fn serve(
 }
 
 #[test]
+fn vortex_over_s3_matches_native() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    if let Err(e) = conn.query("LOAD httpfs") {
+        eprintln!("skipping S3 table scan: httpfs is not installed ({e})");
+        return Ok(());
+    }
+    let bucket = dir.path().join("bucket");
+    std::fs::create_dir(&bucket)?;
+    conn.query("CREATE TABLE native AS SELECT i AS id, i * 2 AS doubled FROM range(1000) t(i)")?;
+    fixture(
+        &conn,
+        "FROM native",
+        &format!("{}/rows.vortex", bucket.display()),
+    )?;
+    // Path-style S3 requests put the bucket and key in the local range server's URL.
+    let server = FileServer::start(dir.path().to_path_buf())?;
+    conn.query(&format!("SET s3_endpoint='{}'", server.addr))?;
+    conn.query("SET s3_use_ssl=false")?;
+    conn.query("SET s3_url_style='path'")?;
+    let source = "scandal_vortex('s3://bucket/rows.vortex')";
+    assert_same(&conn, source, "SELECT id, doubled FROM {t} ORDER BY id")?;
+    assert_same(
+        &conn,
+        source,
+        "SELECT id FROM {t} WHERE id >= 250 AND doubled = id * 2 ORDER BY id",
+    )?;
+    assert!(server.gets.load(Ordering::Relaxed) > 0);
+    Ok(())
+}
+
+#[test]
 fn table_scans_over_http_match_native() -> VortexResult<()> {
     let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
     let db = Database::open_in_memory()?;
