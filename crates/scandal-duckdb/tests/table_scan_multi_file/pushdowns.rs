@@ -414,8 +414,8 @@ fn all_null_files_are_excluded_from_the_footer() -> VortexResult<()> {
         ] {
             let sql = format!("EXPLAIN ANALYZE SELECT id FROM {source} WHERE {filter}");
             let result = rows(&conn, &sql)?;
-            let super::ExtractedValue::Varchar(plan) = &result[0][1] else {
-                return Err(super::vortex_err!("missing analyzed plan"));
+            let ExtractedValue::Varchar(plan) = &result[0][1] else {
+                return Err(vortex_err!("missing analyzed plan"));
             };
             // Zero reads alone also permits evaluating a synthesized null column.
             for metric in ["files_excluded: 2 ", "reads: 0 ", "rows_delivered: 0 "] {
