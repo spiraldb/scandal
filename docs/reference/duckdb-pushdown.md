@@ -1,6 +1,6 @@
 # DuckDB pushdown reference
 
-Calling `scandal_duckdb::initialize` registers the ScanDAL table-function hooks and optimizer passes ([ScanDAL in DuckDB](../engines/duckdb.md)). When a rewrite declines, DuckDB executes the operator itself. Inspect plans with `EXPLAIN (FORMAT JSON)`. The plan excerpts below are abbreviated from `physical_plan` using this small input and two helper tables:
+Calling `scandal_duckdb::initialize` registers the ScanDAL table-function hooks and optimizer passes ([ScanDAL in DuckDB](../engines/duckdb.md)). When a rewrite declines, DuckDB executes the operator itself. [Optimizer rules](../extend/optimizer-rules.md) explains what these rewrites have in common across engines. Inspect plans with `EXPLAIN (FORMAT JSON)`. The plan excerpts below are abbreviated from `physical_plan` using this small input and two helper tables:
 
 ```sql
 COPY (
@@ -74,10 +74,10 @@ SCANDAL_PARQUET
 
 - Column and struct-subfield pruning requires a row-emitting scan.
 - Per-column pushdown handles three cases on a physical non-struct column: `strlen` on strings, one-argument `len`, `length`, or `array_length` on `LIST` or `ARRAY`, or an infallible integer-to-integer cast.
-- Whole-projection pushdown requires at least one computed output in a `PROJECTION` directly above a row-emitting `scandal_*` scan. That scan must have no `WITH ORDINALITY`, `UNNEST`, aggregate, or `DISTINCT`.
+- Whole-projection pushdown requires at least one computed output in a `PROJECTION` above a row-emitting `scandal_*` scan, looking through an intervening projection that only renames or reorders columns. That scan must have no `WITH ORDINALITY`, `UNNEST`, aggregate, or `DISTINCT`.
 - Every whole-projection output must use only [Native operations](#common-rules-and-native-operations) and match ScanDAL's emitted return type.
 
-When whole-projection pushdown fails, DuckDB can still push eligible `strlen`, list-length, and integer-cast columns individually under their original names. It can also push list reductions below expressions it evaluates itself.
+When whole-projection pushdown fails, DuckDB can still push eligible `strlen`, list-length, and integer-cast columns individually under their original names. It can also push list reductions below expressions it evaluates itself, and below a retained aggregate directly over the scan or its key-compression projection.
 
 For variable-length lists of integers up to 64 bits, ScanDAL can return `list_count(v)` or `list_sum(v)` directly. It also sums the results of `list_transform(v, lambda x: x IS NOT NULL)` and comparisons of the form `x = 2` with an integer literal. An empty list has count zero and sum null. On a nonempty list of only nulls, the first predicate sums to zero and the comparison sums to null. DuckDB receives `BIGINT` counts and `HUGEINT` sums, so a surrounding division, cast or aggregate can keep its original semantics.
 

@@ -16,7 +16,7 @@ pub enum Emit {
         keys: Vec<BoundExpression>,
         measures: Vec<AggRequest>,
     },
-    /// Fused `UNNEST` over a single `List` / `FixedSizeList` column path with two-phase element
+    /// Fused `UNNEST` over one or more `List` / `FixedSizeList` column paths with two-phase element
     /// zone pruning + filtering, struct subfield pruning, and `RunEnd`-encoded parent columns.
     Unnest(Box<super::UnnestSpec>),
 }
