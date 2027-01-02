@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+default = ["gather"]
+gather = ["scandal/gather"]
+
 [dependencies]
 bytes.workspace = true
 prost.workspace = true

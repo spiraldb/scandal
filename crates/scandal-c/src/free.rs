@@ -15,6 +15,7 @@ macro_rules! release {
 release!(scandal_error_free, scandal_error);
 release!(scandal_message_free, scandal_message);
 release!(scandal_session_free, scandal_session);
+release!(scandal_buffer_pool_free, scandal_buffer_pool);
 release!(scandal_host_free, scandal_host);
 release!(scandal_memory_free, scandal_memory);
 release!(scandal_store_free, scandal_store);
@@ -28,6 +29,10 @@ release!(scandal_dynamic_free, scandal_dynamic);
 release!(scandal_join_keys_free, scandal_join_keys);
 release!(scandal_scan_free, scandal_scan);
 release!(scandal_worker_free, scandal_worker);
+#[cfg(feature = "gather")]
+release!(scandal_gather_free, scandal_gather);
+#[cfg(feature = "gather")]
+release!(scandal_gather_delivery_free, scandal_gather_delivery);
 release!(scandal_stats_free, scandal_stats);
 release!(scandal_read_free, scandal_read);
 release!(scandal_batch_free, scandal_batch);

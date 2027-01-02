@@ -12,12 +12,15 @@ use vortex_session::VortexSession;
 pub use crate::batch::scandal_batch;
 pub use crate::dynamic::{scandal_dynamic, scandal_join_keys};
 pub use crate::format::{scandal_file, scandal_format, scandal_source};
+#[cfg(feature = "gather")]
+pub use crate::gather::{scandal_gather, scandal_gather_delivery};
 pub use crate::load::scandal_load;
 pub use crate::merger::scandal_merger;
 pub use crate::plan::{PlanHandle as scandal_plan, scandal_estimate};
 pub use crate::read::{scandal_buffer, scandal_read};
 pub use crate::resources::{scandal_host, scandal_memory, scandal_store};
 pub use crate::scan::{scandal_scan, scandal_worker};
+pub use crate::session::scandal_buffer_pool;
 pub use crate::stats::scandal_stats;
 pub use crate::table::{scandal_lookup, scandal_table};
 pub use crate::types::*;

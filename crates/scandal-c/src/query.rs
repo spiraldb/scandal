@@ -45,7 +45,7 @@ impl scandal_query {
             Ok(Query {
                 rows,
                 filter: decoder.optional(self.filter, root)?,
-                emit: self.emit.bind(&mut decoder, root, ordered)?,
+                emit: self.emit.bind(&mut decoder, root)?,
                 ordered,
                 wanted: self.wanted.bind(&mut decoder, root)?,
             })
@@ -67,12 +67,7 @@ impl Decoder<'_> {
 }
 
 impl scandal_emit {
-    unsafe fn bind(
-        &self,
-        decoder: &mut Decoder<'_>,
-        root: &DType,
-        ordered: bool,
-    ) -> VortexResult<Emit> {
+    unsafe fn bind(&self, decoder: &mut Decoder<'_>, root: &DType) -> VortexResult<Emit> {
         // SAFETY: only descriptors for the selected emit variant are borrowed.
         unsafe {
             match self.kind {
@@ -86,7 +81,7 @@ impl scandal_emit {
                         .collect::<VortexResult<_>>()?,
                     measures: slice(self.measures, self.measures_len)
                         .iter()
-                        .map(|req| req.bind(decoder, root, ordered))
+                        .map(|req| req.bind(decoder, root))
                         .collect::<VortexResult<_>>()?,
                 }),
                 SCANDAL_UNNEST => Ok(Emit::unnest(get(self.unnest).bind(decoder, root, &[])?)),
@@ -112,12 +107,7 @@ impl scandal_emit {
 }
 
 impl scandal_agg_request {
-    unsafe fn bind(
-        &self,
-        decoder: &mut Decoder<'_>,
-        root: &DType,
-        ordered: bool,
-    ) -> VortexResult<AggRequest> {
+    unsafe fn bind(&self, decoder: &mut Decoder<'_>, root: &DType) -> VortexResult<AggRequest> {
         if self.input.len == 0 && self.function.len == 0 {
             return Ok(AggRequest::row_count());
         }
@@ -133,7 +123,7 @@ impl scandal_agg_request {
             decoder.bind(input, root)?,
             AggregateFnRef::from_proto(&proto, decoder.session)?,
         );
-        Ok(if !ordered && self.accept_reordered != 0 {
+        Ok(if self.accept_reordered != 0 {
             request.with_float_reassociation()
         } else {
             request
@@ -206,12 +196,22 @@ impl scandal_wanted {
                 SCANDAL_ALL => Ok(Wanted::All),
                 SCANDAL_FIRST => Ok(Wanted::First(self.first)),
                 SCANDAL_TOP_N => Ok(Wanted::TopN(get(self.top_n).bind(decoder, root)?)),
-                SCANDAL_CANDIDATES => Ok(Wanted::Candidates(
-                    slice(self.advice, self.advice_len)
-                        .iter()
-                        .map(|expr| Advice::new(decoder.bind(expr.as_slice(), root)?))
-                        .collect::<VortexResult<_>>()?,
-                )),
+                SCANDAL_CANDIDATES => {
+                    let has_lookup = crate::session::has_integer_lookup(decoder.session);
+                    Ok(Wanted::Candidates(
+                        slice(self.advice, self.advice_len)
+                            .iter()
+                            .map(|expr| {
+                                let advice = Advice::new(decoder.bind(expr.as_slice(), root)?)?;
+                                Ok(if has_lookup {
+                                    advice.with_integer_lookup(crate::session::c_integer_lookup)
+                                } else {
+                                    advice
+                                })
+                            })
+                            .collect::<VortexResult<_>>()?,
+                    ))
+                }
                 kind => vortex_bail!("invalid wanted kind {kind}"),
             }
         }
@@ -330,15 +330,13 @@ mod tests {
                 measures_len: measures.len(),
                 ..Default::default()
             };
-            for ordered in [false, true] {
-                // SAFETY: no dynamic sources, and both messages live through binding.
-                let bound = unsafe {
-                    let mut decoder = Decoder::new(&session, ptr::null(), 0);
-                    emit.bind(&mut decoder, &dtype, ordered)?
-                };
-                assert!(!bound.aggregates()[0].allows_float_reassociation());
-                assert_eq!(bound.aggregates()[1].allows_float_reassociation(), !ordered);
-            }
+            // SAFETY: no dynamic sources, and both messages live through binding.
+            let bound = unsafe {
+                let mut decoder = Decoder::new(&session, ptr::null(), 0);
+                emit.bind(&mut decoder, &dtype)?
+            };
+            assert!(!bound.aggregates()[0].allows_float_reassociation());
+            assert!(bound.aggregates()[1].allows_float_reassociation());
         }
         Ok(())
     }

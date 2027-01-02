@@ -63,10 +63,10 @@ pub struct scandal_memory_account {
     pub shrink: Option<CountFn>,
     pub release: Option<Callback>,
 }
-struct Account {
-    context: Arc<Context>,
-    grow: CountFn,
-    shrink: CountFn,
+pub(crate) struct Account {
+    pub(crate) context: Arc<Context>,
+    pub(crate) grow: CountFn,
+    pub(crate) shrink: CountFn,
 }
 impl MemoryAccount for Account {
     fn grow(&self, bytes: usize) {
@@ -129,8 +129,32 @@ pub unsafe extern "C" fn scandal_memory_get_usage(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn scandal_memory_debt(bank: *const scandal_memory) -> usize {
+    // SAFETY: the caller lends a live bank.
+    guard(|| unsafe { get(bank) }.debt())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scandal_memory_available(bank: *const scandal_memory) -> usize {
+    // SAFETY: the caller lends a live bank.
+    guard(|| unsafe { get(bank) }.available())
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn scandal_store_new(bytes: usize, workers: usize) -> *mut scandal_store {
     guard(|| owned(Store::with_workers(bytes, workers)))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scandal_store_is_empty(store: *const scandal_store) -> bool {
+    // SAFETY: the caller lends a live store.
+    guard(|| unsafe { get(store) }.is_empty())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scandal_store_hits(store: *const scandal_store) -> u64 {
+    // SAFETY: the caller lends a live store.
+    guard(|| unsafe { get(store) }.hits())
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn scandal_object_store() -> scandal_link {
