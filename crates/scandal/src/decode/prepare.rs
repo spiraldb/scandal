@@ -266,6 +266,21 @@ mod tests {
     use vortex_array::validity::Validity;
 
     #[test]
+    fn multi_batch_projection_reuses_dictionary_with_canonical_codes() -> VortexResult<()> {
+        let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+        let codes = PrimitiveArray::from_iter([0u32, 1, 1, 0, 1, 0]).into_array();
+        let values = VarBinViewArray::from_iter_str(["east", "west"]).into_array();
+        let page = DictArray::try_new(codes, values)?.into_array();
+        let under = RowSet::from_range(0..6);
+        let sparse = RowSet::from_indices(vec![0, 2, 3, 5])?;
+        for wanted in [&under, &sparse] {
+            // None leaves the original page and its row mapping in the scheduler.
+            assert!(selected(&page, &under, wanted, Some(2), &mut ctx)?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn survivors_keep_filter_slack_but_detach_large_slices() -> VortexResult<()> {
         let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
         for extra in [FILTER_SLACK_BYTES / size_of::<u32>(), 4096] {
