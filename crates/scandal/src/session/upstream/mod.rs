@@ -13,7 +13,9 @@ use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::runend::{RunEndArrayExt, RunEndArraySlotsExt, slice_relative_ends};
 use vortex_array::arrays::{Dict, PrimitiveArray, RunEnd};
 use vortex_array::scalar::Scalar;
-use vortex_array::{ArrayRef, ExecutionCtx, VTable, match_each_integer_ptype, match_each_unsigned_integer_ptype};
+use vortex_array::{
+    ArrayRef, ExecutionCtx, VTable, match_each_integer_ptype, match_each_unsigned_integer_ptype,
+};
 use vortex_error::{VortexResult, vortex_err};
 
 pub(super) fn register(session: &AggregateFnSession) {
@@ -32,10 +34,10 @@ impl DynAggregateKernel for EncodedSum {
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<Scalar>> {
-        let Some(width) = function.as_opt::<IntegerSum>() else {
+        let Some(SumWidth::Wide) = function.as_opt::<IntegerSum>() else {
             return Ok(None);
         };
-        let Some(dtype) = IntegerSum.partial_dtype(width, batch.dtype()) else {
+        let Some(dtype) = IntegerSum.partial_dtype(&SumWidth::Wide, batch.dtype()) else {
             return Ok(None);
         };
         let sum = if batch.is_empty() {
@@ -56,7 +58,8 @@ impl EncodedSum {
     // Each child slot inherits the number of logical rows it represents.
     // Counts are private scratch. Only the input children execute through
     // the session allocator, and the result is a scalar.
-    fn weighted_sum(mut input: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<i128>> {
+    fn weighted_sum(input: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<i128>> {
+        let mut input = input.clone();
         let mut weights: Option<Vec<usize>> = None;
         loop {
             if let Some(dict) = input.as_opt::<Dict>() {
@@ -66,43 +69,56 @@ impl EncodedSum {
                 match_each_integer_ptype!(codes.ptype(), |C| {
                     for (i, &code) in codes.as_slice::<C>().iter().enumerate() {
                         if valid.value(i) {
-                            let count = counts.get_mut(code as usize)
+                            let count = counts
+                                .get_mut(code as usize)
                                 .ok_or_else(|| vortex_err!("dictionary code out of bounds"))?;
                             *count += weights.as_ref().map_or(1, |w| w[i]);
                         }
                     }
                 });
                 weights = Some(counts);
-                input = dict.values();
+                input = dict.values().clone();
             } else if let Some(runs) = input.as_opt::<RunEnd>() {
                 let ends = runs.ends().clone().execute::<PrimitiveArray>(ctx)?;
                 let mut start = 0;
                 let mut counts = Vec::with_capacity(ends.len());
                 match_each_unsigned_integer_ptype!(ends.ptype(), |E| {
-                    for end in slice_relative_ends(ends.as_slice::<E>(), runs.offset(), input.len()) {
-                        counts.push(weights.as_ref().map_or_else(
-                            || end - start,
-                            |w| w[start..end].iter().sum(),
-                        ));
+                    for end in slice_relative_ends(ends.as_slice::<E>(), runs.offset(), input.len())
+                    {
+                        counts.push(
+                            weights
+                                .as_ref()
+                                .map_or_else(|| end - start, |w| w[start..end].iter().sum()),
+                        );
                         start = end;
                     }
                 });
                 weights = Some(counts);
-                input = runs.values();
+                input = runs.values().clone();
             } else {
                 break;
             }
         }
 
-        let values = input.clone().execute::<PrimitiveArray>(ctx)?;
-        let valid = values.as_ref().validity()?.execute_mask(values.len(), ctx)?;
-        // Signed inputs fit i128 for any addressable row count. Unsigned
-        // inputs only support wrapping sums, so only the low 64 bits matter.
+        let values = input.execute::<PrimitiveArray>(ctx)?;
+        let valid = values
+            .as_ref()
+            .validity()?
+            .execute_mask(values.len(), ctx)?;
+        // Signed inputs fit i128 for any addressable row count.
         Ok(match_each_integer_ptype!(values.ptype(), |T| {
-            values.as_slice::<T>().iter().enumerate().filter_map(|(i, &value)| {
-                let count = weights.as_ref().map_or(1, |w| w[i]);
-                (count != 0 && valid.value(i)).then(|| i128::from(value).wrapping_mul(count as i128))
-            }).reduce(i128::wrapping_add)
+            values
+                .as_slice::<T>()
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &value)| {
+                    let count = weights.as_ref().map_or(1, |w| w[i]);
+                    (count != 0 && valid.value(i)).then(|| i128::from(value) * count as i128)
+                })
+                .reduce(|a, b| a + b)
         }))
     }
 }
+
+#[cfg(test)]
+mod tests;
