@@ -228,9 +228,11 @@ static void fail_worker(local *h) {
 
 void ibsc_stats(local *h, uint64_t *out, size_t n) {
     counts c = h->stats;
+    // Listings count actual preads and GETs on the issuing seat. A scan
+    // range can reuse some or all of an already counted suffix.
     // Only the last DONE seat sees all issued reads. A cancelled scan has
     // no final seat, so the leader reports the cancellation snapshot.
-    if (h->scan && (!h->team || h->final_worker ||
+    if (!h->listing && h->scan && (!h->team || h->final_worker ||
                     (h == h->team->leader && atomic_load(&h->team->stopped)))) {
         scandal_stats *stats = scandal_scan_stats(h->scan);
         for (size_t i = 0; i < scandal_stats_len(stats); ++i) {
@@ -274,7 +276,7 @@ static void local_read(local *h, scandal_read *read) {
         scandal_read_fail(read, NULL, bytes("invalid local file object"));
         return;
     }
-    if (!h->scan) {
+    if (!h->scan || h->listing) {
         h->stats.reads++;
         h->stats.bytes += span.len;
     }

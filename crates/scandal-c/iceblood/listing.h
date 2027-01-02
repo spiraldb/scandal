@@ -169,12 +169,6 @@ int32_t ibsc_finish(local *h) {
 // Yield to Blood between polls so cancellation covers follow-up footer reads.
 static scandal_progress listing_step(local *h) {
     listing *l = h->listing;
-#ifdef IBSC_S3
-    if (l->suffixes_remaining) {
-        if (!remote_suffixes(h, NULL)) return SCANDAL_ERROR;
-        if (l->suffixes_remaining) return SCANDAL_IDLE;
-    }
-#endif
     bool idle = false;
     for (size_t i = 0; i < l->samples; ++i) {
         scandal_load *load = l->loads[i];
@@ -204,6 +198,10 @@ static scandal_progress listing_step(local *h) {
         default: return SCANDAL_ERROR;
         }
     }
+#ifdef IBSC_S3
+    if (l->suffixes_remaining)
+        return remote_suffixes(h, NULL) ? SCANDAL_IDLE : SCANDAL_ERROR;
+#endif
     if (idle) {
 #ifdef IBSC_S3
         if (h->remote) return remote_drive(h, true) ? SCANDAL_IDLE : SCANDAL_ERROR;

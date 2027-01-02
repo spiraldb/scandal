@@ -93,6 +93,8 @@ static local *leave_team(local *h) {
     local *leader = t->leader;
     bool helper = h != leader;
     pthread_mutex_lock(&t->lock);
+    t->stats.reads += h->stats.reads;
+    t->stats.bytes += h->stats.bytes;
     t->stats.batches += h->stats.batches;
     t->stats.rows += h->stats.rows;
     t->dictionaries += h->dictionaries;
@@ -107,8 +109,7 @@ static local *leave_team(local *h) {
     pthread_mutex_unlock(&t->lock);
     if (helper) free(h);
     if (!last) return NULL;
-    leader->stats.batches = t->stats.batches;
-    leader->stats.rows = t->stats.rows;
+    leader->stats = t->stats;
     leader->dictionaries = t->dictionaries;
     leader->dictionary_rows = t->dictionary_rows;
     leader->dictionary_entries = t->dictionary_entries;

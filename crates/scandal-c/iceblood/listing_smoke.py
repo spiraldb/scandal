@@ -42,6 +42,10 @@ def check(native, patched, root):
         assert result.stderr.count(b"scandal total_rows=") == 1, result.stderr
         assert b"scandal total_rows=5 file=" in result.stderr, result.stderr
 
+        # Each tiny file fits in its suffix. The interior footer is served
+        # from that GET and must not appear as another physical read.
+        assert b"scandal reads=3 bytes=" in result.stderr, result.stderr
+
         # Remote object indices are sparse. Revisit both a local and a remote
         # path after intervening objects and force data reads on both stores.
         mixed = [bucket / "a.parquet", "s3://bench/b.parquet",

@@ -111,11 +111,15 @@ static void check_shared_count(const char *path, uint64_t rows) {
     assert(s);
     for (int cancel = 0; cancel <= 1; ++cancel) {
         local *h = ibsc_listing(s, 1);
-        assert(h && !ibsc_add(h, path, strlen(path)) && !ibsc_add(h, path, strlen(path)));
+        assert(h);
+        for (int i = 0; i < 3; ++i) assert(!ibsc_add(h, path, strlen(path)));
         assert(!ibsc_finish(h) && !ibsc_request(h, 1) && !ibsc_workers(h, 2));
         int64_t n;
         while ((n = ibsc_next(h, 127)) == -2) {}
         assert(n == -3 && !ibsc_answer(h, 1) && ibsc_next(h, 127) == -5);
+        // The interior occurrence has not been read when admission opens.
+        // Its exact count must still reach the single merged result.
+        assert(h->listing->files[1] && h->listing->plans[0] && h->listing->plans[1]);
         count_worker leader = {.handle = h}, peer = {.handle = ibsc_join(h)};
         assert(peer.handle && !ibsc_join(h));
         if (cancel) {
@@ -129,7 +133,7 @@ static void check_shared_count(const char *path, uint64_t rows) {
         assert(!pthread_create(&thread, NULL, drain_count, &peer));
         drain_count(&leader);
         assert(!pthread_join(thread, NULL));
-        assert((!leader.count != !peer.count) && leader.count + peer.count == 2 * rows);
+        assert((!leader.count != !peer.count) && leader.count + peer.count == 3 * rows);
     }
     // A peer may see a stale bar after the leader tightens it.
     local *h = ibsc_listing(s, 1);
