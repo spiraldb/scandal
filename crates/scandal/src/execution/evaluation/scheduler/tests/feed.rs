@@ -773,7 +773,8 @@ fn measured_demand_can_cover_later_footers_with_one_worker() {
 fn parallel_projection_prices_repeated_domains_and_honors_host_limits() {
     for (batch_rows, domain) in [(65536, 65536), (40000, 65536), (65536, 2)] {
         let entries = VarBinArray::from_strs(vec!["an out of line string"; domain]).into_array();
-        let codes = PrimitiveArray::from_iter((0..65536u32).map(|i| i % domain as u32)).into_array();
+        let codes =
+            PrimitiveArray::from_iter((0..65536u32).map(|i| i % domain as u32)).into_array();
         let dict = DictArray::try_new(codes, entries).unwrap().into_array();
         let plan = table(vec![
             ColumnPlan::resident(PrimitiveArray::from_iter(0..65536i64).into_array()),

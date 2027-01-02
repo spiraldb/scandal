@@ -231,7 +231,10 @@ impl Scheduler {
             // exported once per batch. Initially price one unit per field.
             let row = rate.map_or(columns, |ns| ns * host / (host + ns * repeated));
             cpu += row;
-            (1., assembly + row * repeated + if rate.is_none() { host } else { 0. })
+            (
+                1.,
+                assembly + row * repeated + if rate.is_none() { host } else { 0. },
+            )
         };
         move |rows| {
             let work = rows as f64 * cpu;

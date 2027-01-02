@@ -270,7 +270,10 @@ mod tests {
         assert!(selected(&page, &under, &under, Some(2), &mut ctx)?.is_none());
         let compact = selected(&page, &under, &sparse, Some(2), &mut ctx)?.unwrap();
         let dict = compact.as_::<Dict>();
-        assert_eq!(dict.codes().as_::<Primitive>().as_slice::<u32>(), &[0, 1, 0, 0]);
+        assert_eq!(
+            dict.codes().as_::<Primitive>().as_slice::<u32>(),
+            &[0, 1, 0, 0]
+        );
         let values = VarBinViewArray::from_iter_str(["a", "b", "c", "d", "e"]).into_array();
         let page = DictArray::try_new(page.as_::<Dict>().codes().clone(), values)?.into_array();
         let compact = selected(&page, &under, &sparse, Some(2), &mut ctx)?.unwrap();
