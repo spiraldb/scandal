@@ -3,6 +3,7 @@
 
 use scandal::kernel::decimal;
 use scandal::kernel::minute::{Minute, MinuteOp};
+use vortex::array::scalar_fn::builtin::cast::cast_is_infallible_for_values;
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;
 use vortex::dtype::PType;
@@ -109,14 +110,29 @@ fn list_length_input<'a>(func: &BoundFunction<'a>) -> Option<&'a ExpressionRef> 
     (children.next().is_none() && returns_a_list(child)).then_some(child)
 }
 
-// DuckDB can truncate a timestamp from nanoseconds to microseconds. Vortex requires an explicit
-// rounding mode for that conversion, and this check has only the DuckDB types. DuckDB and Vortex
-// also round casts from floats to integers differently.
-// TODO(connor): Send extension literals from the DuckDB and DataFusion converters, and map
-// truncating DuckDB casts to named functions, as the DataFusion converter does for timestamps
-// (item RU3 of https://github.com/vortex-data/vortex/issues/11114).
-pub(super) fn integer_cast(cast: &duckdb::BoundCast<'_>, target: &duckdb::LogicalTypeRef) -> bool {
-    target.is_primitive_integer() && cast.child.return_type().is_primitive_integer()
+pub(super) fn supported_cast(
+    cast: &duckdb::BoundCast<'_>,
+    target: &duckdb::LogicalTypeRef,
+    after_filter: bool,
+) -> bool {
+    let source = cast.child.return_type();
+    if source.is_primitive_integer() {
+        return target.is_primitive_integer() && (after_filter || !cast.can_throw);
+    }
+    // DuckDB marks decimal casts as throwable even when the target
+    // preserves all integer and fractional digits. Check the types.
+    if !source.is_decimal() {
+        return false;
+    }
+    if target.as_type_id() == DUCKDB_TYPE::DUCKDB_TYPE_DOUBLE {
+        // DuckDB uses the native integer conversion through BIGINT.
+        return source.as_decimal().0 <= 18;
+    }
+    if !target.is_decimal() {
+        return false;
+    }
+    let dtype = |t| DType::from_logical_type(t, Nullability::Nullable);
+    matches!((dtype(source), dtype(target)), (Ok(from), Ok(to)) if cast_is_infallible_for_values(&from, &to))
 }
 
 #[expect(
@@ -280,9 +296,7 @@ pub fn can_push_expression(value: &ExpressionRef) -> bool {
         BoundColumnRef(_) => true,
         BoundConstant(_) => true,
         BoundCast(cast) => {
-            !cast.can_throw
-                && integer_cast(&cast, value.return_type())
-                && can_push_expression(cast.child)
+            supported_cast(&cast, value.return_type(), false) && can_push_expression(cast.child)
         }
         BoundRef => true,
         BoundComparison(comp) => can_push_expression(comp.left) && can_push_expression(comp.right),
@@ -357,7 +371,7 @@ pub fn try_from_projection_expression(
         }
         BoundCast(c) => {
             let target = value.return_type();
-            if c.can_throw || !integer_cast(&c, target) {
+            if !supported_cast(&c, target, false) {
                 None
             } else {
                 let dtype = DType::from_logical_type(target, field.dtype.nullability())?;
