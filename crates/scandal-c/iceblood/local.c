@@ -105,6 +105,8 @@ typedef struct {
     size_t alignment;
     char *name;
     void *builder;
+    ib_session *app, *execution;
+    scandal_plan *pending;
     const scandal_session *session;
     scandal_object object;
     scandal_config config;
@@ -115,6 +117,7 @@ typedef struct {
     scandal_worker *worker;
     scandal_iceblood_vectors *vectors;
     counts stats;
+    _Atomic bool reported_binding;
     bool cancelled, failed, offer, rows_only, dictionaries_enabled, done;
     int32_t mode;
     uint64_t row, rows, n, total_rows, whole;
@@ -170,12 +173,25 @@ static bool listing_load(local *h, size_t i, uint64_t size, scandal_buffer *buf)
 #include "remote.h"
 #endif
 
-void ibsc_free(ib_session *s) {
-    scandal_formats_free(s->formats);
+static void free_resources(ib_session *s) {
     scandal_memory_free(s->memory);
     scandal_host_free(s->host);
+}
+
+void ibsc_free(ib_session *s) {
+    free_resources(s);
+    scandal_formats_free(s->formats);
     scandal_session_free(s->session);
     free(s);
+}
+
+static bool init_resources(ib_session *s, size_t budget) {
+    scandal_callbacks callbacks = {
+        .context = &s->wake, .clock = now, .notify = wake_all, .reader = wake_all
+    };
+    s->host = scandal_host_new(&callbacks, NULL);
+    s->memory = scandal_memory_new(budget, NULL, NULL);
+    return s->host && s->memory;
 }
 
 ib_session *ibsc_session(size_t budget) {
@@ -188,14 +204,9 @@ ib_session *ibsc_session(size_t budget) {
     ib_session *s = calloc(1, sizeof(*s));
     if (!s) return NULL;
     scandal_allocator allocator = {.allocate = allocate, .deallocate = release};
-    scandal_callbacks callbacks = {
-        .context = &s->wake, .clock = now, .notify = wake_all, .reader = wake_all
-    };
     s->session = scandal_session_new(&allocator, NULL);
-    s->host = scandal_host_new(&callbacks, NULL);
-    s->memory = scandal_memory_new(budget, NULL, NULL);
     s->formats = scandal_iceblood_formats_default();
-    if (!s->session || !s->host || !s->memory || !s->formats || ibq_register(s->session)) {
+    if (!s->session || !init_resources(s, budget) || !s->formats || ibq_register(s->session)) {
         ibsc_free(s);
         return NULL;
     }
@@ -321,6 +332,7 @@ void ibsc_close(local *h) {
 #endif
     scandal_format_free(h->format);
     scandal_scan_free(h->scan);
+    scandal_plan_free(h->pending);
     scandal_plan_free(h->plan);
     scandal_load_free(h->load);
     listing_free(h->listing);
@@ -328,6 +340,10 @@ void ibsc_close(local *h) {
     if (h->fd >= 0) close(h->fd);
     free(h->bound);
     free(h->name);
+    if (h->execution) {
+        free_resources(h->execution);
+        free(h->execution);
+    }
     free(h);
 }
 
@@ -337,6 +353,7 @@ local *ibsc_open(ib_session *s, const char *path, size_t len) {
     if (!h) return NULL;
     h->wake = &s->wake;
     h->fd = -1;
+    h->app = s;
     h->session = s->session;
     h->config.reads = 1;
     h->name = strndup(path, len);
@@ -395,6 +412,62 @@ local *ibsc_open(ib_session *s, const char *path, size_t len) {
     return h;
 fail:
     free(suffix.owner);
+    ibsc_close(h);
+    return NULL;
+}
+
+static bool discover(local *h);
+
+// Published bindings have already been discovered. A late read can instead
+// supply a private, freshly opened file when the first occurrence changed.
+// Only the plan and the open file description are shared across scans.
+local *ibsc_scan(local *bound, size_t budget, uint64_t capacity, uint64_t files) {
+    if (!bound || !bound->app || !files || files > SCANDAL_MAX_FILES || !discover(bound))
+        return NULL;
+    ib_session *s = calloc(1, sizeof(*s));
+    if (!s) return NULL;
+    s->session = bound->app->session;
+    s->formats = bound->app->formats;
+    local *h = NULL;
+    if (init_resources(s, budget))
+        h = files > 1 ? ibsc_listing(s, capacity) : calloc(1, sizeof(*h));
+    if (!h) {
+        free_resources(s);
+        free(s);
+        return NULL;
+    }
+    h->execution = s;
+    h->fd = -1;
+    h->size = bound->size;
+    h->pending = scandal_plan_clone(bound->plan);
+    if (!h->pending) goto fail;
+    // A binding can feed several scans. Charge its physical reads once.
+    if (!atomic_exchange(&bound->reported_binding, true)) h->stats = bound->stats;
+    if (bound->local_io) {
+        h->fd = fcntl(bound->fd, F_DUPFD_CLOEXEC, 0);
+        if (h->fd < 0) goto fail;
+    }
+    if (h->listing) {
+        if (ibsc_add(h, bound->name, strlen(bound->name))) goto fail;
+        return h;
+    }
+    h->session = s->session;
+    h->wake = &s->wake;
+    h->alignment = bound->alignment;
+    h->local_io = bound->local_io;
+    h->name = strdup(bound->name);
+    if (!h->name || !(h->builder = ibq_new())) goto fail;
+    h->object.name = bytes(h->name);
+    h->config.reads = bound->config.reads;
+    h->config.resources = (scandal_resources){
+        .host = s->host, .memory = s->memory, .objects = &h->object, .objects_len = 1,
+        .link = bound->config.resources.link
+    };
+#ifdef IBSC_S3
+    if (!h->local_io && !remote_open(h)) goto fail;
+#endif
+    return h;
+fail:
     ibsc_close(h);
     return NULL;
 }
@@ -560,6 +633,9 @@ static int64_t load_plan(local *h, bool schema) {
             h->failed = true;
             return -1;
         }
+    } else if (h->pending) {
+        h->plan = h->pending;
+        h->pending = NULL;
     } else {
         switch (scandal_load_step(h->load, &h->error)) {
         case SCANDAL_IDLE: return fetch(h, true) ? -2 : -1;

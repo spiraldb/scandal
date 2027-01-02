@@ -120,6 +120,8 @@ int32_t ibsc_finish(local *h) {
     l->loads = calloc(l->len, sizeof(*l->loads));
     l->plans = calloc(l->len, sizeof(*l->plans));
     if (!l->loads || !l->plans) return -1;
+    l->plans[0] = h->pending;
+    h->pending = NULL;
     h->config.resources = (scandal_resources){
         .host = l->session->host, .memory = l->session->memory,
         .objects = l->objects, .objects_len = l->len
@@ -145,6 +147,11 @@ int32_t ibsc_finish(local *h) {
             struct stat st;
             const char *path = (const char *)l->objects[i].name.data;
             if (!strncmp(path, "s3://", 5)) continue;
+            if (l->plans[i]) {
+                l->fds[i] = h->fd;
+                h->fd = -1;
+                continue;
+            }
             l->fds[i] = open(path, O_RDONLY | O_CLOEXEC);
             if (l->fds[i] < 0 || fstat(l->fds[i], &st) ||
                 !listing_load(h, i, st.st_size, NULL)) return -1;
@@ -153,6 +160,11 @@ int32_t ibsc_finish(local *h) {
     if (l->suffixes_remaining) {
 #ifdef IBSC_S3
         if (!remote_listing(h)) return -1;
+        if (l->plans[0] && l->urls[0]) {
+            l->sizes[0] = h->size;
+            h->remote->next_suffix = 1;
+            --l->suffixes_remaining;
+        }
 #else
         return -1;
 #endif
@@ -228,5 +240,5 @@ static scandal_progress listing_step(local *h) {
 static bool loading(local *h) {
     if (!h->builder || h->scan || h->cancelled || h->failed || h->error) return false;
     if (h->listing) return !h->plan;
-    return h->load != NULL;
+    return h->load || h->pending;
 }

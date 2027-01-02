@@ -43,9 +43,15 @@ static void check_schema(ib_session *session, const char *path) {
         if (!strcmp((char *)name, "EventTime")) event = kind == 9;
     }
     assert(user && phrase && event);
-    ibsc_close(h);
-
-    h = ibsc_open(session, path, strlen(path));
+    local *bound = h;
+    h = ibsc_scan(bound, 1 << 24, 1, 1);
+    local *other = ibsc_scan(bound, 1 << 24, 1, 1);
+    assert(h && other && h->wake != other->wake && h->stats.reads == bound->stats.reads);
+    assert(!ibsc_request(other, 1) && ibsc_next(other, 1) == -3);
+    assert(!other->stats.reads && ibsc_whole(other) == ibsc_whole(bound));
+    ibsc_cancel(other);
+    ibsc_close(other);
+    ibsc_close(bound);
     assert(h && !ibsc_project(h, (const uint8_t *)"EventTime", 9, NULL, 0));
     int64_t n, value;
     while ((n = ibsc_next(h, 1)) == -2) {}
@@ -109,10 +115,12 @@ static void check_shared_count(const char *path, uint64_t rows) {
     // Use the thread-safe session allocator, separate from the test counters.
     ib_session *s = ibsc_session(1 << 24);
     assert(s);
+    local *bound = ibsc_open(s, path, strlen(path));
+    assert(bound);
     for (int cancel = 0; cancel <= 1; ++cancel) {
-        local *h = ibsc_listing(s, 1);
-        assert(h);
-        for (int i = 0; i < 3; ++i) assert(!ibsc_add(h, path, strlen(path)));
+        local *h = ibsc_scan(bound, 1 << 24, 1, 3);
+        assert(h && ibsc_whole(bound) == rows);
+        for (int i = 1; i < 3; ++i) assert(!ibsc_add(h, path, strlen(path)));
         assert(!ibsc_finish(h) && !ibsc_request(h, 1) && !ibsc_workers(h, 2));
         int64_t n;
         while ((n = ibsc_next(h, 127)) == -2) {}
@@ -135,6 +143,7 @@ static void check_shared_count(const char *path, uint64_t rows) {
         assert(!pthread_join(thread, NULL));
         assert((!leader.count != !peer.count) && leader.count + peer.count == 3 * rows);
     }
+    ibsc_close(bound);
     // A peer may see a stale bar after the leader tightens it.
     local *h = ibsc_listing(s, 1);
     assert(h && !ibsc_add(h, path, strlen(path)) && !ibsc_finish(h));
