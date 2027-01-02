@@ -957,41 +957,49 @@
 -priv fn open_pool(a: Args, grants: Vec<objstore.Grant>) -> objstore.Pool needs { objstore.Machine, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { objstore.StoreError } {
 +priv fn open_pool(a: Args, grants: Vec<objstore.Grant>) -> objstore.Pool needs { objstore.ScanDAL, objstore.Machine, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { objstore.StoreError } {
      let cfg: objstore.StoreConfig = objstore.StoreConfig.from_env()
---- a/pkg/engine/pg_describe_tests.blood
-+++ b/pkg/engine/pg_describe_tests.blood
-@@ -4,1 +4,35 @@
+--- a/pkg/server/answer.blood
++++ b/pkg/server/answer.blood
+@@ -15,2 +15,2 @@
+-pub fn Slot.close(move s: Slot) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
++pub fn Slot.close(move s: Slot) needs { objstore.ScanDAL, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+     let Slot { pool, lake, watched } = move s
+--- /dev/null
++++ b/apps/iceblood/scandal_tests.blood
+@@ -0,0 +1,37 @@
++namespace iceblood
++
 +test "ScanDAL bindings end with Describe, failed preparation and execution" {
 +    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
-+        let dir: str = files_dir()
++        let dir: str = "${std.sys.temp_dir()}/iceblood-scandal-${(std.Uuid.v4() catch { _ => std.Uuid.nil() }).text()}"
 +        std.sys.Fs.make_dir_all(dir)?
++        defer { std.sys.Fs.remove_tree(dir) ?? () }
 +        let path: str = "$dir/data.parquet"
-+        assert told_in(dir, "copy (select 42 as id) to '$path'")? == ["1"]
-+        let lake: Lake = Lake.folder(dir)
++        let lake: engine.Lake = engine.Lake.folder(dir)
 +        defer lake.close()
 +        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
 +        defer pool.close()
++        let copied: engine.Answer = engine.execute("copy (select 42 as id) to '$path'", [], mut lake, pool, engine.Limits {})?
++        copied.close()
 +        let query: str = "select id from read_scandal('$path')"
 +        let bad: str = "select missing from read_scandal('$path')"
 +        for _ in 0..2 {
-+            let meta: PgStatementMeta = describe_for_pg(query, [], mut lake, pool)?
++            let meta: engine.PgStatementMeta = engine.describe_for_pg(query, [], mut lake, pool)?
 +            assert meta.columns.len() == 1
 +            assert pool.find_binding(path).1 == 0
-+            assert (try describe_for_pg(bad, [], mut lake, pool)) is .Err(_)
++            assert (try engine.describe_for_pg(bad, [], mut lake, pool)) is .Err(_)
 +            assert pool.find_binding(path).1 == 0
-+            let _ = columns_of(query, [], mut lake, pool)?
++            let _ = engine.columns_of(query, [], mut lake, pool)?
 +            assert pool.find_binding(path).1 == 0
-+            assert (try prepare(bad, mut lake, pool)) is .Err(_)
++            assert (try engine.prepare(bad, mut lake, pool)) is .Err(_)
 +            assert pool.find_binding(path).1 == 0
 +        }
-+        let prepared: Prepared = prepare(query, mut lake, pool)?
++        let prepared: engine.Prepared = engine.prepare(query, mut lake, pool)?
 +        assert pool.find_binding(path).1 != 0
 +        for _ in 0..2 {
-+            let answer: Answer = prepared.run(pool, scan.ScanOptions {})?
++            let answer: engine.Answer = prepared.run(pool, scan.ScanOptions {})?
 +            defer answer.close()
 +            assert answer.rows() == 1 && answer.show(0, 0) == "42"
 +            assert pool.find_binding(path).1 == 0
 +        }
 +    }
 +}
-+
- test "describe_for_pg describes SELECT with unbound params and suppresses DML Count columns" {
