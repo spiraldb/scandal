@@ -284,16 +284,16 @@ fn decimal_cast_comparison_pushdown_edge_cases() -> VortexResult<()> {
         );
     }
 
-    // 2. NotEq is rejected.
+    // 2. NotEq translates to Exact when a unique decimal value matches the float literal.
     let neq = mk_cast_cmp(
         DataType::Float64,
         Operator::NotEq,
         ScalarValue::Float64(Some(0.06)),
     );
-    assert_eq!(
+    assert!(matches!(
         translate_physical_expr(&neq, &proj, &schema, &session),
-        TranslatedFilter::Unsupported
-    );
+        TranslatedFilter::Exact(_)
+    ));
 
     // 3. Halfway non-representable equality (`= 0.065` on scale 2: `k_lo=7 > k_hi=6`) is rejected.
     let halfway_eq = mk_cast_cmp(
@@ -1163,6 +1163,153 @@ fn utf8_prefix_in_single_pass_handles_ascii_multibyte_short_nulls_and_dict()
             .map(|i| utf8_mask.value(i))
             .collect::<Vec<_>>(),
         vec![true, false, true, false, true, false, true, true, false]
+    );
+    Ok(())
+}
+
+#[test]
+fn left_prefix_translates_to_exact_utf8_range() -> Result<(), Box<dyn std::error::Error>> {
+    let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8View, true)]));
+    let session = crate::new_scandal_session();
+    let left_fn = Arc::new(ScalarFunctionExpr::new(
+        "left",
+        datafusion::functions::unicode::left(),
+        vec![
+            Arc::new(PhysicalColumn::new("s", 0)),
+            Arc::new(PhysicalLiteral::new(ScalarValue::Int64(Some(2)))),
+        ],
+        Arc::new(Field::new("r", DataType::Utf8View, true)),
+        Default::default(),
+    ));
+    let eq_expr: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+        left_fn,
+        Operator::Eq,
+        Arc::new(PhysicalLiteral::new(ScalarValue::Utf8(Some(
+            "ab".to_owned(),
+        )))),
+    ));
+    let TranslatedFilter::Exact(pred) = translate_physical_expr(&eq_expr, &[0], &schema, &session)
+    else {
+        return Err("expected Exact translation for LEFT(s, 2) = 'ab'".into());
+    };
+    let root_dt = session.arrow().from_arrow_schema(&schema)?;
+    assert!(pred.bind(&root_dt).is_ok());
+
+    // Multibyte UTF-8 LEFT(s, 2) = '日本'
+    let mb_fn = Arc::new(ScalarFunctionExpr::new(
+        "left",
+        datafusion::functions::unicode::left(),
+        vec![
+            Arc::new(PhysicalColumn::new("s", 0)),
+            Arc::new(PhysicalLiteral::new(ScalarValue::Int64(Some(2)))),
+        ],
+        Arc::new(Field::new("r", DataType::Utf8View, true)),
+        Default::default(),
+    ));
+    let mb_eq: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+        mb_fn,
+        Operator::Eq,
+        Arc::new(PhysicalLiteral::new(ScalarValue::Utf8(Some(
+            "日本".to_owned(),
+        )))),
+    ));
+    assert!(matches!(
+        translate_physical_expr(&mb_eq, &[0], &schema, &session),
+        TranslatedFilter::Exact(_)
+    ));
+
+    // LEFT(s, 0) and LEFT(s, -1) must stay Unsupported.
+    for bad_k in [0_i64, -1_i64] {
+        let bad_fn = Arc::new(ScalarFunctionExpr::new(
+            "left",
+            datafusion::functions::unicode::left(),
+            vec![
+                Arc::new(PhysicalColumn::new("s", 0)),
+                Arc::new(PhysicalLiteral::new(ScalarValue::Int64(Some(bad_k)))),
+            ],
+            Arc::new(Field::new("r", DataType::Utf8View, true)),
+            Default::default(),
+        ));
+        let bad_eq: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+            bad_fn,
+            Operator::Eq,
+            Arc::new(PhysicalLiteral::new(ScalarValue::Utf8(Some(
+                "".to_owned(),
+            )))),
+        ));
+        assert_eq!(
+            translate_physical_expr(&bad_eq, &[0], &schema, &session),
+            TranslatedFilter::Unsupported
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn decimal32_decimal64_and_not_eq_cast_comparison() -> Result<(), Box<dyn std::error::Error>> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("d32", DataType::Decimal32(6, 2), true),
+        Field::new("d64", DataType::Decimal64(12, 2), true),
+    ]));
+    let session = crate::new_scandal_session();
+    let root_dt = session.arrow().from_arrow_schema(&schema)?;
+
+    // CAST(d32 AS Float64) != 1.25 -> Exact(d32 != 1.25)
+    let cast_d32: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+        Arc::new(PhysicalColumn::new("d32", 0)),
+        DataType::Float64,
+        None,
+    ));
+    let neq_d32: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+        cast_d32,
+        Operator::NotEq,
+        Arc::new(PhysicalLiteral::new(ScalarValue::Float64(Some(1.25)))),
+    ));
+    let TranslatedFilter::Exact(pred_d32) =
+        translate_physical_expr(&neq_d32, &[0, 1], &schema, &session)
+    else {
+        return Err("expected Exact translation for CAST(d32 AS Float64) != 1.25".into());
+    };
+    assert!(pred_d32.bind(&root_dt).is_ok());
+
+    // CAST(d64 AS Decimal128(20, 4)) != 2.5000 -> Exact(d64 != 2.50)
+    let cast_d64: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+        Arc::new(PhysicalColumn::new("d64", 1)),
+        DataType::Decimal128(20, 4),
+        None,
+    ));
+    let neq_d64: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+        cast_d64,
+        Operator::NotEq,
+        Arc::new(PhysicalLiteral::new(ScalarValue::Decimal128(
+            Some(25_000),
+            20,
+            4,
+        ))),
+    ));
+    let TranslatedFilter::Exact(pred_d64) =
+        translate_physical_expr(&neq_d64, &[0, 1], &schema, &session)
+    else {
+        return Err("expected Exact translation for CAST(d64 AS Decimal128) != 2.5000".into());
+    };
+    assert!(pred_d64.bind(&root_dt).is_ok());
+
+    // Float32 NotEq must NOT push an under-approximating `!=` predicate.
+    let cast_d32_f32: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+        Arc::new(PhysicalColumn::new("d32", 0)),
+        DataType::Float32,
+        None,
+    ));
+    let neq_d32_f32: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+        cast_d32_f32,
+        Operator::NotEq,
+        Arc::new(PhysicalLiteral::new(ScalarValue::Float32(Some(
+            1.000_000_2_f32,
+        )))),
+    ));
+    assert_eq!(
+        translate_physical_expr(&neq_d32_f32, &[0, 1], &schema, &session),
+        TranslatedFilter::Unsupported
     );
     Ok(())
 }

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::functions::unicode::left::LeftFunc;
 use datafusion::functions::unicode::substr::SubstrFunc;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{
@@ -222,11 +223,20 @@ fn extract_non_null_str(expr: &Arc<dyn PhysicalExpr>) -> Option<&str> {
     }
 }
 
-/// Extracts `(col, field, prefix_char_len)` from `substr(col, 1, k)` / `substring(col, 1, k)`.
+/// Extracts `(col, field, prefix_char_len)` from `substr(col, 1, k)`, `substring(col, 1, k)`,
+/// or `left(col, k)`.
 fn extract_substr_prefix_call<'a>(
     expr: &Arc<dyn PhysicalExpr>,
     table_schema: &'a Schema,
 ) -> Option<(FieldOrdinal, &'a Field, usize)> {
+    if let Some(func) = ScalarFunctionExpr::try_downcast_func::<LeftFunc>(expr.as_ref()) {
+        let [arg_col, arg_len] = func.args() else {
+            return None;
+        };
+        let prefix_len = extract_pos_int(arg_len)?;
+        let (col_id, field) = extract_string_col(arg_col, table_schema)?;
+        return Some((col_id, field, prefix_len));
+    }
     let func = ScalarFunctionExpr::try_downcast_func::<SubstrFunc>(expr.as_ref())?;
     let [arg_col, arg_start, arg_len] = func.args() else {
         return None;

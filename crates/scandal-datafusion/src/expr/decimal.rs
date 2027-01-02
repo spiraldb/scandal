@@ -64,7 +64,12 @@ pub(super) fn try_translate_decimal_cast_comparison(
 
     if !matches!(
         op,
-        Operator::Eq | Operator::Gt | Operator::GtEq | Operator::Lt | Operator::LtEq
+        Operator::Eq
+            | Operator::NotEq
+            | Operator::Gt
+            | Operator::GtEq
+            | Operator::Lt
+            | Operator::LtEq
     ) {
         return None;
     }
@@ -79,67 +84,95 @@ pub(super) fn try_translate_decimal_cast_comparison(
     let phys_col = expr_any(inner_expr).downcast_ref::<PhysicalColumn>()?;
     let col_idx = phys_col.index();
     let col_field = table_schema.fields().get(col_idx)?;
-    let &DataType::Decimal128(col_p, col_s) = col_field.data_type() else {
-        return None;
+    #[derive(Clone, Copy)]
+    enum DecimalKind {
+        D32,
+        D64,
+        D128,
+    }
+    let (dec_kind, col_p, col_s, max_p) = match *col_field.data_type() {
+        DataType::Decimal32(p, s) => (DecimalKind::D32, p, s, 9_u8),
+        DataType::Decimal64(p, s) => (DecimalKind::D64, p, s, 18_u8),
+        DataType::Decimal128(p, s) => (DecimalKind::D128, p, s, 38_u8),
+        _ => return None,
     };
-    if !(1..=38).contains(&col_p) || !(0..=38).contains(&col_s) {
+    if !(1..=max_p).contains(&col_p) || !(0..=max_p as i8).contains(&col_s) {
         return None;
     }
     let max_k = 10_i128.checked_pow(u32::from(col_p))?.saturating_sub(1);
     let min_k = -max_k;
 
-    let (k_lo_opt, k_hi_opt, dec_widening_infallible): (Option<i128>, Option<i128>, bool) =
-        match (cast_dt, lit_val) {
-            (DataType::Float64, ScalarValue::Float64(Some(v))) if v.is_finite() => {
-                let (lo, hi) = decimal_float_outer_bounds(
-                    step_f64_down(*v, 4),
-                    step_f64_up(*v, 4),
-                    col_s,
-                    min_k,
-                    max_k,
-                )?;
-                (lo, hi, false)
+    let (k_lo_opt, k_hi_opt, dec_widening_infallible, is_float_cast): (
+        Option<i128>,
+        Option<i128>,
+        bool,
+        bool,
+    ) = match (cast_dt, lit_val) {
+        (DataType::Float64, ScalarValue::Float64(Some(v))) if v.is_finite() => {
+            let (lo, hi) = decimal_float_outer_bounds(
+                step_f64_down(*v, 4),
+                step_f64_up(*v, 4),
+                col_s,
+                min_k,
+                max_k,
+            )?;
+            (lo, hi, false, true)
+        }
+        (DataType::Float32, ScalarValue::Float32(Some(v))) if v.is_finite() => {
+            let (lo, hi) = decimal_float_outer_bounds(
+                f64::from(step_f32_down(*v, 4)),
+                f64::from(step_f32_up(*v, 4)),
+                col_s,
+                min_k,
+                max_k,
+            )?;
+            (lo, hi, false, true)
+        }
+        other => {
+            let (target_p, target_s, v2, lit_s) = match other {
+                (
+                    &DataType::Decimal32(tp, ts),
+                    &ScalarValue::Decimal32(Some(v2), _, ls),
+                ) => (tp, ts, i128::from(v2), ls),
+                (
+                    &DataType::Decimal64(tp, ts),
+                    &ScalarValue::Decimal64(Some(v2), _, ls),
+                ) => (tp, ts, i128::from(v2), ls),
+                (
+                    &DataType::Decimal128(tp, ts),
+                    &ScalarValue::Decimal128(Some(v2), _, ls),
+                ) => (tp, ts, v2, ls),
+                _ => return None,
+            };
+            if target_s != lit_s || target_s < col_s || (target_s - col_s) > 38 {
+                return None;
             }
-            (DataType::Float32, ScalarValue::Float32(Some(v))) if v.is_finite() => {
-                let (lo, hi) = decimal_float_outer_bounds(
-                    f64::from(step_f32_down(*v, 4)),
-                    f64::from(step_f32_up(*v, 4)),
-                    col_s,
-                    min_k,
-                    max_k,
-                )?;
-                (lo, hi, false)
-            }
-            (
-                &DataType::Decimal128(target_p, target_s),
-                &ScalarValue::Decimal128(Some(v2), _, lit_s),
-            ) if target_s == lit_s && target_s >= col_s && (target_s - col_s) <= 38 => {
-                let scale_diff = u32::try_from(i32::from(target_s) - i32::from(col_s)).ok()?;
-                let mul = 10_i128.checked_pow(scale_diff)?;
-                // `CAST(Decimal128(col_p, col_s) AS Decimal128(target_p, target_s))` cannot
-                // overflow iff integer digits are preserved: `target_p - target_s >= col_p - col_s`.
-                let infallible = i32::from(target_p) - i32::from(target_s)
-                    >= i32::from(col_p) - i32::from(col_s);
-                let lo = match op {
-                    Operator::Gt => div_floor_i128(v2, mul).checked_add(1)?,
-                    _ => div_ceil_i128(v2, mul),
-                };
-                let hi = match op {
-                    Operator::Lt => div_ceil_i128(v2, mul).checked_sub(1)?,
-                    _ => div_floor_i128(v2, mul),
-                };
-                (Some(lo), Some(hi), infallible)
-            }
-            _ => return None,
-        };
+            let scale_diff = u32::try_from(i32::from(target_s) - i32::from(col_s)).ok()?;
+            let mul = 10_i128.checked_pow(scale_diff)?;
+            // `CAST(Decimal(col_p, col_s) AS Decimal(target_p, target_s))` cannot
+            // overflow iff integer digits are preserved: `target_p - target_s >= col_p - col_s`.
+            let infallible =
+                i32::from(target_p) - i32::from(target_s) >= i32::from(col_p) - i32::from(col_s);
+            let lo = match op {
+                Operator::Gt => div_floor_i128(v2, mul).checked_add(1)?,
+                _ => div_ceil_i128(v2, mul),
+            };
+            let hi = match op {
+                Operator::Lt => div_ceil_i128(v2, mul).checked_sub(1)?,
+                _ => div_floor_i128(v2, mul),
+            };
+            (Some(lo), Some(hi), infallible, false)
+        }
+    };
 
     let col_expr: Arc<dyn PhysicalExpr> = Arc::new(PhysicalColumn::new(col_field.name(), col_idx));
-    let mk_dec_lit = |k: i128| -> Arc<dyn PhysicalExpr> {
-        Arc::new(PhysicalLiteral::new(ScalarValue::Decimal128(
-            Some(k),
-            col_p,
-            col_s,
-        )))
+    let mk_dec_lit = |k: i128| -> Option<Arc<dyn PhysicalExpr>> {
+        let sv = match dec_kind {
+            DecimalKind::D32 => ScalarValue::Decimal32(Some(i32::try_from(k).ok()?), col_p, col_s),
+            DecimalKind::D64 => ScalarValue::Decimal64(Some(i64::try_from(k).ok()?), col_p, col_s),
+            DecimalKind::D128 => ScalarValue::Decimal128(Some(k), col_p, col_s),
+        };
+        Some(Arc::new(PhysicalLiteral::new(sv)))
     };
 
     let mut is_exact = false;
@@ -157,7 +190,7 @@ pub(super) fn try_translate_decimal_cast_comparison(
                     Operator::GtEq => lhs >= *v,
                     Operator::Lt => lhs < *v,
                     Operator::LtEq => lhs <= *v,
-                    Operator::Eq => lhs == *v,
+                    Operator::Eq | Operator::NotEq => lhs == *v,
                     _ => false,
                 }
             };
@@ -177,7 +210,7 @@ pub(super) fn try_translate_decimal_cast_comparison(
                     Arc::new(PhysicalBinaryExpr::new(
                         col_expr,
                         Operator::GtEq,
-                        mk_dec_lit(k),
+                        mk_dec_lit(k)?,
                     ))
                 }
                 Operator::Lt | Operator::LtEq => {
@@ -195,10 +228,10 @@ pub(super) fn try_translate_decimal_cast_comparison(
                     Arc::new(PhysicalBinaryExpr::new(
                         col_expr,
                         Operator::LtEq,
-                        mk_dec_lit(k),
+                        mk_dec_lit(k)?,
                     ))
                 }
-                Operator::Eq => {
+                Operator::Eq | Operator::NotEq => {
                     let lo = k_lo_opt?.max(min_k);
                     let hi = k_hi_opt?.min(max_k);
                     if lo > hi || (lo == min_k && hi == max_k) {
@@ -223,27 +256,25 @@ pub(super) fn try_translate_decimal_cast_comparison(
                         .flatten();
                     if let Some(k) = exact_k {
                         is_exact = true;
-                        Arc::new(PhysicalBinaryExpr::new(
-                            col_expr,
-                            Operator::Eq,
-                            mk_dec_lit(k),
-                        ))
+                        Arc::new(PhysicalBinaryExpr::new(col_expr, op, mk_dec_lit(k)?))
+                    } else if op == Operator::NotEq {
+                        return None;
                     } else if lo == hi {
                         Arc::new(PhysicalBinaryExpr::new(
                             col_expr,
                             Operator::Eq,
-                            mk_dec_lit(lo),
+                            mk_dec_lit(lo)?,
                         ))
                     } else {
                         let ge: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
                             Arc::clone(&col_expr),
                             Operator::GtEq,
-                            mk_dec_lit(lo),
+                            mk_dec_lit(lo)?,
                         ));
                         let le: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
                             col_expr,
                             Operator::LtEq,
-                            mk_dec_lit(hi),
+                            mk_dec_lit(hi)?,
                         ));
                         Arc::new(PhysicalBinaryExpr::new(ge, Operator::And, le))
                     }
@@ -261,7 +292,7 @@ pub(super) fn try_translate_decimal_cast_comparison(
                 Arc::new(PhysicalBinaryExpr::new(
                     col_expr,
                     Operator::GtEq,
-                    mk_dec_lit(k_lo),
+                    mk_dec_lit(k_lo)?,
                 ))
             }
             Operator::Lt | Operator::LtEq => {
@@ -273,10 +304,15 @@ pub(super) fn try_translate_decimal_cast_comparison(
                 Arc::new(PhysicalBinaryExpr::new(
                     col_expr,
                     Operator::LtEq,
-                    mk_dec_lit(k_hi),
+                    mk_dec_lit(k_hi)?,
                 ))
             }
-            Operator::Eq => {
+            Operator::Eq | Operator::NotEq => {
+                // Float ±4 ULP outer bounds can over-exclude under `!=`; only exact
+                // decimal-to-decimal casts may emit `NotEq` in the fallback branch.
+                if op == Operator::NotEq && is_float_cast {
+                    return None;
+                }
                 let (k_lo, k_hi) = (k_lo_opt?, k_hi_opt?);
                 let lo_clamped = k_lo.max(min_k);
                 let hi_clamped = k_hi.min(max_k);
@@ -284,22 +320,27 @@ pub(super) fn try_translate_decimal_cast_comparison(
                     return None;
                 }
                 if lo_clamped == hi_clamped {
+                    if op == Operator::NotEq && k_lo != k_hi {
+                        return None;
+                    }
                     is_exact = dec_widening_infallible && k_lo == k_hi;
                     Arc::new(PhysicalBinaryExpr::new(
                         col_expr,
-                        Operator::Eq,
-                        mk_dec_lit(lo_clamped),
+                        op,
+                        mk_dec_lit(lo_clamped)?,
                     ))
+                } else if op == Operator::NotEq {
+                    return None;
                 } else {
                     let ge: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
                         Arc::clone(&col_expr),
                         Operator::GtEq,
-                        mk_dec_lit(lo_clamped),
+                        mk_dec_lit(lo_clamped)?,
                     ));
                     let le: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
                         col_expr,
                         Operator::LtEq,
-                        mk_dec_lit(hi_clamped),
+                        mk_dec_lit(hi_clamped)?,
                     ));
                     Arc::new(PhysicalBinaryExpr::new(ge, Operator::And, le))
                 }

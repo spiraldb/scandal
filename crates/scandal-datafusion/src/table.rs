@@ -543,4 +543,38 @@ mod tests {
             .to_string();
         assert!(error.contains("bad-footer.parquet"), "{error}");
     }
+
+    #[tokio::test]
+    async fn scan_with_skip_and_inexact_filter_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("strings.parquet");
+        let batch = RecordBatch::try_from_iter([(
+            "s",
+            Arc::new(StringArray::from(vec!["a", "b", "c", "d"])) as ArrayRef,
+        )])
+        .unwrap();
+        let mut writer =
+            ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), None)
+                .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let ctx = SessionContext::new();
+        let table = ScandalTable::open([&path], scandal_formats::defaults())
+            .await
+            .unwrap();
+        // Unsupported/inexact filter with skip != 0 must fail closed rather than skipping unfiltered rows.
+        let filter = datafusion::prelude::Expr::BinaryExpr(
+            datafusion::logical_expr::BinaryExpr::new(
+                Box::new(datafusion::prelude::col("s")),
+                datafusion::logical_expr::Operator::RegexMatch,
+                Box::new(datafusion::prelude::lit("^[a-z]$")),
+            ),
+        );
+        let filters = [filter];
+        let args = datafusion::catalog::ScanArgs::default()
+            .with_filters(Some(&filters))
+            .with_skip(Some(1))
+            .with_limit(Some(2));
+        assert!(table.scan_with_args(&ctx.state(), args).await.is_err());
+    }
 }
