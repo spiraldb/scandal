@@ -42,6 +42,10 @@ published results.
 
 The upstream build copies the pinned Vortex
 DuckDB sources from Cargo's checkout into `target/upstream` for header generation.
+For Vortex, `run.py` compares answers across processes. The same suite arguments
+and CSV columns apply to `vortex_native_suites` (`read`, with `VORTEX_SCAN_V2=0`
+or `1`) and `duckdb_native_suites` (`scandal`). For a paired CPU measurement,
+pass those two commands to `ab.py` with distinct `SCANDAL_ANSWER` paths.
 The native DataFusion examples have their own lock files because their providers
 use different versions of DataFusion.
 
@@ -234,8 +238,7 @@ intermittently turn false values into true values.
 MODES=read VORTEX_SCAN_V2=0 target/release/examples/vortex_native_suites copy 1 0 flags
 ```
 
-For comparison, convert the same Parquet input with `duckdb_native_suites`
-as below. With each file registered as `flags`, the following query must
+With each file registered as `flags`, the following query must
 return `8209, 5472, 0`.
 
 ```sql
@@ -244,14 +247,14 @@ SELECT count(*), count(b), count(*) FILTER (WHERE b) FROM flags;
 
 ### Convert the same files
 
-For Vortex, keep the Parquet and Vortex files side by side under the same
+Build `upstream` for Vortex conversion. Keep the Parquet and Vortex files side by side under the same
 shard directory or move the converted files to the matching Vortex tree.
 For example, from the repository root run
 
 ```sh
 for file in data/tpch/parquet/*/*.parquet; do
   stem=${file%.parquet}
-  target/release/examples/duckdb_native_suites copy 4 0 "$stem"
+  target/release/examples/vortex_native_suites copy 4 0 "$stem"
   dest=data/tpch/vortex/$(basename "$(dirname "$stem")")
   mkdir -p "$dest"
   mv "$stem.vortex" "$dest/"
