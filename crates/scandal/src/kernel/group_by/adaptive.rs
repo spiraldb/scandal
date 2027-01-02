@@ -152,7 +152,7 @@ fn compact_strings(
 
 /// Resolve lazy gathers before export. Gathering views alone still retains
 /// every outlined string in the source buffers.
-pub(super) fn compact(
+pub(crate) fn compact(
     out: ArrayRef,
     keys: usize,
     ctx: &mut ExecutionCtx,

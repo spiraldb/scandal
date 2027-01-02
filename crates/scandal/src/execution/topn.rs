@@ -24,6 +24,7 @@ use vortex_error::{VortexResult, vortex_ensure};
 use vortex_expr::{and, col, compare_with_mode, is_not_null, lit, or};
 use vortex_functions::dynamic_expression::{DynamicExpressionSource, input_field_name};
 use vortex_functions::expr::{bound_dynamic_expression, is_null};
+use vortex_mask::Mask;
 use vortex_row::{RowEncoder, RowSortField};
 
 use crate::condition::Advice;
@@ -143,6 +144,7 @@ impl Order {
 pub(crate) struct GroupOrder {
     pub order: Arc<Order>,
     indices: Vec<usize>,
+    group_keys: usize,
     best: Mutex<BTreeMap<Vec<u8>, Vec<Scalar>>>,
 }
 
@@ -175,6 +177,7 @@ impl GroupOrder {
             Some(Arc::new(Self {
                 order,
                 indices,
+                group_keys: keys.len(),
                 best: Default::default(),
             })),
             cut,
@@ -213,16 +216,21 @@ impl GroupOrder {
             .count()
     }
 
-    pub fn observe(&self, partials: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+    pub fn prune(&self, partials: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        // Earlier predicates can already have selected just the winning codes.
+        // Price dictionary retention even when this cutoff removes no more rows.
+        let kept = self.select(partials, ctx)?;
+        if kept.is_empty() {
+            return Ok(kept);
+        }
+        crate::kernel::group_by::compact(kept, self.group_keys, ctx)
+    }
+
+    fn select(&self, partials: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let k = self.order.k();
         if k == 0 || partials.is_empty() {
-            return Ok(());
+            return Ok(partials);
         }
-        // Missing a busy worker's batch only weakens the proof. Never wait
-        // for another worker or retain the backing arrays of partial states.
-        let Some(mut best) = self.best.try_lock() else {
-            return Ok(());
-        };
         let batch = partials.clone().execute::<StructArray>(ctx)?;
         let columns = self
             .indices
@@ -260,7 +268,7 @@ impl GroupOrder {
             )
         };
         if n == 0 {
-            return Ok(());
+            return Ok(partials);
         }
         if n < partials.len() {
             for column in &mut normalized {
@@ -268,15 +276,22 @@ impl GroupOrder {
             }
         }
         let Ok(encoded) = self.order.spec.encode(&normalized, ctx) else {
-            return Ok(());
+            return Ok(partials);
         };
         let offsets = encoded.offsets().clone().execute::<PrimitiveArray>(ctx)?;
         let sizes = encoded.sizes().clone().execute::<PrimitiveArray>(ctx)?;
         let bytes = encoded.elements().clone().execute::<PrimitiveArray>(ctx)?;
-        for i in 0..n {
+        let key_at = |i: usize| {
             let start = offsets.as_slice::<u32>()[i] as usize;
             let size = sizes.as_slice::<u32>()[i] as usize;
-            let key = &bytes.as_slice::<u8>()[start..start + size];
+            &bytes.as_slice::<u8>()[start..start + size]
+        };
+        // A busy worker can still prove a cutoff from this batch alone.
+        let mut local = BTreeMap::new();
+        let mut shared = self.best.try_lock();
+        let best = shared.as_deref_mut().unwrap_or(&mut local);
+        for i in 0..n {
+            let key = key_at(i);
             if best.len() as u64 == k && key >= best.last_key_value().unwrap().0.as_slice()
                 || best.contains_key(key)
             {
@@ -306,7 +321,21 @@ impl GroupOrder {
             let (key, values) = best.last_key_value().unwrap();
             self.order.publish_key(key, || Ok(values.clone()))?;
         }
-        Ok(())
+        drop(shared);
+
+        // Apply the tightest published proof to this batch too. Equal
+        // prefixes may carry other groups or more state for a winner.
+        // The unencoded tail has no comparison and must pass through.
+        let Some(cut) = self.order.bound.load_full() else {
+            return Ok(partials);
+        };
+        let keep =
+            Mask::from_iter((0..partials.len()).map(|i| i >= n || key_at(i) <= cut.key.as_slice()));
+        match keep.true_count() {
+            0 => partials.slice(0..0),
+            n if n == partials.len() => Ok(partials),
+            _ => partials.filter(keep),
+        }
     }
 }
 
@@ -781,6 +810,90 @@ mod grouped_tests {
     use vortex_array::validity::Validity;
 
     #[test]
+    fn incomplete_order_detaches_sparse_dictionary_and_keeps_tied_counts() {
+        let discarded = "z".repeat(1 << 16);
+        let entries = [discarded.as_str(), "one", "two", "three", "four"];
+        let phrases = DictArray::try_new(
+            PrimitiveArray::from_iter([0u8, 1, 2, 3, 4]).into_array(),
+            VarBinViewArray::from_iter_str(entries).into_array(),
+        )
+        .unwrap()
+        .into_array();
+        let batch = StructArray::try_new(
+            ["a", "b", "count"].into(),
+            vec![
+                PrimitiveArray::from_option_iter([Some(3i32), None, Some(1), Some(1), None])
+                    .into_array(),
+                phrases,
+                PrimitiveArray::from_iter([11u64, 12, 13, 14, 15]).into_array(),
+            ],
+            5,
+            Validity::NonNullable,
+        )
+        .unwrap()
+        .into_array();
+        let a = col("a").bind(batch.dtype()).unwrap();
+        let b = col("b").bind(batch.dtype()).unwrap();
+        let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+        for (nulls_first, expected) in [(true, [12, 15]), (false, [13, 14])] {
+            let (groups, _) = GroupOrder::bind(
+                TopN {
+                    keys: vec![OrderKey {
+                        expr: a.clone(),
+                        descending: false,
+                        nulls_first,
+                    }],
+                    limit: 1,
+                    offset: 0,
+                    complete: false,
+                    float_order: FloatOrder::Canonical,
+                },
+                batch.dtype(),
+                &[a.clone(), b.clone()],
+            )
+            .unwrap();
+            let groups = groups.unwrap();
+            // The lattice may have already applied the cutoff to a later batch.
+            let winners = batch
+                .filter(Mask::from_iter([
+                    false,
+                    nulls_first,
+                    !nulls_first,
+                    !nulls_first,
+                    nulls_first,
+                ]))
+                .unwrap();
+            // Prove the bound locally under contention, then retry with shared state.
+            for (_guard, input) in [
+                (Some(groups.best.lock()), batch.clone()),
+                (None, batch.clone()),
+                (None, winners),
+            ] {
+                let kept = groups
+                    .prune(input, &mut ctx)
+                    .unwrap()
+                    .execute::<StructArray>(&mut ctx)
+                    .unwrap();
+                let counts = kept
+                    .unmasked_field(2)
+                    .clone()
+                    .execute::<PrimitiveArray>(&mut ctx)
+                    .unwrap();
+                assert_eq!(counts.as_slice::<u64>(), &expected);
+                let strings = kept.unmasked_field(1);
+                assert!(crate::decode::backing::sizes(strings).1 < discarded.len());
+                for (row, count) in expected.into_iter().enumerate() {
+                    let value = strings.execute_scalar(row, &mut ctx).unwrap();
+                    assert_eq!(
+                        value.as_utf8().value().unwrap().as_str(),
+                        entries[count as usize - 11]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn repeated_key_width_and_batch_offsets_are_checked_before_encoding() {
         // Simulate repeated references without allocating their payloads.
         let prefix = |rows, copies| {
@@ -833,7 +946,7 @@ mod grouped_tests {
                 scope.spawn(|| {
                     let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
                     start.wait();
-                    groups.observe(&batch, &mut ctx).unwrap();
+                    let _ = groups.prune(batch.clone(), &mut ctx).unwrap();
                 });
             }
         });
