@@ -29,8 +29,8 @@ def prepare():
 
 def build(*args):
     command = ["cargo", "build", "--release", "--locked", "--target-dir", target, *args]
-    # Both DuckDB builds leave linking to its caller with an explicit source tree.
-    if args[-1] in ("duckdb_native_suites", "vortex_native_suites") and "DUCKDB_SOURCE_DIR" in os.environ:
+    # The upstream example handles an explicit library path in its own build.rs.
+    if args[-1] == "duckdb_native_suites" and "DUCKDB_SOURCE_DIR" in os.environ:
         lib = os.environ["DUCKDB_LIB_DIR"]
         command[1] = "rustc"
         command.extend(["--", "-L", f"native={lib}", "-l", "dylib=duckdb", "-C", f"link-arg=-Wl,-rpath,{lib}"])
@@ -47,7 +47,8 @@ if __name__ == "__main__":
         if reader == "upstream":
             prepare()
             os.environ["VORTEX_VERSION"] = rev
-            build("--manifest-path", "benchmarks/upstream/Cargo.toml", "--example", "vortex_native_suites")
+            build("--manifest-path", "benchmarks/upstream/Cargo.toml",
+                  "--features", "upstream", "--example", "vortex_native_suites")
         elif reader in ("iceberg", "lance"):
             build("--manifest-path", f"benchmarks/{reader}/Cargo.toml", "--example", f"{reader}_native")
         else:
