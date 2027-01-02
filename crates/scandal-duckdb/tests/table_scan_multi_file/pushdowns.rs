@@ -3,7 +3,8 @@
 //! zone proofs, ILIKE and checked integer arithmetic.
 
 use super::{
-    Database, ExtractedValue, NATIVE_IO_STATS, Ordering, VortexResult, assert_same, fixture, rows, tempdir, vortex_err,
+    Database, ExtractedValue, NATIVE_IO_STATS, Ordering, VortexResult, assert_same, fixture, rows,
+    tempdir, vortex_err,
 };
 
 #[test]

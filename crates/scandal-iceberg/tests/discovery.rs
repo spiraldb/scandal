@@ -1,3 +1,11 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::tests_outside_test_module,
+        reason = "An integration test is a module of its own."
+    )
+)]
+
 use scandal::format::{Formats, Lookup, TableFormat};
 use scandal::session::new_scan_session;
 use scandal_iceberg::Iceberg;
