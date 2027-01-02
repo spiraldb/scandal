@@ -10,7 +10,9 @@ use std::fmt;
 
 use rustc_hash::FxHashMap;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{Constant, ConstantArray, Dict, ScalarFnArray, Struct, StructArray};
+use vortex_array::arrays::{
+    Constant, ConstantArray, Dict, RunEnd, ScalarFnArray, Struct, StructArray,
+};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, FieldNames};
 use vortex_array::expr::BoundExpression;
@@ -473,19 +475,21 @@ impl<'a> AggregateExprCse<'a> {
         };
 
         if self.uses.is_shared(expr) {
-            // Preserve `Dict`, `Constant`, and `Shared` so downstream compressed kernels
+            // Preserve dictionaries, runs and constants so downstream compressed kernels
             // keep their fast paths; materialize multi-use `ScalarFnArray` / encoded columns
             // once to `Columnar` so consumers share the decoded/computed buffer.
-            let materialized =
-                if evaluated.is::<Dict>() || evaluated.is::<Constant>() || evaluated.is_canonical()
-                {
-                    evaluated
-                } else {
-                    match evaluated.execute::<Columnar>(ctx)? {
-                        Columnar::Canonical(c) => c.into_array(),
-                        Columnar::Constant(c) => c.into_array(),
-                    }
-                };
+            let materialized = if evaluated.is::<Dict>()
+                || evaluated.is::<RunEnd>()
+                || evaluated.is::<Constant>()
+                || evaluated.is_canonical()
+            {
+                evaluated
+            } else {
+                match evaluated.execute::<Columnar>(ctx)? {
+                    Columnar::Canonical(c) => c.into_array(),
+                    Columnar::Constant(c) => c.into_array(),
+                }
+            };
             self.cache.insert(expr.clone(), materialized.clone());
             return Ok(materialized);
         }
@@ -539,6 +543,46 @@ mod cse_tests {
     use vortex_array::arrays::{PrimitiveArray, StructArray};
     use vortex_array::dtype::FieldNames;
     use vortex_session::VortexSession;
+
+    use crate::plan::{IntegerSum, SumWidth};
+    use vortex_array::aggregate_fn::fns::count::Count;
+
+    #[test]
+    fn shared_average_states_keep_sliced_runs() -> VortexResult<()> {
+        let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+        let runs = RunEnd::try_new_offset_length(
+            PrimitiveArray::from_iter([4_u32, 7, 10]).into_array(),
+            PrimitiveArray::from_option_iter([Some(i64::MAX), None, Some(-1)]).into_array(),
+            2,
+            6,
+            &mut ctx,
+        )?
+        .into_array();
+        let batch = StructArray::try_new(
+            FieldNames::from(["x"]),
+            vec![runs],
+            6,
+            Validity::NonNullable,
+        )?
+        .into_array();
+        let x = col("x").bind(batch.dtype())?;
+        let requests = [
+            AggRequest::expr(x.clone(), Count.bind(Default::default())),
+            AggRequest::expr(x.clone(), IntegerSum.bind(SumWidth::Wide)),
+        ];
+        let mut states = AccumulatorSet::try_new(&requests)?;
+        let mut cse = AggregateExprCse::new(&states.use_counts);
+        assert!(cse.eval(&batch, &x, &mut ctx)?.is::<RunEnd>());
+        assert!(cse.cache[&x].is::<RunEnd>());
+        states.accumulate_batch(&requests, &batch, &mut ctx)?;
+        let result = states.finish()?;
+        assert_eq!(u64::try_from(&result[0])?, 3);
+        assert_eq!(
+            IntegerSum::wide_value(&result[1])?,
+            Some(2 * i128::from(i64::MAX) - 1)
+        );
+        Ok(())
+    }
 
     #[test]
     fn tpch_q1_cse_counts_shared_subexpressions_and_materializes_once() -> VortexResult<()> {

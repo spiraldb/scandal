@@ -1,4 +1,5 @@
 use super::*;
+use crate::plan::{NumericOperator, lit, numeric};
 use crate::session::new_scan_session;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::aggregate_fn::{Accumulator, AggregateFnVTableExt, DynAccumulator};
@@ -38,7 +39,7 @@ fn nested_encoded_sums_match_logical_rows() -> VortexResult<()> {
         Some(i64::MAX),
     ];
     check(&runs, &rows, &mut ctx)?;
-    let indices = [0_u8, 1, 1, 6, 9, 10, 11];
+    let indices = [0_u8, 1, 1, 6, 9, 10, 11, 2, 3, 4, 8, 11];
     let dict =
         DictArray::try_new(PrimitiveArray::from_iter(indices).into_array(), runs)?.into_array();
     check(&dict, &indices.map(|i| rows[usize::from(i)]), &mut ctx)
@@ -73,6 +74,22 @@ fn check(input: &ArrayRef, rows: &[Option<i64>], ctx: &mut ExecutionCtx) -> Vort
                 expected(&rows[start..end])
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn unused_fallible_entries_and_sparse_domains_defer_to_take() -> VortexResult<()> {
+    let mut ctx = new_scan_session().create_execution_ctx();
+    let divisors = PrimitiveArray::from_iter([2_i64, 0]).into_array();
+    let expr =
+        numeric(NumericOperator::Div, lit(12_i64), vortex_expr::root()).bind(divisors.dtype())?;
+    let lazy = crate::fields::apply_bound_rebound(divisors.clone(), &expr)?;
+    let function = IntegerSum.bind(SumWidth::Wide);
+    for (values, codes) in [(lazy, vec![0_u8, 0]), (divisors, vec![0])] {
+        let dict =
+            DictArray::try_new(PrimitiveArray::from_iter(codes).into_array(), values)?.into_array();
+        assert!(EncodedSum.aggregate(&function, &dict, &mut ctx)?.is_none());
     }
     Ok(())
 }

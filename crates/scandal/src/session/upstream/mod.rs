@@ -11,7 +11,7 @@ use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::aggregate_fn::{AggregateFnRef, AggregateFnVTable};
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::runend::{RunEndArrayExt, RunEndArraySlotsExt, slice_relative_ends};
-use vortex_array::arrays::{Dict, PrimitiveArray, RunEnd};
+use vortex_array::arrays::{Constant, Dict, PrimitiveArray, RunEnd, ScalarFn};
 use vortex_array::scalar::Scalar;
 use vortex_array::{
     ArrayRef, ExecutionCtx, VTable, match_each_integer_ptype, match_each_unsigned_integer_ptype,
@@ -45,7 +45,15 @@ impl DynAggregateKernel for EncodedSum {
         } else if let Some(value) = IntegerSum::stored_value(batch) {
             Some(value)
         } else {
-            Self::weighted_sum(batch, ctx)?
+            // Taking a dictionary can prune fallible expressions before
+            // evaluation. Never execute those over the entire domain here.
+            if Self::has_expression(batch) {
+                return Ok(None);
+            }
+            let Some(sum) = Self::weighted_sum(batch, ctx)? else {
+                return Ok(None);
+            };
+            sum
         };
         Ok(Some(match sum {
             Some(value) => SumWidth::result(&dtype, value),
@@ -55,24 +63,36 @@ impl DynAggregateKernel for EncodedSum {
 }
 
 impl EncodedSum {
+    fn has_expression(input: &ArrayRef) -> bool {
+        input.is::<ScalarFn>() || input.children_iter().any(Self::has_expression)
+    }
+
     // Each child slot inherits the number of logical rows it represents.
     // Counts are private scratch. Only the input children execute through
     // the session allocator, and the result is a scalar.
-    fn weighted_sum(input: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<i128>> {
+    fn weighted_sum(
+        input: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Option<i128>>> {
         let mut input = input.clone();
         let mut weights: Option<Vec<usize>> = None;
         loop {
             if let Some(dict) = input.as_opt::<Dict>() {
+                // A take needs less space than a histogram on a sparse slice.
+                if dict.values().len() > dict.codes().len() {
+                    return Ok(None);
+                }
                 let codes = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
                 let valid = codes.as_ref().validity()?.execute_mask(codes.len(), ctx)?;
                 let mut counts = vec![0usize; dict.values().len()];
                 match_each_integer_ptype!(codes.ptype(), |C| {
                     for (i, &code) in codes.as_slice::<C>().iter().enumerate() {
-                        if valid.value(i) {
+                        let weight = weights.as_ref().map_or(1, |w| w[i]);
+                        if weight != 0 && valid.value(i) {
                             let count = counts
                                 .get_mut(code as usize)
                                 .ok_or_else(|| vortex_err!("dictionary code out of bounds"))?;
-                            *count += weights.as_ref().map_or(1, |w| w[i]);
+                            *count += weight;
                         }
                     }
                 });
@@ -95,8 +115,11 @@ impl EncodedSum {
                 });
                 weights = Some(counts);
                 input = runs.values().clone();
-            } else {
+            } else if input.is_canonical() || input.is::<Constant>() {
                 break;
+            } else {
+                // A single execution step can expose another dictionary or run.
+                input = input.execute::<ArrayRef>(ctx)?;
             }
         }
 
@@ -106,7 +129,7 @@ impl EncodedSum {
             .validity()?
             .execute_mask(values.len(), ctx)?;
         // Signed inputs fit i128 for any addressable row count.
-        Ok(match_each_integer_ptype!(values.ptype(), |T| {
+        Ok(Some(match_each_integer_ptype!(values.ptype(), |T| {
             values
                 .as_slice::<T>()
                 .iter()
@@ -116,7 +139,7 @@ impl EncodedSum {
                     (count != 0 && valid.value(i)).then(|| i128::from(value) * count as i128)
                 })
                 .reduce(|a, b| a + b)
-        }))
+        })))
     }
 }
 
