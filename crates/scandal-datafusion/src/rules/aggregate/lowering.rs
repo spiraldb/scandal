@@ -254,7 +254,7 @@ pub(super) fn direct_table_col(
 impl ScandalAggExpr {
     /// A bottom-up rewrite has already replaced the native partial. Check
     /// the remaining consumer before removing it from the physical plan.
-    pub(super) fn matches_final(&self, consumer: &AggregateFunctionExpr) -> bool {
+    pub(crate) fn matches_final(&self, consumer: &AggregateFunctionExpr) -> bool {
         if consumer.is_distinct() || consumer.ignore_nulls() || !consumer.order_bys().is_empty() {
             return false;
         }

@@ -397,6 +397,20 @@ impl Bound {
                 }
                 Wanted::Candidates(vec![advice.with_integer_lookup(join_filter::bitmap)])
             })
+        } else if let Some(test) = bind.grouped_agg().and_then(|group| group.having.as_ref())
+            && plan.rows() <= i64::MAX as u64
+            && filter.filter.is_none()
+            && rows.is_none()
+        {
+            let dtype = Query {
+                rows: None,
+                emit: emit.clone(),
+                filter: None,
+                ordered: false,
+                wanted: Wanted::All,
+            }
+            .dtype(plan.dtype())?;
+            Wanted::Having(test.bind(&dtype)?)
         } else {
             limit.map_or(Wanted::All, Wanted::First)
         };

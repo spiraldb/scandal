@@ -3,6 +3,7 @@
 
 use super::reduction::{Measure, Reduction};
 use crate::convert::PushedAggregate;
+use crate::duckdb::{ExpressionClass, ExtractedValue};
 use scandal::plan::AggRequest;
 use scandal::plan::NullableSum;
 use tracing::debug;
@@ -13,6 +14,8 @@ use vortex::dtype::PType;
 use vortex::error::VortexResult;
 use vortex::expr::Expression;
 use vortex::expr::proto::ExprSerializeProtoExt;
+use vortex::expr::{col, compare, lit};
+use vortex::scalar_fn::builtin::operators::CompareOperator;
 
 use crate::convert::grouped;
 use crate::duckdb::ExpressionRef;
@@ -31,6 +34,7 @@ pub struct GroupedAggregatePushdown {
     pub keys: Vec<Expression>,
     /// Measures emitted as `a0..a(M-1)` after the keys.
     pub measures: Vec<GroupedMeasure>,
+    pub(crate) having: Option<Expression>,
 }
 
 #[derive(Clone, Debug)]
@@ -175,6 +179,7 @@ pub(crate) fn duckdb_type_matches(duckdb_ty: &LogicalTypeRef, vortex_ty: &DType)
 
 /// Configures a scan to emit streaming partial grouped aggregates / DISTINCT batches
 /// `[k0..k(K-1), a0..a(M-1)]` via `Emit::grouped_aggregate`.
+#[allow(clippy::too_many_arguments)]
 pub fn pushdown_grouped_aggregates<'a>(
     bind_data: &mut BindState,
     key_exprs: &[&ExpressionRef],
@@ -183,6 +188,7 @@ pub fn pushdown_grouped_aggregates<'a>(
     column_ids: &[u64],
     predicates: impl Iterator<Item = &'a ExpressionRef>,
     rows: Option<std::ops::Range<u64>>,
+    having: Option<&ExpressionRef>,
 ) -> VortexResult<bool> {
     if bind_data.unnest.is_some()
         || bind_data.has_reduction()
@@ -255,9 +261,34 @@ pub fn pushdown_grouped_aggregates<'a>(
             return Ok(false);
         }
     }
-    let accepted = Reduction::new(bind_data, keys, measures, rows)?.bind(bind_data)?;
+    let mut description = Reduction::new(bind_data, keys, measures, rows.clone())?;
+    if rows.is_none()
+        && bind_data.filters.is_empty()
+        && bind_data.positions.is_none()
+        && bind_data.top_n.is_none()
+        && let Some(test) = having.and_then(count_comparison)
+    {
+        description.having = Some(test.serialize_proto()?);
+    }
+    let accepted = description.bind(bind_data)?;
     if accepted && let Some(reduction) = &mut bind_data.reduction {
         reduction.input_slots.extend_from_slice(column_ids);
     }
     Ok(accepted)
+}
+
+fn count_comparison(test: &ExpressionRef) -> Option<Expression> {
+    let ExpressionClass::BoundComparison(cmp) = test.as_class()? else {
+        return None;
+    };
+    let op = CompareOperator::try_from(cmp.op).ok()?;
+    let (op, bound) = match (cmp.left.as_class()?, cmp.right.as_class()?) {
+        (ExpressionClass::BoundColumnRef(_), ExpressionClass::BoundConstant(n)) => (op, n),
+        (ExpressionClass::BoundConstant(n), ExpressionClass::BoundColumnRef(_)) => (op.swap(), n),
+        _ => return None,
+    };
+    let ExtractedValue::BigInt(n) = bound.value.extract() else {
+        return None;
+    };
+    Some(compare(op, col("a0"), lit(u64::try_from(n).ok()?)))
 }

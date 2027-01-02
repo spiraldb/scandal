@@ -1,0 +1,39 @@
+{
+  "current-schema-id": 0,
+  "current-snapshot-id": 9,
+  "format-version": 2,
+  "partition-specs": [
+    {
+      "fields": [],
+      "spec-id": 0
+    }
+  ],
+  "schemas": [
+    {
+      "fields": [
+        {
+          "id": 1,
+          "name": "old",
+          "required": true,
+          "type": "int"
+        }
+      ],
+      "schema-id": 0
+    }
+  ],
+  "snapshot-log": [
+    {
+      "snapshot-id": 9,
+      "timestamp-ms": 100
+    }
+  ],
+  "snapshots": [
+    {
+      "manifest-list": "old.list",
+      "schema-id": 0,
+      "sequence-number": 2,
+      "snapshot-id": 9
+    }
+  ],
+  "table-uuid": "test"
+}

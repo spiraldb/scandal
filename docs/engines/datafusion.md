@@ -87,11 +87,14 @@ FilterExec: md5(status@1) < 8, projection=[customer@0], fetch=3
 | `estimated_rows` | Row estimate, marked `Exact` or `Inexact` |
 | `emit` | Pushed `project`, `aggregate`, `group_by`, or `unnest` |
 | `filters` | Pushed `WHERE` conditions |
+| `having` | Grouped count comparison supplied to ScanDAL for pruning |
 | `top_n`, `keys`, `complete` | Top-N limit, key count, full order flag |
 | `dynamic` | [Runtime filters](../reference/glossary.md#runtime-filter "A filter that a join or a Top-N produces while the scan is running.") from above |
 | `skip`, `limit` | Pushed `OFFSET` and `LIMIT` |
 
 `LIMIT` caps `estimated_rows` rather than forcing it to equal the limit. On row Top-N, `complete=false` means only a leading prefix of `ORDER BY` keys was pushed. On grouped Top-N, `complete` is always `false`, even when every key matches. Whenever `complete=false`, ScanDAL keeps boundary ties for DataFusion to sort. Runtime join filters do not push onto computed `GROUP BY` keys.
+
+For `HAVING count(*) > 1500`, DataFusion still merges partial counts and applies the final filter. ScanDAL can prune groups when one scan supplies every contribution, even across files and output partitions. The adapter accepts a single direct integer grouping column, `count(*)` as the only aggregate, and one comparison with a nonnegative integer literal. Coalescing and hash redistribution on columns can sit between the scan and the final aggregate. A union, an intervening limit, a residual or fallible input filter, or a runtime filter prevents this pushdown.
 
 For `OFFSET`, an unfiltered scan within a known dense prefix prints `skip=s, limit=n` directly on `ScandalExec`. With exact filters or outside a dense prefix, `GlobalLimitExec` stays above the scan to discard leading rows and raises the scan `limit` by the offset ([Limits and offsets](../reference/datafusion-pushdown.md#limits-and-offsets)).
 

@@ -10,6 +10,7 @@ license.workspace = true
 arrow = ["dep:arrow-cast", "dep:arrow-schema", "dep:vortex-arrow"]
 
 [dependencies]
+aho-corasick = "1"
 arrow-cast = { workspace = true, optional = true }
 arrow-schema = { workspace = true, optional = true }
 num-traits = "0.2"

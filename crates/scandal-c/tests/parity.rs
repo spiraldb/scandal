@@ -425,3 +425,42 @@ fn reassociated_mean_and_repeated_sum_preserve_merge_slots() {
         assert_eq!(values[2].as_primitive().as_::<u64>(), Some(3));
     }
 }
+
+#[test]
+fn having_binds_to_grouped_output_and_keeps_unsupported_groups() {
+    let column = ColumnPlan::resident(PrimitiveArray::from_iter([1i64, 2]).into_array());
+    let dtype = DType::struct_([("id", column.dtype().clone())], Nullability::NonNullable);
+    let plan = scandal_plan {
+        session: new_scan_session(),
+        plan: Arc::new(Plan::group(2, dtype, Children::resident(vec![column])).unwrap()),
+    };
+    let id = encode(col("id"));
+    let key = id.as_slice().into();
+    let count = scandal_agg_request::default();
+    // Each group has one row. The reversed comparison leaves both groups
+    // for the host to check when the engine cannot prune it.
+    for (expr, expected) in [(gt(col("a0"), lit(1u64)), 0), (gt(lit(1u64), col("a0")), 2)] {
+        let bytes = encode(expr);
+        let predicate = bytes.as_slice().into();
+        let query = scandal_query {
+            emit: scandal_emit {
+                kind: SCANDAL_AGGREGATE,
+                keys: &key,
+                keys_len: 1,
+                measures: &count,
+                measures_len: 1,
+                ..Default::default()
+            },
+            wanted: scandal_wanted {
+                kind: SCANDAL_HAVING,
+                advice: &predicate,
+                advice_len: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut rows = 0;
+        scan_batches(&plan, &query, |batch| rows += batch.batch.array.len());
+        assert_eq!(rows, expected);
+    }
+}

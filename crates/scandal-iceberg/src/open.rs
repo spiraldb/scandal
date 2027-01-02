@@ -21,28 +21,49 @@ pub fn latest(paths: impl IntoIterator<Item = String>, hint: Option<u64>) -> Vor
     let mut versions = BTreeMap::new();
     for path in paths {
         let name = path.rsplit('/').next().unwrap_or_default();
-        let Some(stem) = name.trim_end_matches(".gz").strip_suffix(".metadata.json") else {
+        let Some(stem) = name
+            .strip_suffix(".gz.metadata.json")
+            .or_else(|| name.strip_suffix(".metadata.json.gz"))
+            .or_else(|| name.strip_suffix(".metadata.json"))
+            .filter(|stem| !stem.ends_with(".gz"))
+        else {
             continue;
         };
-        let number = stem
-            .trim_end_matches(".gz")
-            .split('-')
-            .next()
-            .unwrap_or_default();
-        if let Ok(v) = number.trim_start_matches('v').parse::<u64>() {
-            if hint.is_some_and(|h| h != v) {
-                continue;
-            }
+        let number = stem.split_once('-').map_or(stem, |(number, _)| number);
+        let digits = number.strip_prefix('v').unwrap_or(number);
+        if let Ok(v) = digits.parse::<u64>() {
+            let hadoop = stem == number
+                && stem.starts_with('v')
+                && digits.bytes().all(|b| b.is_ascii_digit());
             versions
                 .entry(v)
                 .and_modify(|x| *x = None)
-                .or_insert(Some(path));
+                .or_insert(Some((path, hadoop)));
         }
     }
-    versions
-        .pop_last()
-        .and_then(|(_, path)| path)
-        .ok_or_else(|| vortex_err!("no unique latest Iceberg metadata file"))
+    let ambiguous = || vortex_err!("no unique latest Iceberg metadata file");
+    let Some(mut version) = hint else {
+        let (_, entry) = versions.pop_last().ok_or_else(ambiguous)?;
+        return Ok(entry.ok_or_else(ambiguous)?.0);
+    };
+
+    // Hadoop publishes consecutive versions by rename. A UUID file can be
+    // an uncommitted catalog write, so it cannot extend that sequence.
+    let (mut path, hadoop) = versions.remove(&version).flatten().ok_or_else(ambiguous)?;
+    if hadoop {
+        while let Some(next) = version.checked_add(1) {
+            let Some(entry) = versions.remove(&next) else {
+                break;
+            };
+            let (candidate, hadoop) = entry.ok_or_else(ambiguous)?;
+            if !hadoop {
+                break;
+            }
+            path = candidate;
+            version = next;
+        }
+    }
+    Ok(path)
 }
 
 pub fn hint(size: u64) -> VortexResult<Cell<u64>> {

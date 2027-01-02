@@ -46,7 +46,8 @@ bool grouped_aggregate_pushdown(const LogicalGet &get,
                                 const vector<unique_ptr<Expression>> &keys,
                                 const vector<const char *> &measure_kinds,
                                 const vector<unique_ptr<Expression>> &measure_exprs,
-                                idx_t offset, idx_t limit, const vector<unique_ptr<Expression>> &predicates);
+                                idx_t offset, idx_t limit, const vector<unique_ptr<Expression>> &predicates,
+                                const Expression *having = nullptr);
 struct UnnestColumn {
     idx_t slot;
     idx_t storage;

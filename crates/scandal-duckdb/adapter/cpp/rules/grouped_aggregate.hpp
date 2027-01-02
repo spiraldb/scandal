@@ -20,6 +20,6 @@ struct AggregateInput {
 
 bool TryPushdownGroupedAggregate(Optimizer &optimizer,
                                  LogicalOperatorPtr &op,
-                                 bool before_split);
+                                 bool before_split, const Expression *having);
 
 } // namespace duckdb

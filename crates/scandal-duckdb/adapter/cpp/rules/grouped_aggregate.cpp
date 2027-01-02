@@ -13,6 +13,7 @@
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
@@ -284,7 +285,7 @@ idx_t FindOrAddKey(vector<unique_ptr<Expression>> &keys, unique_ptr<Expression> 
 
 bool TryPushdownGroupedAggregate(Optimizer &optimizer,
                                  LogicalOperatorPtr &op,
-                                 bool before_split) {
+                                 bool before_split, const Expression *having) {
     LogicalAggregate &agg = op->Cast<LogicalAggregate>();
     if (agg.grouping_sets.size() > 1 || !agg.grouping_functions.empty()) {
         return false;
@@ -424,7 +425,22 @@ bool TryPushdownGroupedAggregate(Optimizer &optimizer,
             planned.push_back({merge, slot, false, sum_fits});
         }
     }
-    if (!grouped_aggregate_pushdown(*get, keys, measure_kinds, measure_exprs, input.start, input.end, input.predicates)) {
+    // DuckDB retains both the merge and the filter. Verify the binding here,
+    // before the adapter sees only expression slot numbers.
+    const Expression *test = nullptr;
+    if (having && keys.size() == 1 && agg.expressions.size() == 1 &&
+        measure_kinds.size() == 1 && string(measure_kinds[0]) == "count_star" &&
+        BoundComparisonExpression::IsComparison(*having)) {
+        const auto &cmp = having->Cast<BoundFunctionExpression>();
+        const auto &left = BoundComparisonExpression::Left(cmp);
+        const auto &right = BoundComparisonExpression::Right(cmp);
+        const auto &ref = left.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT ? right : left;
+        if (ref.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+            ref.Cast<BoundColumnRefExpression>().Binding() == ColumnBinding(agg.aggregate_index, ProjectionIndex(0))) {
+            test = having;
+        }
+    }
+    if (!grouped_aggregate_pushdown(*get, keys, measure_kinds, measure_exprs, input.start, input.end, input.predicates, test)) {
         return false;
     }
 

@@ -1,5 +1,6 @@
 //! What a scan holds from the query and learns from its files.
 pub mod evaluation;
+mod having;
 mod rank;
 pub(crate) mod topn;
 
@@ -56,6 +57,7 @@ struct VisitKey {
 pub struct Program {
     plan: Arc<Plan>,
     query: BoundQuery,
+    having: Option<having::Having>,
     membership: Option<evaluation::Membership>,
     // An attained integer bound from a seat, in scalar request order.
     extrema: Vec<arc_swap::ArcSwapOption<vortex_array::scalar::Scalar>>,
@@ -70,7 +72,14 @@ pub struct Program {
 
 impl Program {
     pub fn new(plan: Arc<Plan>, scan: scan::Query, session: VortexSession) -> VortexResult<Self> {
+        let predicate = match &scan.wanted {
+            scan::Wanted::Having(expr) => Some(expr.clone()),
+            _ => None,
+        };
         let (query, limit) = BoundQuery::bind(plan.dtype(), scan)?;
+        let mut ctx = ExecutionCtx::new(session);
+        let having =
+            predicate.and_then(|expr| having::Having::bind(&plan, &query, &expr, &mut ctx));
         let membership = evaluation::Membership::bind(&query);
         let extrema = evaluation::extrema(&query, limit);
         Ok(Self {
@@ -81,7 +90,8 @@ impl Program {
             extrema,
             limit,
             order: vec![],
-            ctx: ExecutionCtx::new(session),
+            having,
+            ctx,
 
             batch: u64::MAX,
         })

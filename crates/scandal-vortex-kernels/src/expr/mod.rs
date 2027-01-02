@@ -1,9 +1,11 @@
 //! Expression safety and UTF-8 prefix comparisons.
 
+mod contains_any;
 #[cfg(feature = "arrow")]
 mod rounded;
 pub mod utf8_prefix_in;
 
+pub use contains_any::prepare_contains_any;
 #[cfg(feature = "arrow")]
 pub use rounded::RoundedFloat;
 pub use utf8_prefix_in::{Utf8PrefixIn, Utf8PrefixInOptions};

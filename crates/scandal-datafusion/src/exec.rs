@@ -3,6 +3,7 @@
 pub(crate) mod aggregate;
 mod filter;
 mod group_by;
+mod having;
 mod nested;
 pub(crate) mod position;
 pub(crate) mod probe;
@@ -89,6 +90,7 @@ pub struct ScandalExec {
     /// Owned by operators above, which check them again. Their columns are positions in `projection`.
     dynamic: Vec<Arc<dyn PhysicalExpr>>,
     top_n: Option<TopN>,
+    having: Option<vortex_expr::BoundExpression>,
     limit: Option<usize>,
     skip: usize,
     aggregate_rows: Option<std::ops::Range<u64>>,
@@ -143,6 +145,7 @@ impl ScandalExec {
             filters,
             dynamic: vec![],
             top_n: None,
+            having: None,
             emit: ScanEmit::Columns,
             limit,
             skip: 0,
@@ -164,6 +167,7 @@ impl ScandalExec {
             filters: self.filters.clone(),
             dynamic: self.dynamic.clone(),
             top_n: self.top_n.clone(),
+            having: self.having.clone(),
             emit: self.emit.clone(),
             limit: self.limit,
             skip: self.skip,
@@ -217,7 +221,7 @@ impl ScandalExec {
         })
     }
 
-    fn query(&self) -> Result<Query> {
+    pub(crate) fn query(&self) -> Result<Query> {
         let table = &self.table.0;
         let mut advice = vec![];
         for filter in &self.dynamic {
@@ -261,7 +265,9 @@ impl ScandalExec {
             }
             (Some(limit), _) => Wanted::First(limit as u64),
             (None, Some(top)) => Wanted::TopN(top.clone()),
-            (None, None) if advice.is_empty() => Wanted::All,
+            (None, None) if advice.is_empty() => {
+                self.having.clone().map_or(Wanted::All, Wanted::Having)
+            }
             (None, None) => Wanted::Candidates(advice),
         };
         Ok(Query {
@@ -452,6 +458,9 @@ impl DisplayAs for ScandalExec {
                 output.key_exprs(),
                 output.aggs()
             )?;
+        }
+        if let Some(test) = &self.having {
+            write!(f, ", having={test}")?;
         }
         if let ScanEmit::Unnest(output) = &self.emit
             && let Ok(Emit::Unnest(spec)) = output.bind(self.table.0.plan.dtype())

@@ -88,6 +88,9 @@ impl<T: AggregateSource> PhysicalOptimizerRule for AggregatePushdownRule<T> {
         let transformed =
             plan.transform_down_up(preserve_fetched_partials, |node| {
                 let Some(agg_exec) = downcast_plan::<AggregateExec>(&node) else {
+                    if let Some(rewritten) = ScandalExec::push_having(&node)? {
+                        return Ok(Transformed::yes(rewritten));
+                    }
                     return Ok(Transformed::no(node));
                 };
                 if agg_exec.fetch().is_some() {

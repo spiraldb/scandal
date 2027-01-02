@@ -194,7 +194,7 @@ impl File {
                 if bins.is_some() && super::tests::DROP_HISTOGRAM.take() {
                     histogram = None;
                 }
-                let array = if let Some(counts) = histogram
+                let (array, unique) = if let Some(counts) = histogram
                     && let Some(partial) = scandal_vortex_kernels::group_by::count_partial(
                         &batch,
                         &keys[0],
@@ -203,7 +203,7 @@ impl File {
                         bins.map(|(_, filter)| filter),
                         &mut ctx,
                     )? {
-                    partial
+                    (partial, false)
                 } else {
                     // If evaluating the key changed its encoding, the batch
                     // still contains the original rows. Apply the exact test.
@@ -225,7 +225,7 @@ impl File {
                         &mut ctx,
                         &mut values,
                     ) {
-                        Ok(array) => array,
+                        Ok(array) => (array, seat.1.unique_integers()),
                         Err(None) => return Ok(false),
                         Err(Some(error)) => return Err(error),
                     }
@@ -236,6 +236,20 @@ impl File {
                 let array = match &program.query.groups {
                     Some(groups) => groups.prune(array, &mut ctx)?,
                     None => array,
+                };
+                // Each span owns all survivors between its first and last
+                // positions. Other spans, including those on this same
+                // worker, can still contribute to the same key.
+                let array = if let Some(having) = &program.having {
+                    let covered = if spans.is_empty() { extent } else { &spans[i] };
+                    having.prune(
+                        array,
+                        unique,
+                        self.base + covered.start..self.base + covered.end,
+                        &mut ctx,
+                    )?
+                } else {
+                    array
                 };
                 // A tighter cutoff can remove the whole morsel after grouping.
                 // Account for the work without reserving an output sequence.

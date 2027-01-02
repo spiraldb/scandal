@@ -60,6 +60,16 @@ impl Domain {
         })
     }
 
+    pub(super) fn contains_any(&self, matches_empty: bool) -> Truth {
+        self.strings(|_, _| {
+            if matches_empty {
+                Truth::YES
+            } else {
+                Truth::BOTH
+            }
+        })
+    }
+
     pub(super) fn prefixes(&self, options: &Utf8PrefixInOptions) -> Truth {
         self.strings(|lo, hi| {
             let Some(needles) = options.needles() else {

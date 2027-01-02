@@ -3,7 +3,7 @@
 //! zone proofs, ILIKE and checked integer arithmetic.
 
 use super::{
-    Database, ExtractedValue, VortexResult, assert_same, fixture, rows, tempdir, vortex_err,
+    Database, ExtractedValue, NATIVE_IO_STATS, Ordering, VortexResult, assert_same, fixture, rows, tempdir, vortex_err,
 };
 
 #[test]
@@ -522,6 +522,52 @@ fn zipped_lists_remap_each_output_and_filter_after_padding() -> VortexResult<()>
         "SELECT id, unnest(xs), unnest(ys) FROM {t} WHERE xs IS NOT NULL ORDER BY 1,2,3".to_owned(),
     ] {
         assert_same(&conn, &source, &query)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn having_requires_one_complete_count_scan() -> VortexResult<()> {
+    // Isolate the process-wide scan counter from concurrent integration tests.
+    const CHILD: &str = "SCANDAL_HAVING_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "pushdowns::having_requires_one_complete_count_scan",
+            ])
+            .env(CHILD, "1")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET threads=1")?;
+    conn.query("CREATE TABLE native(k BIGINT)")?;
+    conn.query("INSERT INTO native VALUES (-5000000000), (5000000000), (5000000000)")?;
+    let path = format!("{}/counts.parquet", dir.path().display());
+    fixture(&conn, "SELECT * FROM native", &path)?;
+    let source = format!("scandal_parquet('{path}')");
+    for (input, pushed) in [
+        ("{t}", true),
+        ("(SELECT k FROM {t} UNION ALL SELECT k FROM {t}) u", false),
+    ] {
+        let sql =
+            format!("SELECT k, count(*) FROM {input} GROUP BY k HAVING count(*) > 1 ORDER BY k");
+        let explain = format!("EXPLAIN (FORMAT JSON) {}", sql.replace("{t}", &source));
+        let plan = format!("{:?}", rows(&conn, &explain)?);
+        assert_eq!(plan.contains("Group Having"), pushed, "{plan}");
+        assert!(plan.contains("FILTER"), "{plan}");
+        let emitted = &NATIVE_IO_STATS.scan_rows;
+        let before = emitted.load(Ordering::Relaxed);
+        assert_same(&conn, &source, &sql)?;
+        if pushed {
+            // The singleton must be discarded before DuckDB merges partials.
+            assert_eq!(emitted.load(Ordering::Relaxed) - before, 1);
+        }
     }
     Ok(())
 }

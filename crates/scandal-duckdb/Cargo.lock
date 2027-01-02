@@ -5162,6 +5162,7 @@ dependencies = [
 name = "scandal-vortex-kernels"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "num-traits",
  "rustc-hash",
  "smallvec",

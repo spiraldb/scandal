@@ -6921,6 +6921,7 @@ dependencies = [
 name = "scandal-vortex-kernels"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "arrow-cast 60.2.0",
  "arrow-schema 60.2.0",
  "num-traits",
