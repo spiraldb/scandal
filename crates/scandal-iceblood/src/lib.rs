@@ -315,8 +315,37 @@ extern "C" fn ibq_total(
 
 #[cfg(test)]
 mod tests {
-    use super::{Builder, ibq_measures};
+    use super::{Builder, ibq_measures, ibq_text_bound, ibq_topn};
     use vortex_array::dtype::{DType, Nullability::NonNullable, PType};
+
+    #[test]
+    fn only_matching_nulls_last_top_n_owns_text_updates() {
+        for (key, desc, nulls_first, shared) in [
+            (0, 1, 0, true),
+            (1, 1, 0, false),
+            (0, 0, 0, false),
+            (0, 1, 1, false),
+        ] {
+            let mut request = Builder::default();
+            request.names.extend(["a".to_owned(), "b".to_owned()]);
+            assert_eq!(ibq_topn(&mut request, key, desc, nulls_first, 10), 0);
+            // SAFETY: both byte strings outlive their calls.
+            unsafe {
+                assert_eq!(ibq_text_bound(&mut request, 0, 1, 0, b"".as_ptr(), 0), 0);
+                if shared {
+                    // Once bound, the scan cannot register new filters.
+                    request.dtype = Some(DType::struct_(
+                        [("a", DType::Utf8(NonNullable))],
+                        NonNullable,
+                    ));
+                }
+                assert_eq!(ibq_text_bound(&mut request, 0, 1, 1, b"x".as_ptr(), 1), 0);
+            }
+            assert_eq!(request.filters.len(), usize::from(!shared));
+            assert_eq!(request.cutoff, (!shared).then_some((0, true)));
+            assert_eq!(request.bound, (!shared).then(|| b"x".to_vec()));
+        }
+    }
 
     #[test]
     fn unsigned_input_prevents_wide_totals_unless_only_counted() {
