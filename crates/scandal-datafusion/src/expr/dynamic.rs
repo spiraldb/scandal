@@ -1,9 +1,7 @@
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::ScalarValue;
-use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{
-    BinaryExpr as PhysicalBinaryExpr, Column as PhysicalColumn, DynamicFilterPhysicalExpr,
-    Literal as PhysicalLiteral,
+    DynamicFilterPhysicalExpr, Literal as PhysicalLiteral,
 };
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{
@@ -32,7 +30,6 @@ use vortex_expr::{Expression, and_collect, get_item, lit, root};
 use vortex_session::VortexSession;
 
 use super::opaque::{DataFusionExprFn, input_indices, physical_expr_options};
-use super::topk::extract_topk_lex_prefix_bound;
 use super::{
     PushedPredicate, TranslatedFilter, and_pushed_predicates, expr_any,
     remap_physical_expr_to_table, translate_leaf,
@@ -298,30 +295,6 @@ impl SharedDynamicState {
                 opaque_parts.push(predicate);
                 continue;
             }
-            // For multi-key TopK (`(a > k) OR (a = k AND b < m)`), always emit the
-            // single-column relaxed bound (`a >= k`) alongside the exact `OR` so zone
-            // pruning and early filtering can eliminate non-qualifying rows on `a`
-            // without reading `b`.
-            let mut emitted_prefix = false;
-            if let Some(or_bin) = expr_any(conj).downcast_ref::<PhysicalBinaryExpr>()
-                && *or_bin.op() == Operator::Or
-                && let Some((col, relaxed_op, sv)) =
-                    extract_topk_lex_prefix_bound(or_bin, &self.compact_projection, eff_schema)
-                && let Some(dtype) = eff_dtype
-            {
-                let col_name = eff_schema.field(col.0).name();
-                let synthetic: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
-                    Arc::new(PhysicalColumn::new(col_name, col.0)),
-                    relaxed_op,
-                    Arc::new(PhysicalLiteral::new(sv)),
-                ));
-                if let TranslatedFilter::Exact(pred) | TranslatedFilter::Inexact(pred) =
-                    translate_leaf(&synthetic, eff_schema, dtype, &self.session)
-                {
-                    native_parts.push(pred.expr().clone());
-                    emitted_prefix = true;
-                }
-            }
             let translated = eff_dtype.and_then(|dtype| {
                 let remapped =
                     remap_physical_expr_to_table(conj, &self.compact_projection, eff_schema)?;
@@ -332,11 +305,7 @@ impl SharedDynamicState {
                     native_parts.push(pred.expr().clone());
                     continue;
                 }
-                TranslatedFilter::Unsupported => {
-                    if emitted_prefix {
-                        continue;
-                    }
-                }
+                TranslatedFilter::Unsupported => {}
             }
 
             if let Some(predicate) = self.opaque_predicate(conj) {

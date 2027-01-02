@@ -133,6 +133,8 @@ Advertising order from metadata or a declaration requires:
 - On a multi-file listing, adjacent non-empty files have monotonic resident min/max bounds, with null counts required only on nullable columns.
 - Dropping `SortPreservingMergeExec` as well as `SortExec` requires `target_partitions = 1`.
 
+For equality and positive literal `IN` tests on `LEFT(s, k)` or `SUBSTR(s, 1, k)`, ScanDAL matches UTF-8 prefixes in one pass. Shorter literals match whole strings. Zones in gaps between prefixes can be skipped.
+
 ## Runtime filters
 
 `ScandalExec` subscribes to live [runtime filters](glossary.md#runtime-filter "A filter that a join or a Top-N produces while the scan is running.") from `HashJoinExec` and `SortExec` above it to prune files, row groups, and pages ([Runtime filters](../internals/runtime-filters.md)). When a single-column integer hash join supplies a build-side key-range bitmap on a bare column of matching integer type, ScanDAL can also probe that bitmap to skip key gaps. ScanDAL prices row-level hash probes separately from the key bounds, using the cost and rejection measured for the current filter.
@@ -147,7 +149,7 @@ HashJoinExec: mode=CollectLeft, join_type=Inner, ...
   ScandalExec: ..., projection=[customer_id, amount], ..., dynamic=[DynamicFilter [ empty ]]
 ```
 
-`dynamic=[...]` shows only that `ScandalExec` subscribed, not that pruning occurred. Filters that cannot be used safely are ignored at execution time, and DataFusion always keeps the join or sort above `ScandalExec` to check exact matches. For multi-key Top-N dynamic filters, ScanDAL also extracts a relaxed bound on the leading key.
+`dynamic=[...]` shows only that `ScandalExec` subscribed, not that pruning occurred. Filters that cannot be used safely are ignored at execution time, and DataFusion always keeps the join or sort above `ScandalExec` to check exact matches. For a multi-key Top-N filter such as `a > k OR (a = k AND b < m)`, ScanDAL can exclude a zone with `max(a) < k` using only the bounds on `a`. A tie still needs the test on `b`.
 
 Subscribing requires:
 

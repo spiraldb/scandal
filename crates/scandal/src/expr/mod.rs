@@ -2,7 +2,7 @@
 
 pub mod utf8_prefix_in;
 
-pub use utf8_prefix_in::{Utf8PrefixIn, Utf8PrefixInOptions, next_utf8_prefix};
+pub use utf8_prefix_in::{Utf8PrefixIn, Utf8PrefixInOptions};
 
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar_fn::builtin::cast::{Cast, cast_is_infallible_for_values};

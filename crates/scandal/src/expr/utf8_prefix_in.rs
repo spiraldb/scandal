@@ -17,29 +17,6 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
-/// Computes the smallest valid UTF-8 string strictly greater than every string starting with
-/// `prefix`, or `None` if `prefix` consists solely of `'\u{10FFFF}'` characters (unbounded above).
-#[must_use]
-pub fn next_utf8_prefix(prefix: &str) -> Option<String> {
-    let mut chars: Vec<char> = prefix.chars().collect();
-    while let Some(ch) = chars.pop() {
-        let code = ch as u32;
-        let next = if code == 0xD7FF {
-            // Skip UTF-16 surrogate range 0xD800..=0xDFFF; 0xE000 is the next valid char.
-            char::from_u32(0xE000)
-        } else if code < 0x10_FFFF {
-            char::from_u32(code + 1)
-        } else {
-            None
-        };
-        if let Some(next_ch) = next {
-            chars.push(next_ch);
-            return Some(chars.into_iter().collect());
-        }
-    }
-    None
-}
-
 /// Options for [`Utf8PrefixIn`]: matches strings whose first `prefix_len` Unicode scalar values
 /// equal any entry in `prefixes`, or (when shorter than `prefix_len` chars) equal any entry in
 /// `exact_eqs`.
@@ -52,8 +29,7 @@ pub struct Utf8PrefixInOptions {
     /// Pre-packed inline `u32` prefixes for `all_ascii && prefix_len <= 4` (`BinaryView::prefix()`).
     inline_prefixes: Arc<[u32]>,
     inline_mask: u32,
-    // Inclusive lower bound and greatest needle, with its suffix rule.
-    envelope: Option<(Box<str>, Box<str>, bool)>,
+    valid_lengths: bool,
 }
 
 impl Utf8PrefixInOptions {
@@ -85,21 +61,8 @@ impl Utf8PrefixInOptions {
             all_ascii,
             inline_prefixes,
             inline_mask,
-            envelope: if prefixes.iter().all(|p| p.chars().count() == prefix_len)
-                && exact_eqs.iter().all(|s| s.chars().count() < prefix_len)
-            {
-                let needles = prefixes
-                    .iter()
-                    .map(|p| (*p, true))
-                    .chain(exact_eqs.iter().map(|s| (*s, false)));
-                needles
-                    .clone()
-                    .min()
-                    .zip(needles.max())
-                    .map(|((lo, _), (hi, open))| (lo.into(), hi.into(), open))
-            } else {
-                None
-            },
+            valid_lengths: prefixes.iter().all(|p| p.chars().count() == prefix_len)
+                && exact_eqs.iter().all(|s| s.chars().count() < prefix_len),
         }
     }
 
@@ -109,12 +72,14 @@ impl Utf8PrefixInOptions {
         self.prefixes.is_empty() && self.exact_eqs.is_empty()
     }
 
-    /// A prefix includes all its extensions. Missing or malformed needles
-    /// provide no bounds for a proof.
-    pub(crate) fn bounding_envelope(&self) -> Option<(&str, &str, bool)> {
-        self.envelope
-            .as_ref()
-            .map(|(lo, hi, open)| (lo.as_ref(), hi.as_ref(), *open))
+    /// Only well-formed needles describe intervals over the input strings.
+    pub(crate) fn needles(&self) -> Option<impl Iterator<Item = (&str, bool)>> {
+        self.valid_lengths.then(|| {
+            self.prefixes
+                .iter()
+                .map(|p| (&**p, true))
+                .chain(self.exact_eqs.iter().map(|s| (&**s, false)))
+        })
     }
 
     #[inline]

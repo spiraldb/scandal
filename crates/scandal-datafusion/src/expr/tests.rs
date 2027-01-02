@@ -26,7 +26,7 @@ use super::{
     translate_physical_expr, try_translate_pure_col_in_list,
 };
 use arrow_array::Int32Array;
-use scandal::condition::MembershipClause;
+use scandal::condition::{Advice, Conditions, InclusiveUpper, MembershipClause, Zone, ZoneTable};
 
 use vortex::VortexSessionDefault;
 use vortex::functions::dynamic_expression::DynamicExpression;
@@ -694,7 +694,7 @@ fn substr_prefix_and_lossless_cast_and_multikey_topk_prefix_bound()
     let TranslatedFilter::Exact(pred) =
         translate_physical_expr(&in_list, &[0, 1, 2], &schema, &session)
     else {
-        return Err("expected Exact prefix range for substr IN list".into());
+        return Err("expected Exact prefix test for substr IN list".into());
     };
     let phones = VarBinViewArray::from_iter_nullable_str([
         Some("13-555"),
@@ -727,6 +727,29 @@ fn substr_prefix_and_lossless_cast_and_multikey_topk_prefix_bound()
         vec![true, false, true, true, true, false, false, false]
     );
 
+    let conditions = Conditions::compile(&root_dt, Some(&pred.bind(&root_dt)?), &[])?;
+    let zones = [("13", "13-9"), ("14", "28"), ("32", "33")].map(|(a, b)| Zone {
+        min: Some(a.into()),
+        upper: Some(InclusiveUpper(b.into())),
+        null_count: Some(0),
+        ..Zone::default()
+    });
+    let table = ZoneTable::from_zones(
+        DType::Utf8(Nullability::Nullable),
+        [2, 4, 6].into(),
+        &zones,
+        &mut ctx,
+    )?;
+    let proof = conditions.iter().next().unwrap().prove(
+        0..6,
+        &[(&FieldOrdinal(0).into(), &table)],
+        &mut ctx,
+    )?;
+    for row in 0..6 {
+        assert_eq!(proof.permits(row, true), row < 2);
+        assert_eq!(proof.permits(row, false), row >= 2);
+    }
+
     // 2. Lossless `CAST(phone AS Utf8) = '13-555'` unwraps cast into direct column comparison.
     let cast_eq: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
         Arc::new(CastExpr::new(
@@ -748,8 +771,7 @@ fn substr_prefix_and_lossless_cast_and_multikey_topk_prefix_bound()
     assert_eq!(clauses.len(), 1);
     assert_eq!(clauses[0].column, FieldOrdinal(0));
 
-    // 3. Multi-key TopK `(a > 500) OR (a = 500 AND b < 10)` emits relaxed `a >= 500`
-    //    alongside the exact `OR` predicate.
+    // Only the leading key has zones. A tie still needs the other key.
     let col_a: Arc<dyn PhysicalExpr> = Arc::new(PhysicalColumn::new("a", 1));
     let col_b: Arc<dyn PhysicalExpr> = Arc::new(PhysicalColumn::new("b", 2));
     let topk_or: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
@@ -779,26 +801,24 @@ fn substr_prefix_and_lossless_cast_and_multikey_topk_prefix_bound()
         convert_dynamic_filter_to_vortex(&dyn_expr, &[0, 1, 2], &schema, &schema, &session)
             .ok_or("expected dynamic filter")?;
     let bound_dyn = dyn_pred.bind(&root_dt)?;
-    let native_dyn = bound_dyn
-        .child(0)
-        .as_opt::<DynamicExpression>()
-        .ok_or("expected native DynamicExpression")?;
-    let scope = DType::Struct(
-        vortex_array::dtype::StructFields::new(
-            FieldNames::from(["0", "1"]),
-            vec![
-                DType::Primitive(vortex_array::dtype::PType::I64, Nullability::NonNullable),
-                DType::Primitive(vortex_array::dtype::PType::I64, Nullability::NonNullable),
-            ],
-        ),
-        Nullability::NonNullable,
-    );
-    let resolved = native_dyn.source().current(&scope)?;
-    let rendered = format!("{resolved}");
-    assert!(
-        rendered.contains(">=") && rendered.contains("or"),
-        "expected both relaxed `>=` prefix bound and exact `or`, got: {rendered}"
-    );
+    let conditions = Conditions::compile(&root_dt, None, &[Advice::new(bound_dyn)?])?;
+    let leading = conditions.iter().next().unwrap();
+    let table = ZoneTable::from_zones(
+        DType::Primitive(vortex_array::dtype::PType::I64, Nullability::NonNullable),
+        [2, 4, 6].into(),
+        &[499_i64, 500, 501].map(|v| Zone {
+            min: Some(v.into()),
+            upper: Some(InclusiveUpper(v.into())),
+            null_count: Some(0),
+            ..Zone::default()
+        }),
+        &mut ctx,
+    )?;
+    let proof = leading.prove(0..6, &[(&FieldOrdinal(1).into(), &table)], &mut ctx)?;
+    for row in 0..6 {
+        assert_eq!(proof.permits(row, true), row >= 2);
+        assert_eq!(proof.permits(row, false), row < 4);
+    }
     Ok(())
 }
 
@@ -1143,7 +1163,7 @@ fn utf8_prefix_in_single_pass_handles_ascii_multibyte_short_nulls_and_dict()
 }
 
 #[test]
-fn left_prefix_translates_to_exact_utf8_range() -> Result<(), Box<dyn std::error::Error>> {
+fn left_prefix_matches_unicode() -> Result<(), Box<dyn std::error::Error>> {
     let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8View, true)]));
     let session = crate::new_scandal_session();
     let left_fn = Arc::new(ScalarFunctionExpr::new(

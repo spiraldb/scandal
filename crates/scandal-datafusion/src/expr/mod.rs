@@ -8,7 +8,6 @@ mod dynamic;
 mod membership;
 mod opaque;
 mod string_prefix;
-mod topk;
 
 #[cfg(test)]
 mod tests;
