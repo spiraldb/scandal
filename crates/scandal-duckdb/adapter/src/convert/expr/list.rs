@@ -5,7 +5,7 @@ use super::functions::from_bound_str;
 use crate::convert::dtype::FromLogicalType;
 use crate::cpp::{self, DUCKDB_TYPE, DUCKDB_VX_EXPR_TYPE};
 use crate::duckdb::{BoundFunction, ExpressionClass, ExpressionRef, LogicalTypeRef};
-use scandal::kernel::list_reduce::{Element, ListReduce, Reduction};
+use scandal_vortex_kernels::list_reduce::{Element, ListReduce, Reduction};
 use vortex::dtype::{DType, Nullability};
 use vortex::expr::{Expression, ScalarFnExprExt};
 use vortex::scalar::Scalar;

@@ -1048,9 +1048,9 @@ fn utf8_prefix_in_single_pass_handles_ascii_multibyte_short_nulls_and_dict()
         vortex_array::arrays::PrimitiveArray::from_iter([0u32, 1, 2, 3, 4, 5, 6, 7, 8])
             .into_array();
     let dict_arr = DictArray::try_new(dict_codes, phone_arr)?.into_array();
-    let direct_opts = scandal::expr::Utf8PrefixInOptions::new(2, &q22_needles, &[]);
+    let direct_opts = scandal_vortex_kernels::expr::Utf8PrefixInOptions::new(2, &q22_needles, &[]);
     let direct_expr = vortex_expr::ScalarFnExprExt::new_expr(
-        &scandal::expr::Utf8PrefixIn,
+        &scandal_vortex_kernels::expr::Utf8PrefixIn,
         direct_opts,
         [vortex_expr::root()],
     );
@@ -1233,9 +1233,7 @@ fn left_prefix_translates_to_exact_utf8_range() -> Result<(), Box<dyn std::error
         let bad_eq: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
             bad_fn,
             Operator::Eq,
-            Arc::new(PhysicalLiteral::new(ScalarValue::Utf8(Some(
-                "".to_owned(),
-            )))),
+            Arc::new(PhysicalLiteral::new(ScalarValue::Utf8(Some("".to_owned())))),
         ));
         assert_eq!(
             translate_physical_expr(&bad_eq, &[0], &schema, &session),

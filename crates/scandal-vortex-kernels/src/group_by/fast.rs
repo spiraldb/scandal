@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+use super::*;
+use crate::{NanPolicy, Reduction, SumKind, TotalOrderFloatPartial};
+use std::cmp::Ordering;
+use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::arrays::dict::DictArraySlotsExt;
+use vortex_array::arrays::{BoolArray, DecimalArray, VarBinViewArray};
+use vortex_array::builders::VarBinViewBuilder;
+use vortex_array::dtype::{NativeDecimalType, NativePType};
+use vortex_array::match_each_decimal_value_type;
+use vortex_mask::Mask;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum IntegerOp {
+    Min,
+    Max,
+    WrappingSum,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum DecimalOp {
+    Min,
+    Max,
+}
+
+/// Supported fast-path aggregate kinds for compressed `Dict` / primitive group-by accumulation.
+#[derive(Clone, Debug)]
+pub(super) enum FastAggKind {
+    RowCount,
+    CountExpr,
+    NullCount,
+    Integer(IntegerOp),
+    Boolean(IntegerOp),
+    Decimal(DecimalOp),
+    ByteExtremum(Ordering),
+    Sum(SumKind),
+    MinF64 { skip_nans: bool },
+    MaxF64 { skip_nans: bool },
+    FloatExtremum { max: bool, canonical: bool },
+}
+
+impl FastAggKind {
+    pub(super) fn classify(req: &AggRequest, input_dtype: &DType) -> Option<Self> {
+        let (max, order) = match req.reduction() {
+            Reduction::Rows => return Some(Self::RowCount),
+            Reduction::Count { skip_nans } => {
+                return (!(skip_nans && input_dtype.is_float())).then_some(Self::CountExpr);
+            }
+            Reduction::Nulls => return Some(Self::NullCount),
+            Reduction::Wrapping => return Some(Self::Integer(IntegerOp::WrappingSum)),
+            Reduction::Sum(_) => return SumKind::classify(req, input_dtype).map(Self::Sum),
+            Reduction::Extremum { max, order } => (max, order),
+            _ => return None,
+        };
+        if let NanPolicy::Ordered { width, canonical } = order {
+            return matches!(input_dtype, DType::Primitive(p, _) if *p == width)
+                .then_some(Self::FloatExtremum { max, canonical });
+        }
+        let op = if max { IntegerOp::Max } else { IntegerOp::Min };
+        match input_dtype {
+            DType::Utf8(_) | DType::Binary(_) => Some(Self::ByteExtremum(if max {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            })),
+            DType::Bool(_) => Some(Self::Boolean(op)),
+            DType::Extension(ext) if ext.metadata_opt::<AnyTemporal>().is_some() => {
+                Some(Self::Integer(op))
+            }
+            DType::Primitive(p, _) if p.is_int() => Some(Self::Integer(op)),
+            DType::Decimal(..) => Some(Self::Decimal(if max {
+                DecimalOp::Max
+            } else {
+                DecimalOp::Min
+            })),
+            DType::Primitive(PType::F32 | PType::F64, _) => {
+                let skip_nans = matches!(order, NanPolicy::Skip);
+                Some(if max {
+                    Self::MaxF64 { skip_nans }
+                } else {
+                    Self::MinF64 { skip_nans }
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Slots<'_> {
+    /// Null means no contribution. The first present value initializes the
+    /// state, so an extremum never requires a sentinel or changes NaN bits.
+    fn fold_present<T: Copy, S: Copy + Default + From<T>>(
+        &self,
+        input: &[T],
+        valid: &Mask,
+        combine: impl Fn(S, S) -> S,
+    ) -> impl Iterator<Item = Option<S>> {
+        let mut states = vec![S::default(); self.counts.len()];
+        let mut present = vec![false; self.counts.len()];
+        let all_valid = valid.all_true();
+        for (row, (&value, &slot)) in input.iter().zip(self.rows).enumerate() {
+            if all_valid || valid.value(row) {
+                let s = slot as usize;
+                let x = <S as From<T>>::from(value);
+                states[s] = if present[s] { combine(states[s], x) } else { x };
+                present[s] = true;
+            }
+        }
+        self.active
+            .iter()
+            .map(move |&s| present[s].then_some(states[s]))
+    }
+
+    fn primitives<T: Copy, S: NativePType + From<T>>(
+        &self,
+        input: &[T],
+        valid: &Mask,
+        combine: impl Fn(S, S) -> S,
+    ) -> ArrayRef {
+        output::nullable(&self.alloc, self.fold_present(input, valid, combine)).into_array()
+    }
+
+    fn decimals<T: NativeDecimalType>(
+        &self,
+        input: &[T],
+        valid: &Mask,
+        op: DecimalOp,
+        dec_dtype: vortex_array::dtype::DecimalDType,
+    ) -> ArrayRef {
+        let values = self.fold_present(input, valid, |a: T, b| match op {
+            DecimalOp::Min => a.min(b),
+            DecimalOp::Max => a.max(b),
+        });
+        output::decimal(&self.alloc, values, dec_dtype, Nullability::Nullable).into_array()
+    }
+
+    pub(super) fn accumulate(
+        &self,
+        kind: &FastAggKind,
+        input_arr: Option<ArrayRef>,
+        out_dt: &DType,
+        widen_to_f64: bool,
+        sums: &mut Vec<i64>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let row_slots = self.rows;
+        let active_slots = self.active;
+        let group_counts = self.counts;
+        let num_slots = self.counts.len();
+        match kind {
+            FastAggKind::RowCount => {
+                let vals = active_slots.iter().map(|&s| group_counts[s]);
+                Ok(output::primitive(&self.alloc, vals).into_array())
+            }
+            FastAggKind::CountExpr | FastAggKind::NullCount => {
+                let count_valid = matches!(kind, FastAggKind::CountExpr);
+                let arr = input_arr
+                    .ok_or_else(|| vortex_error::vortex_err!("CountExpr requires input_arr"))?;
+                let vmask = arr.validity()?.execute_mask(arr.len(), ctx)?;
+                if vmask.all_true() || vmask.all_false() {
+                    if vmask.all_true() != count_valid {
+                        return Ok(
+                            ConstantArray::new(Scalar::from(0u64), active_slots.len()).into_array()
+                        );
+                    }
+                    let vals = active_slots.iter().map(|&s| group_counts[s]);
+                    return Ok(output::primitive(&self.alloc, vals).into_array());
+                }
+                let mut counts = vec![0u64; num_slots];
+                for (row, &slot) in row_slots.iter().enumerate() {
+                    if vmask.value(row) == count_valid {
+                        counts[slot as usize] += 1;
+                    }
+                }
+                let vals = active_slots.iter().map(|&s| counts[s]);
+                Ok(output::primitive(&self.alloc, vals).into_array())
+            }
+            FastAggKind::ByteExtremum(order) => {
+                let input = input_arr
+                    .ok_or_else(|| vortex_err!("missing byte string aggregate input"))?
+                    .execute::<VarBinViewArray>(ctx)?;
+                let valid = input.validity()?.execute_mask(input.len(), ctx)?;
+                let views = input.resolved_views();
+                let mut winners = vec![input.len(); num_slots];
+                for (row, &slot) in row_slots.iter().enumerate() {
+                    if !valid.value(row) {
+                        continue;
+                    }
+                    let winner = &mut winners[slot as usize];
+                    if *winner == input.len()
+                        || views.bytes(row).cmp(views.bytes(*winner)) == *order
+                    {
+                        *winner = row;
+                    }
+                }
+                // Copy only the winners so partials don't retain the input buffers.
+                let values = active_slots.iter().map(|&slot| {
+                    let row = winners[slot];
+                    (row != input.len()).then(|| views.bytes(row))
+                });
+                let mut out = VarBinViewBuilder::with_capacity_in(
+                    out_dt.clone(),
+                    active_slots.len(),
+                    self.alloc.clone(),
+                );
+                output::append(&mut out, values, VarBinViewBuilder::append_value);
+                Ok(out.finish_into_varbinview().into_array())
+            }
+            FastAggKind::Sum(sum) => {
+                let arr = input_arr.ok_or_else(|| vortex_err!("missing sum input"))?;
+                if let Some(dict) = arr.as_opt::<Dict>() {
+                    let codes_prim = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
+                    if arr.dtype().is_decimal() {
+                        let vals_dec = dict.values().clone().execute::<DecimalArray>(ctx)?;
+                        return self.sum_decimal_dict(*sum, &codes_prim, &vals_dec, out_dt, ctx);
+                    }
+                    let vals_prim = dict.values().clone().execute::<PrimitiveArray>(ctx)?;
+                    return self.sum_dict(
+                        *sum,
+                        (&codes_prim, &vals_prim),
+                        out_dt,
+                        widen_to_f64,
+                        sums,
+                        ctx,
+                    );
+                }
+                if arr.dtype().is_decimal() {
+                    let dec = arr.execute::<DecimalArray>(ctx)?;
+                    return self.sum_decimal(*sum, &dec, out_dt, sums, ctx);
+                }
+                let prim = arr.execute::<PrimitiveArray>(ctx)?;
+                self.sum(*sum, &prim, out_dt, widen_to_f64, sums, ctx)
+            }
+            FastAggKind::Decimal(operation) => {
+                let dec = input_arr
+                    .ok_or_else(|| vortex_err!("missing decimal aggregate input"))?
+                    .execute::<DecimalArray>(ctx)?;
+                let valid = dec.validity()?.execute_mask(dec.len(), ctx)?;
+                let out_dec = out_dt
+                    .as_decimal_opt()
+                    .copied()
+                    .ok_or_else(|| vortex_err!("expected decimal output dtype, got {out_dt}"))?;
+                let states = match_each_decimal_value_type!(dec.values_type(), |T| {
+                    self.decimals(dec.buffer::<T>().as_slice(), &valid, *operation, out_dec)
+                });
+                if states.dtype() == out_dt {
+                    Ok(states)
+                } else {
+                    states.cast(out_dt.clone())
+                }
+            }
+            FastAggKind::Boolean(operation) => {
+                let arr = input_arr
+                    .ok_or_else(|| vortex_err!("missing boolean input"))?
+                    .execute::<BoolArray>(ctx)?;
+                let valid = BoolArrayExt::validity(&arr).execute_mask(arr.len(), ctx)?;
+                let mut states = vec![None; num_slots];
+                let min = matches!(operation, IntegerOp::Min);
+                for ((&slot, x), present) in row_slots
+                    .iter()
+                    .zip(arr.bit_buffer_view().iter())
+                    .zip(valid.iter())
+                {
+                    if present {
+                        let v = states[slot as usize].get_or_insert(min);
+                        *v = if min { *v && x } else { *v || x };
+                    }
+                }
+                Ok(output::booleans(
+                    &self.alloc,
+                    active_slots.iter().map(|&s| states[s]),
+                    Nullability::Nullable,
+                )
+                .into_array())
+            }
+            FastAggKind::Integer(operation) => {
+                let input =
+                    input_arr.ok_or_else(|| vortex_err!("missing integer aggregate input"))?;
+                let prim = integer_storage(&input, ctx)?;
+                let valid = prim.validity()?.execute_mask(prim.len(), ctx)?;
+                macro_rules! accumulate {
+                    ($input:ty, $wide:ty) => {{
+                        let values = prim.as_slice::<$input>();
+                        let states = match operation {
+                            IntegerOp::Min => self.primitives(values, &valid, <$wide>::min),
+                            IntegerOp::Max => self.primitives(values, &valid, <$wide>::max),
+                            IntegerOp::WrappingSum => {
+                                self.primitives(values, &valid, <$wide>::wrapping_add)
+                            }
+                        };
+                        if let DType::Extension(ext) = out_dt {
+                            wrap_storage(states.cast(ext.storage_dtype().clone())?, out_dt)
+                        } else {
+                            states.cast(out_dt.clone())
+                        }
+                    }};
+                }
+                match prim.ptype() {
+                    PType::I8 => accumulate!(i8, i64),
+                    PType::I16 => accumulate!(i16, i64),
+                    PType::I32 => accumulate!(i32, i64),
+                    PType::I64 => accumulate!(i64, i64),
+                    PType::U8 => accumulate!(u8, u64),
+                    PType::U16 => accumulate!(u16, u64),
+                    PType::U32 => accumulate!(u32, u64),
+                    PType::U64 => accumulate!(u64, u64),
+                    other => vortex_bail!("expected integer aggregate input, got {other}"),
+                }
+            }
+            FastAggKind::MinF64 { skip_nans } | FastAggKind::MaxF64 { skip_nans } => {
+                let is_min = matches!(kind, FastAggKind::MinF64 { .. });
+                let skip_nans = *skip_nans;
+                let prim = input_arr
+                    .ok_or_else(|| vortex_error::vortex_err!("MinMaxF64 requires input_arr"))?
+                    .execute::<PrimitiveArray>(ctx)?;
+                let vmask = prim.validity()?.execute_mask(prim.len(), ctx)?;
+                let all_valid = vmask.all_true();
+                let init = if is_min {
+                    f64::INFINITY
+                } else {
+                    f64::NEG_INFINITY
+                };
+                let mut ext = vec![init; num_slots];
+                let mut has_val = vec![false; num_slots];
+                macro_rules! accum_ext_f64 {
+                    ($T:ty) => {{
+                        let slice = prim.as_slice::<$T>();
+                        for (row, (&v, &slot)) in slice.iter().zip(row_slots.iter()).enumerate() {
+                            if all_valid || vmask.value(row) {
+                                let s = slot as usize;
+                                let x = f64::from(v);
+                                if x.is_nan() {
+                                    if !skip_nans {
+                                        ext[s] = f64::NAN;
+                                        has_val[s] = true;
+                                    }
+                                    continue;
+                                }
+                                if has_val[s] && ext[s].is_nan() {
+                                    continue;
+                                }
+                                if !has_val[s]
+                                    || (is_min && x.total_cmp(&ext[s]).is_lt())
+                                    || (!is_min && x.total_cmp(&ext[s]).is_gt())
+                                {
+                                    ext[s] = x;
+                                    has_val[s] = true;
+                                }
+                            }
+                        }
+                    }};
+                }
+                match prim.ptype() {
+                    PType::F32 => accum_ext_f64!(f32),
+                    PType::F64 => accum_ext_f64!(f64),
+                    other => vortex_bail!("Unexpected ptype {other} for MinMaxF64"),
+                }
+                let vals = active_slots.iter().map(|&s| has_val[s].then_some(ext[s]));
+                let arr = output::nullable(&self.alloc, vals).into_array();
+                if arr.dtype() == out_dt {
+                    Ok(arr)
+                } else {
+                    arr.cast(out_dt.clone())
+                }
+            }
+            FastAggKind::FloatExtremum { max, canonical } => {
+                let prim = input_arr
+                    .ok_or_else(|| vortex_err!("missing total-order input"))?
+                    .execute::<PrimitiveArray>(ctx)?;
+                let valid = prim.validity()?.execute_mask(prim.len(), ctx)?;
+                Ok(match prim.ptype() {
+                    PType::F32 => self.primitives(prim.as_slice::<f32>(), &valid, |a, b| {
+                        TotalOrderFloatPartial::choose_f32(a, b, *max, *canonical)
+                    }),
+                    PType::F64 => self.primitives(prim.as_slice::<f64>(), &valid, |a, b| {
+                        TotalOrderFloatPartial::choose_f64(a, b, *max, *canonical)
+                    }),
+                    other => vortex_bail!("expected float, got {other}"),
+                })
+            }
+        }
+    }
+}

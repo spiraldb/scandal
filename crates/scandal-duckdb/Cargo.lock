@@ -5182,6 +5182,7 @@ dependencies = [
  "rustc-hash",
  "scandal-core",
  "scandal-list",
+ "scandal-vortex-kernels",
  "smallvec",
  "url",
  "vortex-array",
@@ -5322,6 +5323,7 @@ dependencies = [
  "rstest",
  "scandal",
  "scandal-core",
+ "scandal-vortex-kernels",
  "smallvec",
  "static_assertions",
  "tracing",
@@ -5468,6 +5470,7 @@ dependencies = [
  "parquet",
  "scandal",
  "scandal-snappy",
+ "scandal-vortex-kernels",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
@@ -5516,6 +5519,23 @@ dependencies = [
  "vortex-file",
  "vortex-layout",
  "vortex-session",
+]
+
+[[package]]
+name = "scandal-vortex-kernels"
+version = "0.1.0"
+dependencies = [
+ "num-traits",
+ "rustc-hash",
+ "smallvec",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-functions",
+ "vortex-mask",
+ "vortex-session",
+ "vortex-temporal",
 ]
 
 [[package]]

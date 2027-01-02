@@ -12,8 +12,8 @@ use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_err};
 
-use crate::kernel::group_by::group_by_field_names;
 use crate::plan::AggRequest;
+use scandal_vortex_kernels::group_by::group_by_field_names;
 
 enum State {
     Column(usize),
@@ -125,8 +125,8 @@ impl StateLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernel::AccumulatorSet;
-    use crate::kernel::group_by::eval_group_by_chunk;
+    use scandal_vortex_kernels::AccumulatorSet;
+    use scandal_vortex_kernels::group_by::AtomicGroupByCardinalityPolicy;
     use vortex_array::ExecutionCtx;
     use vortex_array::aggregate_fn::combined::PairOptions;
     use vortex_array::aggregate_fn::fns::{mean::Mean, sum::Sum};
@@ -155,7 +155,8 @@ mod tests {
             for batch in [input.slice(0..0)?, input.clone()] {
                 let mut evaluate = |requests: &[AggRequest]| {
                     if !keys.is_empty() {
-                        return eval_group_by_chunk(&batch, &keys, requests, &mut ctx);
+                        return AtomicGroupByCardinalityPolicy::new()
+                            .group(&batch, &keys, requests, &mut ctx);
                     }
                     let mut acc = AccumulatorSet::try_new(requests)?;
                     acc.accumulate_batch(requests, &batch, &mut ctx)?;

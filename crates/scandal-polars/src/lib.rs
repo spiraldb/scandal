@@ -21,11 +21,11 @@ use arrow_schema::{DataType, Field, Schema};
 use scandal::fields::Path;
 use scandal::format::Formats;
 use scandal::kernel::arrow::ScanArrowExt;
-use scandal::kernel::wrapping_math::WrappingIntMath;
 use scandal::plan::{Emit, FieldOrdinal, RowSet};
 use scandal::scan::{Config, Memory, Query, Sources, Stats, Wanted};
 use scandal::values::Store;
 use scandal_store::{lookup::LocalCheck, now};
+use scandal_vortex_kernels::wrapping_math::WrappingIntMath;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -325,7 +325,10 @@ impl Table {
                         if ordered {
                             // One outstanding export per seat also bounds the reorder buffer.
                             let (consumed, ack) = oneshot::channel();
-                            if send.send((sequence, (frame, Some(consumed)))).await.is_err()
+                            if send
+                                .send((sequence, (frame, Some(consumed))))
+                                .await
+                                .is_err()
                                 || ack.await.is_err()
                             {
                                 break;

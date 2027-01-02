@@ -49,9 +49,9 @@ use datafusion::physical_plan::{
 use futures::stream::try_unfold;
 use scandal::condition::Advice;
 use scandal::kernel::RowSet;
-use scandal::kernel::group_by::PartialMerger;
 use scandal::plan::{Emit, FieldOrdinal};
 use scandal::scan::{Query, Scan, Stats, TopN, Wanted};
+use scandal_vortex_kernels::AccumulatorSet;
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers};
 use vortex_session::VortexSession;
@@ -678,7 +678,7 @@ impl ExecutionPlan for ScandalExec {
             && !agg.streams_partials()
         {
             let emit = self.bind_output()?;
-            let mut merge = PartialMerger::new(emit.aggregates(), AggregateEmit::accepts_parallel)
+            let mut merge = AccumulatorSet::new(emit.aggregates(), AggregateEmit::accepts_parallel)
                 .map_err(to_df)?;
             let agg = agg.clone();
             let mut ctx = session.create_execution_ctx();

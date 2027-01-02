@@ -20,6 +20,7 @@ vortex-session = { workspace = true }
 zstd = "0.14"
 
 [dev-dependencies]
+scandal-vortex-kernels = { path = "../scandal-vortex-kernels" }
 arrow-cast.workspace = true
 scandal = { path = "../scandal", features = ["audit", "counters"] }
 arrow-array = { workspace = true }

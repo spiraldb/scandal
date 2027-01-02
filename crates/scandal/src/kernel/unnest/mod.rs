@@ -21,15 +21,14 @@ use vortex_buffer::{BitBuffer, BufferAllocatorRef};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::condition::{Conditions, Snapshot, is_dynamic};
+use crate::fields::mask::UnnestMaskSplit;
 use crate::fields::{Fields, Input};
-use crate::fields::{
-    ScanMasks,
-    mask::{UnnestMaskSplit, rebind_bound_expr_to_dtype},
-};
 use crate::kernel::RowSet;
-use crate::plan::{FieldMaskExt, UnnestSpec};
+use crate::plan::UnnestSpec;
 use crate::scan::Batch;
 use filter::materialize_filter_preserving_encodings;
+use scandal_vortex_kernels::fields::FieldMaskExt;
+use scandal_vortex_kernels::fields::{FieldMasks, mask::rebind_bound_expr_to_dtype};
 use std::sync::Arc;
 use vortex_array::dtype::{FieldMask, FieldPath};
 use vortex_array::expr::BoundExpression;
@@ -94,7 +93,7 @@ impl Expansion {
         let post = spec
             .post_filter
             .as_ref()
-            .map(ScanMasks::referenced_field_masks);
+            .map(FieldMasks::referenced_field_masks);
         let post_input = post.as_ref().map(|m| m.project_dtype(row));
         let mut paths = post.unwrap_or_default();
         paths.extend(spec.paths().cloned().map(FieldMask::Exact));
@@ -106,7 +105,7 @@ impl Expansion {
         let mut siblings = Vec::with_capacity(spec.zip_paths.len());
         for path in &spec.zip_paths {
             let field = fields.named(path.parts())?;
-            let masks = ScanMasks::element_inputs(&spec, path, references);
+            let masks = UnnestSpec::element_inputs(&spec, path, references);
             siblings.push(Sibling {
                 column: fields.take_list(&field),
                 path: path.clone(),

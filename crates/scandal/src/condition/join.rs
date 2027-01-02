@@ -18,10 +18,10 @@ use vortex_mask::Mask;
 use vortex_session::registry::CachedId;
 
 use super::Advice;
-use crate::kernel::dict_filter::eval_codes_mask;
 use crate::plan::{
     Arity, BoundExpression, ChildName, ExecutionArgs, ScalarFnExprExt, ScalarFnId, ScalarFnVTable,
 };
+use scandal_vortex_kernels::dict_filter::eval_codes_mask;
 
 /// One publisher and any number of probes, confined to a single collection.
 #[derive(Debug, Clone, Default)]

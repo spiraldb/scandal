@@ -4,12 +4,12 @@ use std::sync::Arc;
 use arrow_schema::Schema;
 use scandal::condition::Advice;
 use scandal::fields::Path;
-use scandal::kernel::group_by::group_by_field_names;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, Emit, FieldOrdinal, FloatOrder, IntegerSum, NullableSum,
     RowSet, SumWidth, UnnestNullHandling, UnnestSpec,
 };
 use scandal::scan::{OrderKey, Query, TopN, Wanted};
+use scandal_vortex_kernels::group_by::group_by_field_names;
 use serde::Deserialize;
 use serde_json::Value;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;

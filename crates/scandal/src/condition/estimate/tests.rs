@@ -1,7 +1,7 @@
 use super::*;
 use crate::condition::{Conditions, InclusiveUpper, Zone, ZoneTable};
-use crate::expr::Utf8PrefixInOptions;
 use crate::session::new_scan_session;
+use scandal_vortex_kernels::expr::Utf8PrefixInOptions;
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::{
     Nullability::{NonNullable, Nullable},

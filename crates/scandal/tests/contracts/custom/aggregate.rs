@@ -1,10 +1,10 @@
 use super::*;
 use scandal::condition::InclusiveUpper;
-use scandal::kernel::group_by::{AtomicGroupByCardinalityPolicy, PartialMerger};
 use scandal::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnVTable,
     AggregateFnVTableExt,
 };
+use scandal_vortex_kernels::{AccumulatorSet, group_by::AtomicGroupByCardinalityPolicy};
 use vortex_array::{Columnar, scalar::PValue};
 
 type Args<'a> = AggregateArgs<'a, AggregateEmptyOptions>;
@@ -264,8 +264,8 @@ fn custom_state_is_the_same_for_exact_zones_groups_and_host_merge() -> VortexRes
         SumOfSquares.bind(AggregateEmptyOptions),
     )?];
     let partial = plan.scalar_partial(&reqs, &mut ctx).unwrap();
-    assert!(PartialMerger::new(&reqs, |_| false).is_err());
-    let mut merger = PartialMerger::new(&reqs, |_| true)?;
+    assert!(AccumulatorSet::new(&reqs, |_| false).is_err());
+    let mut merger = AccumulatorSet::new(&reqs, |_| true)?;
     merger.merge(&partial, &mut ctx)?;
     assert_eq!(merger.finish()?, [50i64.into()]);
     let batch = StructArray::from_fields(&[("a", input)])?.into_array();

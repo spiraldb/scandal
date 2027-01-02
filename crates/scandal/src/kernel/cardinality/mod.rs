@@ -3,14 +3,10 @@
 
 mod distinct;
 mod facts;
-mod group_by;
 mod ranges;
 
 pub use distinct::ScanEstimate;
 pub use facts::ColumnFacts;
-pub use group_by::AtomicGroupByCardinalityPolicy;
-#[cfg(test)]
-pub use group_by::{GroupByCardinalityConfig, GroupByCardinalityPolicy};
 pub(crate) use ranges::Selection;
 
 /// Live rows in the relation exposed to a query optimizer. Only an exact

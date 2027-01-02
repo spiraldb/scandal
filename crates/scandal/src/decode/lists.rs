@@ -13,7 +13,7 @@ use vortex_array::validity::Validity;
 use vortex_array::{Canonical, ExecutionCtx, IntoArray};
 use vortex_error::vortex_err;
 
-use crate::plan::FieldMaskExt;
+use scandal_vortex_kernels::fields::FieldMaskExt;
 
 /// What a take reads below a column, and the elements that it keeps of its lists.
 #[derive(Clone, Default)]
@@ -24,7 +24,7 @@ pub(crate) struct Wanted<'a> {
     pub(crate) limit: Option<u64>,
     pub validity_only: bool,
     pub prefer_encoded: bool,
-    pub histogram: Option<&'a crate::kernel::histogram::HistogramSlot>,
+    pub histogram: Option<&'a scandal_vortex_kernels::histogram::HistogramSlot>,
     pub membership: Option<&'a Membership>,
 }
 impl From<Vec<FieldMask>> for Wanted<'_> {

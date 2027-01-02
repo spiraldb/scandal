@@ -2,8 +2,8 @@
 use std::ptr::{self, null_mut};
 
 use scandal::kernel::RowSet;
-use scandal::kernel::group_by::{PartialMerger, group_by_field_names};
 use scandal::scan::Batch;
+use scandal_vortex_kernels::{AccumulatorSet, group_by::group_by_field_names};
 use vortex_array::arrays::{ConstantArray, StructArray};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
@@ -14,7 +14,7 @@ use crate::ffi::*;
 
 pub struct scandal_merger {
     session: VortexSession,
-    merger: PartialMerger,
+    merger: AccumulatorSet,
 }
 
 impl scandal_batch {
@@ -111,7 +111,7 @@ pub unsafe extern "C" fn scandal_merger_new(
             let measures = bound.emit.aggregates();
             let flags = slice(query.emit.measures, query.emit.measures_len);
             // Equal measures can have different permissions. Match the slot by identity.
-            let merger = PartialMerger::new(measures, |measure| {
+            let merger = AccumulatorSet::new(measures, |measure| {
                 measures
                     .iter()
                     .zip(flags)

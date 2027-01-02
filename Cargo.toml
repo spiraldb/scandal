@@ -18,6 +18,7 @@ members = [
     "crates/scandal-toy",
     "crates/scandal-core",
     "crates/scandal-list",
+    "crates/scandal-vortex-kernels",
     "crates/scandal-arrow",
     "crates/scandal-duckdb-format",
     "crates/scandal-datafusion",

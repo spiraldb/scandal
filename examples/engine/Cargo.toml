@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+scandal-vortex-kernels = { path = "../../crates/scandal-vortex-kernels" }
 allocator-api2 = "0.2.21"
 arrow-array.workspace = true
 arrow-schema.workspace = true

@@ -15,13 +15,7 @@ use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_functions::dynamic_expression::DynamicExpressionOptions;
 
-pub(crate) fn is_dynamic(expr: &BoundExpression) -> bool {
-    expr.is::<DynamicComparison>()
-        || expr.is::<DynamicExpression>()
-        || matches!(expr.as_opt::<ListTransform>(), Some(ListTransformOptions::Bound(lambda)) if is_dynamic(lambda.body()))
-        || expr.children().iter().any(is_dynamic)
-}
-
+use scandal_vortex_kernels::expr::is_dynamic;
 // Vortex caches a source's current expression in the options of each use.
 // Give a reader its own caches so a stored body cannot retain an obsolete
 // dependency and form an ownership cycle.
@@ -46,7 +40,7 @@ pub(super) fn for_reader(expr: BoundExpression) -> VortexResult<BoundExpression>
 }
 
 fn list_transform(lambda: &BoundLambda, body: &BoundExpression) -> VortexResult<ScalarFnRef> {
-    let function = crate::fields::mask::unbind_lambda(lambda, body)?;
+    let function = scandal_vortex_kernels::fields::mask::unbind_lambda(lambda, body)?;
     Ok(ListTransform.bind(ListTransformOptions::Lambda(function)))
 }
 
@@ -163,7 +157,7 @@ impl Snapshot {
             let predicate = frozen?;
             let result = predicate
                 .transform_down(|sub| {
-                    if let Some((name, parent)) = crate::plan::field_step(&sub)
+                    if let Some((name, parent)) = scandal_vortex_kernels::fields::field_step(&sub)
                         && parent.is_root()
                         && let Ok(i) = name.as_ref().parse::<usize>()
                         && let Some(arg) = children.get(i)

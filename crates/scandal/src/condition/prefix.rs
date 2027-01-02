@@ -1,7 +1,7 @@
 //! String bounds are bytewise. A suffix wildcard accepts the entire prefix interval.
 use super::domain::{Domain, NULL, VALUE};
 use super::truth::Truth;
-use crate::expr::Utf8PrefixInOptions;
+use scandal_vortex_kernels::expr::Utf8PrefixInOptions;
 use vortex_array::scalar::Scalar;
 
 impl Domain {

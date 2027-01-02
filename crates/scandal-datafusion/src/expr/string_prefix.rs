@@ -15,8 +15,8 @@ use datafusion::physical_expr::expressions::{
     Literal as PhysicalLiteral, TryCastExpr,
 };
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
-use scandal::expr::{Utf8PrefixIn, Utf8PrefixInOptions, next_utf8_prefix};
 use scandal::plan::FieldOrdinal;
+use scandal_vortex_kernels::expr::{Utf8PrefixIn, Utf8PrefixInOptions, next_utf8_prefix};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator, FloatOrder};

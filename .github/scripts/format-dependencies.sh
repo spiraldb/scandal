@@ -12,13 +12,18 @@ check_tree() {
     forbidden='^(scandal-.*|parquet|lance|lance-table|lance-file|vortex-file|iceberg|duckdb|deltalake|deltalake-core|delta_kernel|polars-io|polars-parquet)$'
     # DataFusion itself uses IPC for interchange and spilling.
     if [[ "$root" != scandal-datafusion ]]; then forbidden+='|^arrow-ipc$'; fi
-    if awk 'NR>1 && $1 !~ /^scandal-(core|list|store)$/ { print $1 }' \
+    if awk 'NR>1 && $1 !~ /^scandal-(core|list|store|vortex-kernels)$/ { print $1 }' \
         <<<"$graph" | sort -u | grep -E "$forbidden"; then
         echo "Unexpected format dependency of $root" >&2
         exit 1
     fi
 }
 
+kernels=$("${cargo_cmd[@]}" tree --locked -p scandal-vortex-kernels --edges normal,build,dev --prefix none)
+if awk 'NR>1 {print $1}' <<<"$kernels" | sort -u | grep -E '^scandal(-|$)'; then
+    echo "Vortex kernels must remain independent of ScanDAL" >&2
+    exit 1
+fi
 check_tree scandal
 check_tree scandal-core
 check_tree scandal-store

@@ -24,13 +24,11 @@ pub mod counters;
 pub mod plan;
 mod query;
 mod reads;
-mod recipes;
 pub mod scan;
 pub mod seam;
 #[cfg(test)]
 mod tests;
 
-pub mod expr;
 pub mod kernel;
 pub mod session;
 pub use plan::{ArrayExprExt, DynamicExprUpdates, FieldOrdinal};

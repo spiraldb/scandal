@@ -1,5 +1,5 @@
 use super::*;
-use crate::kernel::project::Evaluated;
+use scandal_vortex_kernels::project::Evaluated;
 use smallvec::SmallVec;
 use vortex_array::arrays::Filter;
 use vortex_array::{ArrayEq, EqMode};
@@ -67,7 +67,7 @@ pub(crate) fn retain<W>(
 pub(crate) fn retain_page<W>(
     mut estimate: Charge,
     array: &ArrayRef,
-    histogram: Option<&crate::kernel::histogram::Counts>,
+    histogram: Option<&scandal_vortex_kernels::histogram::Counts>,
     inputs: &[Backing],
     reads: &[scope::Arg<W>],
     short: impl FnOnce(usize) -> Option<Charge>,

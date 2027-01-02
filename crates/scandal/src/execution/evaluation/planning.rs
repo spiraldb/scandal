@@ -68,7 +68,7 @@ pub(super) fn select<'a>(
     mut keep: impl FnMut(
         &[scheduler::Backing],
         Option<&'a Decoded>,
-        Option<&crate::kernel::histogram::Counts>,
+        Option<&scandal_vortex_kernels::histogram::Counts>,
     ),
 ) -> VortexResult<ArrayRef> {
     let mut parts = vec![];

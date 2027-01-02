@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::decode::{Arrived, scope::Scope};
 use crate::kernel::RowSet;
-use crate::kernel::histogram::{self, HistogramSlot};
+use scandal_vortex_kernels::histogram::{self, HistogramSlot};
 use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
 use vortex_array::arrays::{ConstantArray, DictArray, PrimitiveArray, ScalarFn};
 use vortex_array::arrays::{RunEnd, runend::RunEndArraySlotsExt};
@@ -438,10 +438,14 @@ mod tests {
         let dictionary = Dictionary::new(Arc::new(PrimitiveArray::from_iter([7i64]).into_array()));
         let codes = PrimitiveArray::from_iter([0u32, 1]).into_array();
         let slot = HistogramSlot::default();
-        crate::kernel::register_code_histogram(&session, codes.encoding_id(), |_, counts, _| {
-            counts[0] = 2;
-            Ok(false)
-        });
+        scandal_vortex_kernels::histogram::register_code_histogram(
+            &session,
+            codes.encoding_id(),
+            |_, counts, _| {
+                counts[0] = 2;
+                Ok(false)
+            },
+        );
         let mut ctx = ExecutionCtx::new(session);
         let error = dictionary
             .bind_for_page(codes, Some(&slot), false, &mut ctx)

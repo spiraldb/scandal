@@ -1,19 +1,17 @@
 //! ScanDAL scalar functions for Vortex sessions.
 
-use crate::expr::Utf8PrefixIn;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::dtype::session::DTypeSession;
 use vortex_array::memory::{MemorySession, MemorySessionExt};
-use vortex_array::optimizer::kernels::{ArrayKernelsExt, KernelSession};
+use vortex_array::optimizer::kernels::KernelSession;
 use vortex_array::scalar_fn::session::ScalarFnSession;
-use vortex_array::session::{ArraySession, SessionRegisterExt};
+use vortex_array::session::ArraySession;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_expr::stats::StatsSession;
 use vortex_session::{SessionExt, VortexSession};
 
 mod buffer_pool;
 mod frame;
-mod upstream;
 pub use buffer_pool::BufferPool;
 pub use frame::read_frame;
 
@@ -30,16 +28,10 @@ pub fn register_scan_plugins(session: &VortexSession) {
     vortex_functions::initialize(session);
     vortex_temporal::initialize(session);
     vortex_uuid::initialize(session);
-    session.register_scalar_fn(crate::kernel::decimal::DecimalMath);
-    session.register_scalar_fn(crate::kernel::list_reduce::ListReduce);
-    session.register_scalar_fn(crate::kernel::minute::Minute);
-    let aggregates = session.get::<AggregateFnSession>();
-    aggregates.register(crate::plan::IntegerSum);
-    upstream::register(&aggregates);
-    aggregates.register(crate::plan::NullableSum);
-    aggregates.register(crate::plan::TotalOrderFloatExtremum);
-    aggregates.register(crate::plan::CanonicalFloatExtremum);
-    session.kernels().register_scalar_fn(Utf8PrefixIn);
+    scandal_vortex_kernels::initialize(session);
+    session.register(scandal_vortex_kernels::Predicate(
+        crate::kernel::selection::test,
+    ));
 }
 
 /// Builds a fresh sans-IO core [`VortexSession`] with all standard ScanDAL registries

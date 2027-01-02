@@ -1,8 +1,8 @@
 //! Compare aggregate partials in delivery order with the physical row sequence.
 use super::*;
-use scandal::kernel::decimal::{DecimalMath, Output};
-use scandal::kernel::group_by::PartialMerger;
 use scandal::plan::NullableSum;
+use scandal_vortex_kernels::AccumulatorSet;
+use scandal_vortex_kernels::decimal::{DecimalMath, Output};
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::aggregate_fn::{EmptyOptions, NumericalAggregateOpts, fns::first::First};
 use vortex_array::aggregate_fn::{combined::PairOptions, fns::mean::Mean};
@@ -203,7 +203,8 @@ fn decimal(rng: &mut Random) {
         (NumericOperator::Add, lhs + i256::from_i128(2))
     };
     let expr =
-        scandal::kernel::decimal::arithmetic(op, dt, small, wide, [col("a"), col("b")]).unwrap();
+        scandal_vortex_kernels::decimal::arithmetic(op, dt, small, wide, [col("a"), col("b")])
+            .unwrap();
     let emit = Emit::Project(
         vortex_expr::pack([("v", expr)], Nullability::NonNullable)
             .bind(p.dtype())
@@ -359,7 +360,7 @@ fn ordered_sum_and_mean_share_a_prefix_across_files() -> vortex_error::VortexRes
     );
     let plan = Arc::new(Plan::concat(files[0].dtype().clone(), files)?);
     let requests = vec![sum, mean];
-    let mut merger = PartialMerger::new(&requests, |_| true)?;
+    let mut merger = AccumulatorSet::new(&requests, |_| true)?;
     let query = Query {
         rows: None,
         filter: None,

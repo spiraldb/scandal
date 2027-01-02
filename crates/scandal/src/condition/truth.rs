@@ -2,7 +2,7 @@
 use std::cmp::Ordering;
 
 use super::keys::Keys;
-use crate::expr::Utf8PrefixIn;
+use scandal_vortex_kernels::expr::Utf8PrefixIn;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::{
@@ -256,7 +256,7 @@ pub(super) trait Reader {
         if null && expr.as_scalar().is_some_and(|f| f.signature().is_strict()) {
             Some(true)
         } else {
-            crate::expr::is_infallible_node(expr).then_some(false)
+            scandal_vortex_kernels::expr::is_infallible_node(expr).then_some(false)
         }
     }
 

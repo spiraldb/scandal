@@ -5,10 +5,11 @@ mod intervals;
 pub mod join;
 pub mod membership;
 mod predicate;
+pub(crate) use dynamic::Snapshot;
 pub use dynamic::snapshot_dynamic_expr;
-pub(crate) use dynamic::{Snapshot, is_dynamic};
 pub use membership::MembershipClause;
 pub use predicate::Predicate;
+pub(crate) use scandal_vortex_kernels::expr::{is_dynamic, may_fail};
 mod estimate;
 mod keys;
 mod prefix;
@@ -27,18 +28,18 @@ use truth::Truth;
 use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
-use vortex_temporal::datetime::{Date, TimeUnit};
 use vortex_array::scalar_fn::builtin::operators::FloatOrder;
+use vortex_temporal::datetime::{Date, TimeUnit};
 
 #[cfg(test)]
 use crate::FieldOrdinal;
 use crate::condition::membership::prepare_membership;
-use crate::fields::ScanMasks;
 use crate::kernel::RowSet;
-use crate::kernel::dict_filter::eval_codes_mask;
 use crate::plan::BoundFieldExt;
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
+use scandal_vortex_kernels::dict_filter::eval_codes_mask;
+use scandal_vortex_kernels::fields::FieldMasks;
 use smallvec::SmallVec;
 use std::sync::atomic::{
     AtomicU64,
@@ -94,7 +95,7 @@ impl Advice {
     /// A partial can be rechecked only by its group keys. A measure or
     /// a component of a computed key can vary within a surviving group.
     pub(crate) fn on_keys(&self, keys: &[BoundExpression]) -> bool {
-        let masks = ScanMasks::referenced_field_masks(&self.expr);
+        let masks = FieldMasks::referenced_field_masks(&self.expr);
         !masks.is_empty()
             && masks.iter().all(|mask| {
                 let (FieldMask::Exact(path) | FieldMask::Prefix(path)) = mask else {
@@ -400,7 +401,7 @@ impl Condition {
         } else {
             Reading::Fixed
         };
-        let fields = schema.read(ScanMasks::referenced_field_masks(&expr))?;
+        let fields = schema.read(FieldMasks::referenced_field_masks(&expr))?;
         let input = schema.input(&fields, &expr)?;
         let fallible = !is_advice && (reading == Reading::Strip || may_fail(&expr));
         let initial = match reading {
@@ -778,9 +779,9 @@ impl Condition {
     pub(crate) fn filter_bins(
         &self,
         dictionary: &Dictionary,
-        counts: &crate::kernel::histogram::Counts,
+        counts: &scandal_vortex_kernels::histogram::Counts,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<crate::kernel::histogram::BinFilter>> {
+    ) -> VortexResult<Option<scandal_vortex_kernels::histogram::BinFilter>> {
         let [field] = self.fields.as_slice() else {
             return Ok(None);
         };
@@ -812,7 +813,7 @@ impl Condition {
             .filter_map(|(i, &n)| entries.value(i).then_some(n))
             .sum::<u64>()
             + if null { nulls } else { 0 };
-        Ok(Some(crate::kernel::histogram::BinFilter {
+        Ok(Some(scandal_vortex_kernels::histogram::BinFilter {
             entries,
             null,
             rows,
@@ -938,11 +939,11 @@ impl Proofs {
             return Ok(Mask::new_true(rows.len()));
         }
         if let Some(mask) =
-            crate::kernel::dict_filter::compare_columns(rows, &self.expr, ctx.allocator())
+            scandal_vortex_kernels::dict_filter::compare_columns(rows, &self.expr, ctx.allocator())
         {
             return Ok(mask);
         }
-        crate::recipes::apply(rows, &self.expr, ctx)?
+        scandal_vortex_kernels::recipes::apply(rows, &self.expr, ctx)?
             .execute::<BoolArray>(ctx)?
             .to_mask_fill_null_false(ctx)
     }
@@ -976,14 +977,6 @@ fn safe_advice(expr: &BoundExpression) -> bool {
         expr.children().iter().all(safe_advice)
     } else {
         !may_fail(expr)
-    }
-}
-
-pub(crate) fn may_fail(expr: &BoundExpression) -> bool {
-    match expr.as_opt::<Boolean>() {
-        Some(BooleanOperator::And | BooleanOperator::Or) => expr.children().iter().any(may_fail),
-        _ if expr.is::<DynamicExpression>() => true,
-        _ => !crate::expr::is_infallible_expr(expr),
     }
 }
 

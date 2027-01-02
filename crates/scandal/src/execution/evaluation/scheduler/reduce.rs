@@ -1,6 +1,6 @@
 //! Handoff, host batches and retirement of the last page user.
 use super::*;
-use crate::kernel::project::Evaluated;
+use scandal_vortex_kernels::project::Evaluated;
 use vortex_array::arrays::{Dict, dict::DictArraySlotsExt};
 use vortex_array::{ArrayEq, EqMode, ExecutionCtx};
 
@@ -97,7 +97,9 @@ impl File {
         let mut histogram = None;
         let batch = input.build(rows.len() as usize, |col| {
             let keep =
-                |held: &[Backing], page, counts: Option<&crate::kernel::histogram::Counts>| {
+                |held: &[Backing],
+                 page,
+                 counts: Option<&scandal_vortex_kernels::histogram::Counts>| {
                     histogram = counts.cloned();
                     if !matches!(out, Output::Aggregate { keys, .. } if keys.is_empty()) {
                         inputs.extend_from_slice(held);
@@ -193,7 +195,7 @@ impl File {
                     histogram = None;
                 }
                 let array = if let Some(counts) = histogram
-                    && let Some(partial) = crate::kernel::group_by::count_partial(
+                    && let Some(partial) = scandal_vortex_kernels::group_by::count_partial(
                         &batch,
                         &keys[0],
                         requests,
@@ -257,15 +259,20 @@ impl File {
                 let expr = program.membership.as_ref().map_or(expr, |m| &m.residual);
                 let mut batch = self.positioned(&rows, batch)?;
                 let array = if program.projects_positions
-                    || program.query.live() && crate::kernel::project::expr_contains_row_idx(expr)
+                    || program.query.live() && crate::kernel::positions::expr_contains_row_idx(expr)
                 {
-                    crate::kernel::project::execute_with(
+                    scandal_vortex_kernels::project::execute_with(
                         batch.apply(expr, ctx.allocator())?,
                         &mut ctx,
                         &mut values,
                     )
                 } else {
-                    crate::recipes::apply_with(&batch.array, expr, &mut ctx, &mut values)
+                    scandal_vortex_kernels::recipes::apply_with(
+                        &batch.array,
+                        expr,
+                        &mut ctx,
+                        &mut values,
+                    )
                 };
                 let array = match array {
                     Ok(array) => array,

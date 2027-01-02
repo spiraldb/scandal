@@ -6370,6 +6370,7 @@ dependencies = [
  "rustc-hash",
  "scandal-core",
  "scandal-list",
+ "scandal-vortex-kernels",
  "smallvec",
  "url",
  "vortex-array",
@@ -6377,14 +6378,12 @@ dependencies = [
  "vortex-buffer",
  "vortex-error",
  "vortex-expr",
- "vortex-fastlanes",
  "vortex-functions",
  "vortex-mask",
  "vortex-row",
  "vortex-scan",
  "vortex-sequence",
  "vortex-session",
- "vortex-sparse",
  "vortex-temporal",
  "vortex-uuid",
 ]
@@ -6423,6 +6422,7 @@ dependencies = [
  "bytes",
  "prost",
  "scandal",
+ "scandal-vortex-kernels",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
@@ -6518,6 +6518,7 @@ dependencies = [
  "scandal-iceberg",
  "scandal-store",
  "scandal-tablet",
+ "scandal-vortex-kernels",
  "serde_json",
  "tempfile",
  "tokio",
@@ -6579,6 +6580,7 @@ dependencies = [
  "parquet",
  "rustc-hash",
  "scandal",
+ "scandal-vortex-kernels",
  "smallvec",
  "tempfile",
  "vortex-array",
@@ -6752,6 +6754,7 @@ dependencies = [
  "parquet",
  "scandal",
  "scandal-snappy",
+ "scandal-vortex-kernels",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
@@ -6783,6 +6786,7 @@ dependencies = [
  "regex-syntax",
  "scandal",
  "scandal-store",
+ "scandal-vortex-kernels",
  "serde",
  "serde_json",
  "thiserror",
@@ -6908,6 +6912,26 @@ dependencies = [
  "vortex-pco",
  "vortex-session",
  "vortex-zstd",
+]
+
+[[package]]
+name = "scandal-vortex-kernels"
+version = "0.1.0"
+dependencies = [
+ "num-traits",
+ "rustc-hash",
+ "smallvec",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-fastlanes",
+ "vortex-functions",
+ "vortex-mask",
+ "vortex-sequence",
+ "vortex-session",
+ "vortex-sparse",
+ "vortex-temporal",
 ]
 
 [[package]]
@@ -7786,6 +7810,7 @@ dependencies = [
  "parquet",
  "scandal",
  "scandal-parquet",
+ "scandal-vortex-kernels",
  "tempfile",
  "tokio",
  "vortex-array",

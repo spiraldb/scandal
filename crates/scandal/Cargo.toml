@@ -14,6 +14,7 @@ counters = ["scandal-core/counts"]
 loom = ["dep:loom"]
 
 [dependencies]
+scandal-vortex-kernels = { path = "../scandal-vortex-kernels" }
 allocator-api2 = "0.2.21"
 arrow-array = { workspace = true, optional = true }
 arrow-schema = { workspace = true, optional = true }
@@ -47,9 +48,7 @@ vortex-session = { workspace = true }
 loom = { workspace = true, optional = true }
 
 [dev-dependencies]
-vortex-fastlanes.workspace = true
 vortex-scan.workspace = true
-vortex-sparse.workspace = true
 bolero = "0.13"
 scandal-core = { path = "../scandal-core", features = ["counts", "row-set-work"] }
 

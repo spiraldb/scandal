@@ -372,8 +372,8 @@ impl<F: Fn(Option<i32>, &str, Option<i32>) -> VortexResult<Option<i32>>> Binding
         let targets = &parent.children;
         let to = &parent.dtype;
         let masked = masked || to.is_nullable();
-        super::fields::check_names(to)?;
-        super::fields::check_names(from)?;
+        scandal_vortex_kernels::fields::check_names(to)?;
+        scandal_vortex_kernels::fields::check_names(from)?;
         let names = self.names;
         vortex_ensure!(
             !from.is_nullable() || to.is_nullable(),

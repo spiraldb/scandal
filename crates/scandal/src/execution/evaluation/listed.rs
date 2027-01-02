@@ -2,10 +2,10 @@
 use super::scheduler::tests::{Ask, ints, table};
 use super::*;
 use crate::condition::Advice;
-use crate::kernel::list_reduce::{ListReduce, Reduction};
 use crate::plan::{Children, Plan};
 use crate::plan::{Emit, UnnestSpec};
 use crate::scan::Wanted;
+use scandal_vortex_kernels::list_reduce::{ListReduce, Reduction};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use vortex_array::dtype::FieldPath;
 use vortex_array::dtype::{DType, Nullability::NonNullable, PType, StructFields};

@@ -4,7 +4,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
 use parquet::util::bit_util::BitPacking;
-use scandal::kernel::register_code_histogram;
+use scandal_vortex_kernels::histogram::register_code_histogram;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::slice::{Slice, SliceReduce, SliceReduceAdaptor};
 use vortex_array::buffer::BufferHandle;

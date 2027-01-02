@@ -5,10 +5,10 @@ pub(crate) use states::StateLayout;
 
 use std::sync::Arc;
 
-use crate::fields::ScanMasks;
 use crate::kernel::RowSet;
 use crate::kernel::unnest::Expansion;
 use crate::plan::{AggRequest, Emit, UnnestSpec};
+use scandal_vortex_kernels::fields::FieldMasks;
 use vortex_array::scalar_fn::builtin::compare::Compare;
 
 use vortex_array::dtype::{DType, FieldMask, Nullability, StructFields};
@@ -290,7 +290,7 @@ impl BoundQuery {
                         "invalid UNNEST output path {path}"
                     );
                 }
-                let (masks, paths) = ScanMasks::split_unnest_masks(&spec);
+                let (masks, paths) = crate::plan::UnnestSpec::split_unnest_masks(&spec);
                 let dependencies = fields.read(
                     paths
                         .iter()
@@ -327,7 +327,7 @@ impl BoundQuery {
                 }
                 let mut masks = keys
                     .iter()
-                    .flat_map(ScanMasks::referenced_field_masks)
+                    .flat_map(FieldMasks::referenced_field_masks)
                     .collect::<Vec<_>>();
                 let zones = keys.is_empty() && requests.iter().any(crate::aggregate::uses_stats);
                 let root_expr = BoundExpression::new_root(root.clone());

@@ -10,6 +10,7 @@ default = ["gather"]
 gather = ["scandal/gather"]
 
 [dependencies]
+scandal-vortex-kernels = { path = "../scandal-vortex-kernels" }
 bytes.workspace = true
 prost.workspace = true
 vortex-expr.workspace = true

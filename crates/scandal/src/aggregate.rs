@@ -1,10 +1,11 @@
 use crate::condition::{Zone, ZoneTable};
 use crate::fields::Field;
-use crate::kernel::AccumulatorSet;
-use crate::kernel::group_by::group_by_field_names;
-use crate::plan::{AggRequest, Plan, Reduction, SumKind};
+use crate::plan::{AggRequest, Plan};
 use crate::query::{BoundQuery, Output, StateLayout};
 use crate::scan::{Query, Wanted};
+use scandal_vortex_kernels::AccumulatorSet;
+use scandal_vortex_kernels::group_by::group_by_field_names;
+use scandal_vortex_kernels::{Reduction, SumKind};
 use std::ops::Range;
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx};

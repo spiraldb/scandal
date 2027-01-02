@@ -11,27 +11,16 @@ use std::sync::{Arc, OnceLock};
 pub use crate::kernel::{NullsOrder, SortDirection};
 use crate::operator::scan::ColumnFacts;
 
-mod aggregate;
-mod average;
 mod emit;
-mod fields;
-mod float_extremum;
-mod integer_sum;
-mod nullable_sum;
 mod project;
 mod schema_evolution;
 mod unnest;
 pub use crate::kernel::RowSet;
-pub(crate) use crate::kernel::float_extremum::TotalOrderFloatPartial;
-pub use aggregate::AggRequest;
-pub(crate) use aggregate::{NanPolicy, Reduction, SumKind};
 pub use emit::Emit;
-pub(crate) use fields::FieldMaskExt;
-pub(crate) use fields::field_step;
-pub use fields::{BoundFieldExt, FieldOrdinal};
-pub use float_extremum::{CanonicalFloatExtremum, TotalOrderFloatExtremum, TotalOrderFloatOpts};
-pub use integer_sum::{IntegerSum, SumWidth};
-pub use nullable_sum::NullableSum;
+pub use scandal_vortex_kernels::{
+    AggRequest, BoundFieldExt, CanonicalFloatExtremum, FieldOrdinal, IntegerSum, NullableSum,
+    SumWidth, TotalOrderFloatExtremum, TotalOrderFloatOpts,
+};
 pub use schema_evolution::{FieldMapping, SchemaEvolution, TargetField};
 use smallvec::SmallVec;
 pub use unnest::{UnnestNullHandling, UnnestSpec};

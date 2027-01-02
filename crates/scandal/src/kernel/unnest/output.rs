@@ -1,5 +1,5 @@
 //! Assemble the virtual row and run post-filter and projection in that order.
-use crate::kernel::output;
+use scandal_vortex_kernels::output;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{BoolArray, ConstantArray, RunEnd, StructArray};
@@ -14,12 +14,11 @@ use vortex_mask::Mask;
 
 use super::Expansion;
 use super::filter::{filter_virtual_row_preserving_run_end, materialize_gather_take};
-use crate::fields::{apply_bound_rebound, rebind_bound_expr};
-use crate::kernel::project::{
-    apply_bound_with_row_idx, execute_projected_array, expr_contains_row_idx,
-};
+use crate::kernel::positions::{apply_bound_with_row_idx, expr_contains_row_idx};
 use crate::scan::Batch;
 use scandal_list::{Kind, Resolved};
+use scandal_vortex_kernels::fields::{apply_bound_rebound, mask::rebind_bound_expr};
+use scandal_vortex_kernels::project::execute_projected_array;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::expr::BoundExpression;
 

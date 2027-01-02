@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use scandal::kernel::group_by::PartialMerger;
 use scandal::plan::{AggRequest, Emit};
 use scandal::scan::{Query, Scan, Wanted};
 use scandal::session::new_scan_session;
+use scandal_vortex_kernels::AccumulatorSet;
 use tutorial_engine::{local_config, open_orders, run_serial};
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
@@ -75,7 +75,7 @@ fn main() -> VortexResult<()> {
     let partial = scalar_q
         .metadata_partial(&plan, &mut ctx)
         .ok_or_else(|| vortex_err!("missing Parquet row count"))?;
-    let mut merger = PartialMerger::new(scalar_q.emit.aggregates(), |_| true)?;
+    let mut merger = AccumulatorSet::new(scalar_q.emit.aggregates(), |_| true)?;
     merger.merge(&partial, &mut ctx)?;
     let values = merger.finish()?;
     assert_eq!(values[0].as_primitive().as_::<u64>(), Some(40_000));

@@ -14,8 +14,8 @@ use vortex_mask::Mask;
 
 use super::filter::materialize_gather_take;
 use super::{Expansion, ListInput};
-use crate::kernel::project::execute_projected_array;
 use crate::scan::Batch;
+use scandal_vortex_kernels::project::execute_projected_array;
 
 impl Expansion {
     pub(super) fn zip(

@@ -120,7 +120,7 @@ impl Membership {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let input = &q.input;
-        crate::recipes::apply(
+        scandal_vortex_kernels::recipes::apply(
             &input.build(array.len(), |_| Ok(array.clone()))?,
             &self.whole,
             ctx,

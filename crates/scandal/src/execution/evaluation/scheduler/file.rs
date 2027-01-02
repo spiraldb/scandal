@@ -159,7 +159,7 @@ pub(crate) struct Strip {
     missing: AtomicUsize,
     left: AtomicUsize,
     projection: OnceLock<Projection>,
-    bins: OnceLock<(ConditionId, crate::kernel::histogram::BinFilter)>,
+    bins: OnceLock<(ConditionId, scandal_vortex_kernels::histogram::BinFilter)>,
     reading: Mutex<Vec<Option<Arc<Frozen>>>>,
     ahead: Mutex<Option<bool>>,
     mark: Mark,

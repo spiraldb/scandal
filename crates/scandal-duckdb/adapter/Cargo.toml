@@ -30,6 +30,7 @@ path = "src/lib.rs"
 crate-type = ["rlib"]
 
 [dependencies]
+scandal-vortex-kernels = { path = "../../scandal-vortex-kernels" }
 allocator-api2 = "0.2.21"
 smallvec = "1.15.2"
 bitvec = "1.0.1"

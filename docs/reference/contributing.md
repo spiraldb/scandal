@@ -47,6 +47,7 @@ cargo nextest run --config-file .config/nextest.toml --profile ci --cargo-profil
 | --- | --- | --- |
 | `scandal-core` | Library | Row sets, work queues, memory budget, speed estimator |
 | `scandal-list` | Library | Row selection and list-element resolution |
+| `scandal-vortex-kernels` | Library | Vortex functions, encoded array kernels and partial aggregation |
 | `scandal-snappy` | Library | Snappy block decoder |
 | `scandal` | Library | Sans-IO scan core |
 | `scandal-store` | Host I/O | Async object-store and local range reads |

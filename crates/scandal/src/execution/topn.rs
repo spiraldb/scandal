@@ -223,7 +223,7 @@ impl GroupOrder {
         if kept.is_empty() {
             return Ok(kept);
         }
-        crate::kernel::group_by::compact(kept, self.group_keys, ctx)
+        scandal_vortex_kernels::group_by::compact(kept, self.group_keys, ctx)
     }
 
     fn select(&self, partials: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
@@ -636,7 +636,7 @@ impl Best {
             return Ok(RowSet::empty());
         }
         let mut keys = order.request.keys.iter();
-        let first = crate::recipes::apply(batch, &keys.next().unwrap().expr, ctx)?;
+        let first = scandal_vortex_kernels::recipes::apply(batch, &keys.next().unwrap().expr, ctx)?;
         let at = leading(order, &first, self.rows.get(k - 1), ctx)?;
         if at.is_empty() {
             return Ok(RowSet::empty());
@@ -650,7 +650,7 @@ impl Best {
         ];
         for key in keys {
             columns.push(
-                crate::recipes::apply(batch, &key.expr, ctx)?
+                scandal_vortex_kernels::recipes::apply(batch, &key.expr, ctx)?
                     .take(take.clone())?
                     .execute::<Canonical>(ctx)?
                     .into_array(),

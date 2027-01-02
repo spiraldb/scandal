@@ -1,6 +1,7 @@
 //! A file-local slice of an immutable key set. A layer covers one
 //! table. Only use a cut for rows completely inside its interval.
-use crate::kernel::{RowSet, SortDirection, ZoneGallop};
+use crate::kernel::{RowSet, SortDirection};
+use scandal_vortex_kernels::gallop::Gallop;
 use std::ops::Range;
 use std::sync::Arc;
 use vortex_array::ExecutionCtx;
@@ -205,7 +206,7 @@ impl Search {
         while i < ends.len() {
             if skip_gaps && pending.is_none() {
                 let mut failure = None;
-                let next = ZoneGallop::partition_point_from(i, ends.len(), |j| {
+                let next = Gallop::partition_point_from(i, ends.len(), |j| {
                     if lower == window.end {
                         return true;
                     }

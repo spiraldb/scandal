@@ -1,0 +1,28 @@
+[package]
+name = "scandal-vortex-kernels"
+description = "Array kernels and partial aggregation for Vortex"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+num-traits = "0.2"
+rustc-hash.workspace = true
+smallvec.workspace = true
+vortex-array.workspace = true
+vortex-buffer.workspace = true
+vortex-error.workspace = true
+vortex-expr.workspace = true
+vortex-functions.workspace = true
+vortex-mask.workspace = true
+vortex-session.workspace = true
+vortex-temporal.workspace = true
+
+[dev-dependencies]
+vortex-fastlanes.workspace = true
+vortex-sequence.workspace = true
+vortex-sparse.workspace = true
+
+[lints.rust]
+unexpected_cfgs = "warn"

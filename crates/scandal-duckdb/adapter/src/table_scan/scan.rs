@@ -15,7 +15,7 @@ use scandal::condition::Advice;
 use scandal::files::{FileOps, Reader};
 use scandal::format::{Formats, Lookup, Source, Table, cache_args};
 use scandal::kernel::RowSet;
-use scandal::kernel::group_by::PartialMerger;
+use scandal_vortex_kernels::AccumulatorSet;
 use scandal::operator::scan::ColumnFacts;
 use scandal::plan::{Cell, Directory, Plan, Span};
 use scandal::scan::{Config, LinkEstimate, Memory, Progress, Query, Scan, Wanted, Worker};
@@ -413,7 +413,7 @@ impl Bound {
         let output = if query.emit.is_scalar_aggregate() {
             // DuckDB ANY_VALUE may take any non-null value.
             let mut merger =
-                PartialMerger::new(query.emit.aggregates(), |r| r.func().is::<First>())?;
+                AccumulatorSet::new(query.emit.aggregates(), |r| r.func().is::<First>())?;
             let mut ctx = bind.session.create_execution_ctx();
             if let Some(partial) = query.metadata_partial(&plan, &mut ctx) {
                 if cfg!(any(test, feature = "_test-harness")) {

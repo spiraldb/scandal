@@ -4,11 +4,10 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 pub(crate) mod mask;
-use crate::kernel::list_reduce::{Element, ListReduce, Reduction};
 use crate::plan::{Emit, FieldOrdinal};
-pub use mask::apply_bound_rebound;
-pub(crate) use mask::{ScanMasks, rebind_bound_expr};
 use rustc_hash::FxHashMap;
+use scandal_vortex_kernels::fields::FieldMasks;
+use scandal_vortex_kernels::list_reduce::{Element, ListReduce, Reduction};
 use smallvec::SmallVec;
 use vortex_array::arrays::{ConstantArray, StructArray};
 use vortex_array::dtype::{DType, Field as Part, FieldMask, FieldName, FieldNames, Nullability};
@@ -115,7 +114,7 @@ impl Field {
             return vec![];
         }
         let names = self.names();
-        ScanMasks::referenced_field_masks(expr)
+        FieldMasks::referenced_field_masks(expr)
             .into_iter()
             .filter_map(|mask| match mask {
                 FieldMask::All => Some(FieldMask::All),
@@ -189,7 +188,7 @@ impl Field {
     pub(crate) fn matches(&self, expr: &BoundExpression) -> bool {
         match &self.parent {
             None => expr.is_root(),
-            Some(parent) => crate::plan::field_step(expr)
+            Some(parent) => scandal_vortex_kernels::fields::field_step(expr)
                 .is_some_and(|(name, child)| name == self.name && parent.matches(child)),
         }
     }
@@ -264,7 +263,7 @@ impl Fields {
     }
 
     pub(crate) fn projection(&mut self, expr: &BoundExpression) -> VortexResult<Input> {
-        let fields = self.read(ScanMasks::compute_for_emit(expr))?;
+        let fields = self.read(FieldMasks::compute_for_emit(expr))?;
         self.input(&fields, expr)
     }
 

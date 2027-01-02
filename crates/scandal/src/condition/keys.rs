@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::atomic::AtomicU64;
 
-use crate::kernel::ZoneGallop;
+use scandal_vortex_kernels::gallop::Gallop;
 
 mod decoded;
 mod intervals;
@@ -159,9 +159,9 @@ impl Keys {
                 cmp.is_lt() || inclusive && cmp.is_eq()
             };
             if advancing {
-                ZoneGallop::partition_point_from(start, range.end, before)
+                Gallop::partition_point_from(start, range.end, before)
             } else {
-                ZoneGallop::partition_point(start, range.end, before)
+                Gallop::partition_point(start, range.end, before)
             }
         };
         let lo =

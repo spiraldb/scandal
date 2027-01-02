@@ -2,7 +2,7 @@
 //! DuckDB workers merge scalar partials and only the last successful caller emits.
 
 use parking_lot::{Condvar, Mutex, MutexGuard};
-use scandal::kernel::group_by::PartialMerger;
+use scandal_vortex_kernels::AccumulatorSet;
 use vortex::array::ExecutionCtx;
 use vortex::error::{VortexError, VortexExpect, VortexResult, vortex_err};
 #[cfg(test)]
@@ -27,12 +27,12 @@ struct Partials {
     active: usize,
     // An active worker takes the merger out while using it. With no
     // active worker, None means the final row has already been emitted.
-    merger: Option<PartialMerger>,
+    merger: Option<AccumulatorSet>,
     failure: Option<VortexError>,
 }
 
 impl Reduction {
-    pub(super) fn new(merger: PartialMerger, columns: Vec<ColumnAggregate>) -> Self {
+    pub(super) fn new(merger: AccumulatorSet, columns: Vec<ColumnAggregate>) -> Self {
         Self {
             state: Mutex::new(Partials {
                 active: 0,
@@ -85,7 +85,7 @@ impl<'a> Active<'a> {
 
     fn merge(
         &self,
-        apply: impl FnOnce(&mut PartialMerger) -> VortexResult<()>,
+        apply: impl FnOnce(&mut AccumulatorSet) -> VortexResult<()>,
     ) -> VortexResult<()> {
         let mut merger = self
             .shared
@@ -104,7 +104,7 @@ impl<'a> Active<'a> {
 
     fn finish(
         mut self,
-        emit: impl FnOnce(PartialMerger, &[ColumnAggregate]) -> VortexResult<()>,
+        emit: impl FnOnce(AccumulatorSet, &[ColumnAggregate]) -> VortexResult<()>,
     ) -> VortexResult<bool> {
         let mut state = self.shared.state.lock();
         if let Some(error) = &state.failure {
@@ -187,7 +187,7 @@ fn an_abandoned_call_cannot_hold_the_last_partial() -> VortexResult<()> {
 
 #[cfg(test)]
 fn count_reduction() -> VortexResult<Reduction> {
-    let merger = PartialMerger::new(&[scandal::plan::AggRequest::row_count()], |_| true)?;
+    let merger = AccumulatorSet::new(&[scandal::plan::AggRequest::row_count()], |_| true)?;
     Ok(Reduction::new(merger, vec![]))
 }
 

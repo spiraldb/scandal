@@ -498,7 +498,7 @@ first-10: 10 rows; top-5 candidates: 5 rows
 
 ### Aggregates
 
-Push scalar or grouped reductions when a query aggregates directly over a scan ([Aggregates](../internals/aggregates.md)). In [`aggregate.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/bin/aggregate.rs):
+Import `scandal_vortex_kernels::AccumulatorSet` to merge partial states. Push scalar or grouped reductions when a query aggregates directly over a scan ([Aggregates](../internals/aggregates.md)). In [`aggregate.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/bin/aggregate.rs):
 
 ```rust
 let keys = vec![col("status").bind(plan.dtype())?];
@@ -528,7 +528,7 @@ let scalar_q = Query {
 let partial = scalar_q
     .metadata_partial(&plan, &mut ctx)
     .ok_or_else(|| vortex_err!("missing Parquet row count"))?;
-let mut merger = PartialMerger::new(scalar_q.emit.aggregates(), |_| true)?;
+let mut merger = AccumulatorSet::new(scalar_q.emit.aggregates(), |_| true)?;
 merger.merge(&partial, &mut ctx)?;
 let values = merger.finish()?;
 ```

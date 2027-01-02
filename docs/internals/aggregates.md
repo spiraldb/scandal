@@ -4,7 +4,7 @@ ScanDAL runs aggregation inside the scan and emits partial states instead of dec
 
 ## Partial states from metadata and rows
 
-The scan never finalizes an aggregate. The host supplies the aggregate function and merges the partial states. On ungrouped queries, an adapter such as DuckDB can still remove `UNGROUPED_AGGREGATE` by combining partials internally through `PartialMerger` ([Describing a query](../reference/host-api.md#describing-a-query)).
+We register array kernels from `scandal-vortex-kernels` on the host’s Vortex session. The scan supplies the predicate evaluator so conditional aggregates can use the same column filters as the query. The host finalizes each aggregate. The host supplies the aggregate function and merges the partial states. On ungrouped queries, an adapter such as DuckDB can still remove `UNGROUPED_AGGREGATE` by combining partials internally through `AccumulatorSet` ([Describing a query](../reference/host-api.md#describing-a-query)).
 
 Aggregates that need the same accumulator share one slot, and compound states such as `AVG(x)` split into their components when the binding supplies them. Asking for `AVG(x)`, `SUM(x)`, and `COUNT(x)` over one input with the same cast, `NaN` policy, and regrouping permission runs two accumulators instead of four, and ScanDAL borrows those arrays to assemble the host's requested fields. Separate slots stay whenever any of those policies differ.
 
@@ -40,4 +40,4 @@ Because a scan produces one kind of output ([Lists and UNNEST](lists.md)), a que
 
 Deletes spoil stored `MIN`, `MAX`, and `SUM`, because those statistics still include the removed rows. On a file with no row gaps of its own, one delete layer with a known delete count can still answer `COUNT(*)` without reading data pages. Stacked delete layers can remove the same row twice, so their counts alone cannot fix the total.
 
-Source: [`aggregate.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/aggregate.rs), [`zone.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/kernel/agg/zone.rs), [`adaptive.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/kernel/group_by/adaptive.rs).
+Source: [`aggregate.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/aggregate.rs), [`zone.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/kernel/agg/zone.rs), [`adaptive.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-vortex-kernels/src/group_by/adaptive.rs).

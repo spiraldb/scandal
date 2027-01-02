@@ -11,8 +11,8 @@ pub trait Membership: std::fmt::Debug + Send + Sync {
     }
 }
 
-use crate::kernel::output;
 use crate::operator::scan::ColumnFacts;
+use scandal_vortex_kernels::output;
 use vortex_array::arrays::{ExtensionArray, PrimitiveArray, extension::ExtensionArrayExt};
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::{DType, PType};

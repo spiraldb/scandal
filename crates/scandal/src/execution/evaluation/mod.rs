@@ -2,9 +2,9 @@
 use super::{Bytes, ConditionId, Goal, Output, Program, Question::Work, Shape, ZoneTable};
 use crate::condition::Dictionary;
 use crate::decode::backing::Projections;
-use crate::kernel::AccumulatorSet;
-use crate::kernel::group_by::group_by_field_names;
 use scandal_core::work::{Cursor, Partition, Slot, Stretch, intersections};
+use scandal_vortex_kernels::AccumulatorSet;
+use scandal_vortex_kernels::group_by::group_by_field_names;
 use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use vortex_array::ArrayRef;
@@ -47,7 +47,7 @@ struct PageData {
     answers: smallvec::SmallVec<[(ConditionId, RowSet); 1]>,
     held: Vec<scheduler::Backing>,
     dictionary: Option<Arc<Dictionary>>,
-    histogram: Option<crate::kernel::histogram::Counts>,
+    histogram: Option<scandal_vortex_kernels::histogram::Counts>,
     projected: Option<Box<Projections>>,
     ranks: Option<Box<crate::kernel::row_set::RowRanks>>,
 }
@@ -115,7 +115,7 @@ use scheduler::Strip;
 type Sample = ((Goal, u64), u64, u64, u64, u64, u64);
 type Seat = (
     Option<(u64, AccumulatorSet)>,
-    crate::kernel::group_by::GroupScratch,
+    scandal_vortex_kernels::group_by::GroupScratch,
     Vec<Sample>,
     usize,
 );

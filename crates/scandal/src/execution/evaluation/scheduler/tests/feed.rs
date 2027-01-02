@@ -1443,19 +1443,23 @@ fn registered_code_histogram_reaches_grouped_and_scalar_counts() -> VortexResult
     let rows = pattern.len() * 8192;
     let codes =
         PrimitiveArray::from_option_iter(pattern.into_iter().cycle().take(rows)).into_array();
-    crate::kernel::register_code_histogram(&session, codes.encoding_id(), |codes, counts, ctx| {
-        CALLS.set(CALLS.get() + 1);
-        for i in 0..codes.len() {
-            let code = codes
-                .execute_scalar(i, ctx)?
-                .as_primitive()
-                .as_opt::<usize>()
-                .unwrap()
-                .unwrap_or(counts.len() - 1);
-            counts[code] += 1;
-        }
-        Ok(true)
-    });
+    scandal_vortex_kernels::histogram::register_code_histogram(
+        &session,
+        codes.encoding_id(),
+        |codes, counts, ctx| {
+            CALLS.set(CALLS.get() + 1);
+            for i in 0..codes.len() {
+                let code = codes
+                    .execute_scalar(i, ctx)?
+                    .as_primitive()
+                    .as_opt::<usize>()
+                    .unwrap()
+                    .unwrap_or(counts.len() - 1);
+                counts[code] += 1;
+            }
+            Ok(true)
+        },
+    );
     let entries = PrimitiveArray::from_option_iter([Some(7i64), None, Some(7), Some(0), Some(9)])
         .into_array();
     let column = Arc::new(ColumnPlan::dict(

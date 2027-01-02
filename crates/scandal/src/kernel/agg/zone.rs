@@ -1,7 +1,7 @@
 //! An exact zone contributes one state of the bound function. Missing
 //! statistics leave the rows for the ordinary input kernel.
 use crate::condition::Zone;
-use crate::plan::{AggRequest, NanPolicy, Reduction, SumKind, SumWidth};
+use scandal_vortex_kernels::{AggRequest, NanPolicy, Reduction, SumKind, SumWidth};
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::fns::{sum::Sum, sum_v2::SumV2};
 use vortex_array::dtype::{DType, Nullability::Nullable, PType};
@@ -402,6 +402,56 @@ mod tests {
                 let mut acc = req.func().accumulator(batch.dtype())?;
                 acc.accumulate(&batch, &mut ctx)?;
                 assert_eq!(zone.partial(&req, 4, 4, &mut ctx), Some(acc.flush()?));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod reassociation {
+    use super::*;
+    use crate::plan::{AggregateFnVTableExt, NullableSum};
+    use vortex_array::aggregate_fn::{
+        NumericalAggregateOpts, combined::PairOptions, fns::mean::Mean,
+    };
+    use vortex_error::VortexResult;
+    use vortex_expr::{gt, lit, root};
+    use vortex_functions::expr::case_when;
+    #[test]
+    fn reassociation_survives_case_removal_and_allows_zone_sums() -> VortexResult<()> {
+        let dtype = DType::Primitive(PType::F64, Nullable);
+        let input = case_when(gt(root(), lit(0f64)), root(), lit(None::<f64>)).bind(&dtype)?;
+        let opts = NumericalAggregateOpts::default();
+        let zone = Zone {
+            sum: Some(1f64.into()),
+            nan_count: Some(0),
+            null_count: Some(0),
+            ..Default::default()
+        };
+        let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+        for func in [
+            Sum.bind(opts),
+            SumV2.bind(opts),
+            NullableSum.bind(opts),
+            Mean::combined().bind(PairOptions(opts, opts)),
+        ] {
+            let strict = AggRequest::expr(input.clone(), func);
+            assert!(!strict.permits_reordered_partials());
+            assert!(!strict.permits_concatenated_partials());
+            assert!(strict.conditional().is_none());
+            let relaxed = strict.with_float_reassociation();
+            let (_, value, _) = relaxed.conditional().unwrap();
+            let plain = relaxed.with_input(value.clone());
+            assert!(plain.allows_float_reassociation());
+            assert!(plain.permits_reordered_partials());
+            assert!(plain.permits_concatenated_partials());
+            if let Some(children) = plain.components() {
+                for child in children {
+                    assert!(zone.partial(&child, 2, 2, &mut ctx).is_some());
+                }
+            } else {
+                assert!(zone.partial(&plain, 2, 2, &mut ctx).is_some());
             }
         }
         Ok(())

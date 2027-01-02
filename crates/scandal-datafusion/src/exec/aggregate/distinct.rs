@@ -8,7 +8,7 @@ use arrow_schema::DataType;
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::common::{DataFusionError, Result as DFResult};
 use rustc_hash::FxHashSet;
-use scandal::kernel::group_by::AtomicGroupByCardinalityPolicy;
+use scandal_vortex_kernels::group_by::AtomicGroupByCardinalityPolicy;
 use vortex_array::aggregate_fn::{
     AggregateArgs, AggregateFnId, AggregateFnVTable, EmptyOptions as AggregateEmptyOptions,
 };

@@ -42,7 +42,7 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: workspace
-      - name: Check normal dependencies of adapters and table formats
+      - name: Check dependencies of kernels, adapters and table formats
         run: bash .github/scripts/format-dependencies.sh
       - name: Format
         run: cargo fmt --all --check
