@@ -49,7 +49,9 @@ Table formats include no catalog client. Each opens from a storage location and 
 | Schema evolution | Field IDs, name mapping, defaults | Column mapping (`none`, `name`, `id`), added nulls | Manifest field IDs, added nulls |
 | Type promotion | Int, float, fixed-scale decimal | Int, float, fixed-scale decimal | — |
 
-An Iceberg directory must contain a unique versioned `*.metadata.json[.gz]` file for the chosen version. Pass a direct metadata path if discovery is ambiguous. Iceberg partition pruning supports `identity`, `bucket`, `truncate` and `year`/`month`/`day`/`hour`. Delta file statistics prune independently of partition constants.
+For Iceberg, ScanDAL requires a unique file at the hinted version. From a Hadoop file such as `v2.metadata.json`, it follows consecutive Hadoop versions in the same listing until the first gap. UUID filenames do not extend the sequence. Competing files at any version reached cause an error. Without a hint, ScanDAL uses the unique highest version. A direct metadata path pins that file and bypasses discovery.
+
+Iceberg partition pruning supports `identity`, `bucket`, `truncate` and `year`/`month`/`day`/`hour`. Delta file statistics prune independently of partition constants.
 
 - **Iceberg:** v2 and v3 only. Rejects equality deletes, v2 Puffin vectors, and encrypted snapshots, manifests or files.
 - **Delta Lake:** `minReaderVersion` 1–3, Parquet only. Rejects reader features beyond `columnMapping`, `deletionVectors`, `timestampNtz`, `v2Checkpoint`, `typeWidening` and `typeWidening-preview`.

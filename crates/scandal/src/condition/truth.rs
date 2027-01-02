@@ -197,6 +197,11 @@ pub(super) trait Reader {
             invert ^= opts.negated;
             term = Some((i, Restriction::Pattern(invert)));
             self.domain(i).like(pattern, opts.case_insensitive)
+        } else if let Some(search) = expr.as_opt::<scandal_vortex_kernels::ContainsAny>()
+            && let Some(i) = self.column(expr.child(0))
+        {
+            term = Some((i, Restriction::Pattern(negated)));
+            self.domain(i).contains_any(search.matches_empty())
         } else if let Some(prefix) = expr.as_opt::<Utf8PrefixIn>()
             && let Some(i) = self.column(expr.child(0))
         {

@@ -251,6 +251,9 @@ pub fn to_string(bind_data: &BindState, map: &mut DuckdbStringMapRef) {
     if let Some(grouped) = bind_data.grouped_agg() {
         let keys = grouped.keys.iter().map(|k| format!("{k}")).join(", ");
         map.push("Grouped Keys", &keys);
+        if let Some(test) = &grouped.having {
+            map.push("Group Having", &test.to_string());
+        }
         if !grouped.measures.is_empty() {
             let measures = grouped
                 .measures

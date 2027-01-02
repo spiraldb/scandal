@@ -166,7 +166,8 @@ bool grouped_aggregate_pushdown(const LogicalGet &get,
                                 const vector<unique_ptr<Expression>> &keys,
                                 const vector<const char *> &measure_kinds,
                                 const vector<unique_ptr<Expression>> &measure_exprs,
-                                idx_t offset, idx_t limit, const vector<unique_ptr<Expression>> &predicates) {
+                                idx_t offset, idx_t limit, const vector<unique_ptr<Expression>> &predicates,
+                                const Expression *having) {
     vector<duckdb_vx_expr> ffi_keys;
     ffi_keys.reserve(keys.size());
     for (const auto &k : keys) {
@@ -205,6 +206,7 @@ bool grouped_aggregate_pushdown(const LogicalGet &get,
                                                                        col_ids.data(),
                                                                        col_ids.size(),
                                                                        offset, limit, ffi_predicates.data(), ffi_predicates.size(),
+                                                                       having ? get_ffi_expr(*having) : nullptr,
                                                                        &error_out);
     if (error_out) {
         throw BinderException(IntoErrString(error_out));

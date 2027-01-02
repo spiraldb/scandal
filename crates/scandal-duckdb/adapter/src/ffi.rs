@@ -125,6 +125,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_function_pushdown_grouped_aggregate
     limit: u64,
     predicates: *const cpp::duckdb_vx_expr,
     predicates_len: usize,
+    having: cpp::duckdb_vx_expr,
     error: *mut cpp::duckdb_vx_error,
 ) -> bool {
     let bind = unsafe { bind.cast::<BindState>().as_mut() }.vortex_expect("null pointer");
@@ -187,6 +188,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_function_pushdown_grouped_aggregate
                 .iter()
                 .map(|&expr| unsafe { Expression::borrow(expr) }),
             rows,
+            (!having.is_null()).then(|| unsafe { Expression::borrow(having) }),
         )? {
             return Ok(false);
         }

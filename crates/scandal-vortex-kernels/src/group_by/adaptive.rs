@@ -48,6 +48,7 @@ impl AtomicGroupByCardinalityPolicy {
         ctx: &mut ExecutionCtx,
         values: &mut Values<'_, E>,
     ) -> Result<ArrayRef, E> {
+        scratch.unique_integers = false;
         if !self.should_group() && !keys.is_empty() && !batch.is_empty() {
             return singletons(batch, keys, measures, ctx, values);
         }

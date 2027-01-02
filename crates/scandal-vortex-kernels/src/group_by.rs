@@ -446,6 +446,8 @@ fn eval_group_by_key_arrays(
             None => hashed::try_hash_groups(batch, &key_arrays, aggs, scratch, ctx)?,
         }
     {
+        scratch.unique_integers =
+            matches!(key_arrays.as_slice(), [key] if key.dtype().is_int() && !key.is::<Dict>());
         if matches!(policy, PolicyHandle::Adaptive) {
             return adaptive::compact(out, key_arrays.len(), ctx);
         }

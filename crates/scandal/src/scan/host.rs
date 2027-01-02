@@ -41,6 +41,11 @@ pub enum Wanted {
     /// dropping worse groups cannot hide aggregate or host errors. The scan
     /// uses an inclusive grouping-key prefix and may return extra groups.
     TopN(TopN),
+    /// Necessary predicate on complete groups, bound to the grouped output
+    /// schema. This scan must contain every contribution to each key. The
+    /// host still merges partials and applies HAVING, and guarantees that
+    /// discarding failed groups cannot hide errors in downstream work.
+    Having(BoundExpression),
     All,
     /// Any so many, or the first ones of ordered output. Program applies
     /// this to surviving inputs before aggregation and to passing elements

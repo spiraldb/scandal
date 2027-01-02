@@ -1,4 +1,6 @@
 //! Exact conjuncts and their conservative evaluation over possible values.
+#[cfg(test)]
+mod contains_any_tests;
 mod domain;
 mod dynamic;
 mod intervals;
@@ -39,6 +41,7 @@ use crate::plan::BoundFieldExt;
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use scandal_vortex_kernels::dict_filter::eval_codes_mask;
+use scandal_vortex_kernels::expr::prepare_contains_any;
 use scandal_vortex_kernels::fields::FieldMasks;
 use smallvec::SmallVec;
 use std::sync::atomic::{
@@ -391,7 +394,7 @@ impl Condition {
         snapshot: &mut Snapshot,
     ) -> VortexResult<Self> {
         let is_advice = hint.is_some();
-        let expr = prepare_membership(predicate.clone());
+        let expr = prepare_contains_any(prepare_membership(predicate.clone()));
         let reading = if is_dynamic(&expr) {
             vortex_ensure!(
                 reading == Reading::Strip || is_advice,

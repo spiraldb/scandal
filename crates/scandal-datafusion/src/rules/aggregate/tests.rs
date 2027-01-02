@@ -10,20 +10,23 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::functions_aggregate::count::count_udaf;
 use datafusion::functions_aggregate::min_max::max_udaf;
-use datafusion::logical_expr::{Volatility, create_udaf};
+use datafusion::logical_expr::{Operator, Volatility, create_udaf};
 use datafusion::physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr};
-use datafusion::physical_expr::expressions::{CastExpr, col};
+use datafusion::physical_expr::expressions::{CastExpr, binary, col, lit};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::collect;
+use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
+use datafusion::physical_plan::union::UnionExec;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use parquet::arrow::ArrowWriter;
+use scandal::scan::Wanted;
 
 use super::{AggregatePushdownRule, AggregateSource};
 use crate::ScandalTable;
@@ -346,5 +349,71 @@ async fn count_unwraps_infallible_widening_cast_only() -> TestResult<()> {
         "checked narrowing COUNT(CAST) must stay CountExpr, got {:?}",
         output.aggs()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn having_count_needs_every_contribution_to_the_group() -> TestResult<()> {
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    let rule = AggregatePushdownRule::<ScandalExec>::default();
+    for branches in [1, 2] {
+        let input = scan(&ctx).await?;
+        let schema = input.schema();
+        let count = Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![lit(1i64)])
+                .schema(Arc::clone(&schema))
+                .alias("n")
+                .build()?,
+        );
+        let grouped = |mode, input: Plan| -> TestResult<Plan> {
+            Ok(Arc::new(AggregateExec::try_new(
+                mode,
+                PhysicalGroupBy::new_single(vec![(col("id", &input.schema())?, "id".into())]),
+                vec![Arc::clone(&count)],
+                vec![None],
+                input,
+                Arc::clone(&schema),
+            )?))
+        };
+        let plan = if branches == 1 {
+            grouped(AggregateMode::Single, input)?
+        } else {
+            let union = UnionExec::try_new(vec![
+                grouped(AggregateMode::Partial, input)?,
+                grouped(AggregateMode::Partial, scan(&ctx).await?)?,
+            ])?;
+            grouped(
+                AggregateMode::Final,
+                Arc::new(CoalescePartitionsExec::new(union)),
+            )?
+        };
+        // Each scan has two rows for id=3. Only the union reaches four.
+        let expected = 2i64 * branches;
+        let predicate = binary(
+            col("n", &plan.schema())?,
+            Operator::GtEq,
+            lit(expected),
+            &plan.schema(),
+        )?;
+        let plan = Arc::new(FilterExecBuilder::new(predicate, plan).build()?);
+        let plan = rule.optimize(plan, &ConfigOptions::default())?;
+        let filter = plan.downcast_ref::<FilterExec>().unwrap();
+        let merge = filter.input().downcast_ref::<AggregateExec>().unwrap();
+        let leaves = if branches == 1 {
+            vec![merge.input()]
+        } else {
+            merge.input().children()[0].children()
+        };
+        assert_eq!(leaves.len(), branches as usize);
+        for leaf in leaves {
+            let query = leaf.downcast_ref::<ScandalExec>().unwrap().query()?;
+            assert_eq!(matches!(query.wanted, Wanted::Having(_)), branches == 1);
+        }
+        let rows = collect(plan, ctx.task_ctx()).await?;
+        assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        let row = rows.iter().find(|batch| batch.num_rows() == 1).unwrap();
+        assert_eq!(row.column(0).as_primitive::<Int64Type>().value(0), 3);
+        assert_eq!(row.column(1).as_primitive::<Int64Type>().value(0), expected);
+    }
     Ok(())
 }

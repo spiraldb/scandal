@@ -573,6 +573,8 @@ async fn table_lookup_work() -> Result<()> {
     ctx.register_object_store(&"gate://disk".try_into().unwrap(), gate.clone());
     let state = ctx.state();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    // The stale hint names v1 (column old). Only v2 has x and part.
+    // Missing v3 ends the sequence before the malformed v4.
     let mut manifest = 0;
     for (folder, remote) in [
         (

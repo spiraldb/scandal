@@ -6,6 +6,8 @@ use super::{dense::Groups, hashed::Entry};
 /// including on retry after an overflowing sum or a failed tuple comparison.
 #[derive(Default)]
 pub struct GroupScratch {
+    // Set only when an index merged equal integer keys in this attempt.
+    pub(super) unique_integers: bool,
     pub(super) groups: Groups,
     pub(super) table: Vec<Entry>,
     pub(super) codes: Vec<usize>,
@@ -13,6 +15,12 @@ pub struct GroupScratch {
 }
 
 impl GroupScratch {
+    /// Whether the last successful request to `partials_with` proved that
+    /// each integer key occurs at most once in its output.
+    pub fn unique_integers(&self) -> bool {
+        self.unique_integers
+    }
+
     pub(super) fn release(&mut self) {
         // Never pin a measure's input buffer between calls.
         self.groups.integers = None;
@@ -27,7 +35,12 @@ impl GroupScratch {
             + self.groups.sums.capacity() * size_of::<i64>();
         // Keep a 256K-row batch including a half-full hash table.
         if bytes > 16 << 20 {
-            *self = Self::default();
+            // The caller consumes the grouping result after release.
+            // Only the next grouping attempt resets its uniqueness proof.
+            *self = Self {
+                unique_integers: self.unique_integers,
+                ..Self::default()
+            };
         }
     }
 }

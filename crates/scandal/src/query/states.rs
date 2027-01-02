@@ -21,7 +21,7 @@ enum State {
 }
 
 pub(crate) struct StateLayout {
-    pub(super) dtype: DType,
+    pub(crate) dtype: DType,
     columns: Vec<State>,
 }
 

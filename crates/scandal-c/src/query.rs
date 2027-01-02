@@ -42,12 +42,15 @@ impl scandal_query {
                 })
                 .transpose()?;
             let ordered = self.ordered != 0;
+            let filter = decoder.optional(self.filter, root)?;
+            let emit = self.emit.bind(&mut decoder, root)?;
+            let wanted = self.wanted.bind(&mut decoder, root, &emit)?;
             Ok(Query {
                 rows,
-                filter: decoder.optional(self.filter, root)?,
-                emit: self.emit.bind(&mut decoder, root)?,
+                filter,
+                emit,
                 ordered,
-                wanted: self.wanted.bind(&mut decoder, root)?,
+                wanted,
             })
         }
     }
@@ -189,13 +192,42 @@ impl scandal_unnest {
 }
 
 impl scandal_wanted {
-    unsafe fn bind(&self, decoder: &mut Decoder<'_>, root: &DType) -> VortexResult<Wanted> {
+    unsafe fn bind(
+        &self,
+        decoder: &mut Decoder<'_>,
+        root: &DType,
+        emit: &Emit,
+    ) -> VortexResult<Wanted> {
         // SAFETY: only the selected order or advice descriptors are borrowed.
         unsafe {
             match self.kind {
                 SCANDAL_ALL => Ok(Wanted::All),
                 SCANDAL_FIRST => Ok(Wanted::First(self.first)),
                 SCANDAL_TOP_N => Ok(Wanted::TopN(get(self.top_n).bind(decoder, root)?)),
+                SCANDAL_HAVING => {
+                    vortex_ensure!(
+                        matches!(emit, Emit::Aggregate { keys, .. } if !keys.is_empty()),
+                        "HAVING requires grouped aggregation"
+                    );
+                    vortex_ensure!(
+                        self.advice_len == 1 && !self.advice.is_null(),
+                        "HAVING requires one predicate"
+                    );
+                    let dtype = Query {
+                        rows: None,
+                        filter: None,
+                        emit: emit.clone(),
+                        ordered: false,
+                        wanted: Wanted::All,
+                    }
+                    .dtype(root)?;
+                    let predicate = decoder.bind(get(self.advice).as_slice(), &dtype)?;
+                    vortex_ensure!(
+                        matches!(predicate.dtype(), DType::Bool(_)),
+                        "HAVING requires a boolean predicate"
+                    );
+                    Ok(Wanted::Having(predicate))
+                }
                 SCANDAL_CANDIDATES => {
                     let has_lookup = crate::session::has_integer_lookup(decoder.session);
                     Ok(Wanted::Candidates(

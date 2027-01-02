@@ -1,5 +1,7 @@
 //! Expression safety and UTF-8 prefix comparisons.
 
+mod contains_any;
+pub use contains_any::prepare_contains_any;
 pub mod utf8_prefix_in;
 
 pub use utf8_prefix_in::{Utf8PrefixIn, Utf8PrefixInOptions, next_utf8_prefix};

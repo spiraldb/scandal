@@ -603,6 +603,7 @@ typedef int32_t scandal_wanted_kind;
 #define SCANDAL_FIRST      ((scandal_wanted_kind)1)
 #define SCANDAL_TOP_N      ((scandal_wanted_kind)2)
 #define SCANDAL_CANDIDATES ((scandal_wanted_kind)3)
+#define SCANDAL_HAVING     ((scandal_wanted_kind)4)
 
 /* ALL requests every result. Never put FIRST or TOP_N below a remaining host
  * filter or join check. Rejected rows would count toward the limit.
@@ -622,6 +623,13 @@ typedef int32_t scandal_wanted_kind;
  * measure cannot be reordered. Merge groups before sorting. Every qualifying
  * group must reach that sort. No HAVING or residual test may intervene. Skipping
  * worse groups must not hide observable errors.
+ *
+ * HAVING takes one boolean expression in advice over the grouped AGGREGATE
+ * output. It must be necessary for a complete group to pass. This scan must
+ * contain every contribution to each key, and discarding failed groups must
+ * never hide downstream errors. The scan may return extra groups, including
+ * all groups when pruning is unsupported. Always merge partials and apply
+ * the final HAVING predicate in the host.
  *
  * CANDIDATES gives the scan advice over input rows before expansion or projection.
  * It may skip a row where any advice is false or null. Recheck candidates in the

@@ -3,6 +3,8 @@
 
 use std::ops::Range;
 
+use scandal::plan::BoundFieldExt;
+
 use vortex::error::VortexResult;
 use vortex::expr::Expression;
 use vortex::proto::{dtype as dtype_pb, expr as expr_pb};
@@ -27,6 +29,8 @@ pub(super) struct Reduction {
     end: Option<u64>,
     #[prost(uint64, tag = "5")]
     start: u64,
+    #[prost(message, optional, tag = "6")]
+    pub(super) having: Option<expr_pb::Expr>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -87,6 +91,7 @@ impl Reduction {
     ) -> VortexResult<Self> {
         Ok(Self {
             schema: Some(dtype_pb::DType::try_from(&bind.dtype)?),
+            having: None,
             keys,
             measures,
             start: rows.as_ref().map_or(0, |r| r.start),
@@ -176,7 +181,20 @@ impl Reduction {
             });
         }
         bind.columns.extend(fields);
-        let grouped = (!keys.is_empty()).then_some(GroupedAggregatePushdown { keys, measures });
+        let having = if let ([key], [GroupedMeasure::CountStar], Some(test)) =
+            (keys.as_slice(), measures.as_slice(), self.having.as_ref())
+            && key.return_dtype(&bind.dtype)?.is_int()
+            && key.bind(&bind.dtype)?.physical_field(&bind.dtype).is_some()
+        {
+            Some(decode(test)?)
+        } else {
+            None
+        };
+        let grouped = (!keys.is_empty()).then_some(GroupedAggregatePushdown {
+            keys,
+            measures,
+            having,
+        });
         bind.reduction = Some(BoundReduction {
             description: self,
             input_slots: Vec::new(),

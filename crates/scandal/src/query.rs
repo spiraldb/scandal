@@ -243,7 +243,7 @@ impl BoundQuery {
                 top = Some(order);
                 (u64::MAX, cut)
             }
-            Wanted::All => (u64::MAX, vec![]),
+            Wanted::Having(_) | Wanted::All => (u64::MAX, vec![]),
             Wanted::First(rows) => (rows, vec![]),
             Wanted::Candidates(advice) => (u64::MAX, advice),
         };

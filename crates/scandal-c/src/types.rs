@@ -31,6 +31,7 @@ pub const SCANDAL_ALL: scandal_wanted_kind = 0;
 pub const SCANDAL_FIRST: scandal_wanted_kind = 1;
 pub const SCANDAL_TOP_N: scandal_wanted_kind = 2;
 pub const SCANDAL_CANDIDATES: scandal_wanted_kind = 3;
+pub const SCANDAL_HAVING: scandal_wanted_kind = 4;
 pub const SCANDAL_STRING: scandal_argument = 0;
 pub const SCANDAL_INTEGER: scandal_argument = 1;
 pub const SCANDAL_UNSIGNED: scandal_argument = 2;

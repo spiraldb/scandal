@@ -20,6 +20,7 @@ use vortex_session::{SessionExt, VortexSession};
 mod agg;
 mod aggregate;
 mod average;
+mod contains_any;
 pub mod decimal;
 pub mod dict_filter;
 mod dict_projection;
@@ -40,6 +41,7 @@ pub mod recipes;
 pub mod wrapping_math;
 pub use agg::{AccumulatorSet, Predicate};
 pub use aggregate::{AggRequest, NanPolicy, Reduction, SumKind};
+pub use contains_any::{ContainsAny, ContainsAnyOptions};
 pub use fields::{BoundFieldExt, FieldOrdinal};
 use float_extremum::TotalOrderFloatPartial;
 pub use float_extremum::{CanonicalFloatExtremum, TotalOrderFloatExtremum, TotalOrderFloatOpts};
@@ -48,6 +50,7 @@ pub use nullable_sum::NullableSum;
 
 /// Install the functions and encoding kernels on the caller's session.
 pub fn initialize(session: &VortexSession) {
+    session.register_scalar_fn(ContainsAny);
     session.register_scalar_fn(decimal::DecimalMath);
     session.register_scalar_fn(list_reduce::ListReduce);
     session.register_scalar_fn(minute::Minute);

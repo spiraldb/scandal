@@ -187,6 +187,7 @@ pub(super) fn integer(
                     }
                     start = next;
                 }
+                scratch.unique_integers = true;
                 if !track && key.is::<Primitive>() {
                     let representatives = PrimitiveArray::new(
                         output::buffer(
