@@ -152,7 +152,7 @@ See [`vortex_duckdb.cpp`](https://github.com/spiraldb/scandal/blob/develop/crate
 
 ## Our adapters as templates
 
-Each cell links to the [adapter](../reference/glossary.md#adapter "The code that connects ScanDAL to one host, such as the DuckDB adapter.") source, `Engine` marks native host support, and a blank cell means that adapter omits the rule. Polars splits coverage across scan hooks, automatic collection rewrites, and opt-in collection rewrites. DataFusion's computed-projection rule still weighs the width of the output ([`project.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/exec/project.rs)).
+Each cell links to the [adapter](../reference/glossary.md#adapter "The code that connects ScanDAL to one host, such as the DuckDB adapter.") source, `Engine` marks native host support, and a blank cell means that adapter omits the rule. Polars splits coverage across scan hooks, automatic collection rewrites, and opt-in collection rewrites.
 
 | Rule | DataFusion | DuckDB | Polars |
 | --- | --- | --- | --- |
