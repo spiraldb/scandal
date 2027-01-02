@@ -31,20 +31,32 @@ impl ScandalExec {
             if phase == FilterPushdownPhase::Pre {
                 // Other conjuncts may remain above us. They cannot guard
                 // a fallible expression evaluated inside the scan.
-                if matches!(self.emit, ScanEmit::Columns)
-                    && self.position_slot.is_none()
-                    && let TranslatedFilter::Exact(p) = translate_physical_expr(
+                if matches!(self.emit, ScanEmit::Columns) && self.position_slot.is_none() {
+                    match translate_physical_expr(
                         expr,
                         &self.projection,
                         &table.schema,
                         &table.session,
-                    )
-                    && is_infallible(p.expr())
-                    && p.bind(table.plan.dtype()).is_ok()
-                {
-                    answer.filters[i] = PushedDown::Yes;
-                    if !next.filters.contains(&p) {
-                        next.filters.push(p);
+                    ) {
+                        TranslatedFilter::Exact(p)
+                            if is_infallible(p.expr()) && p.bind(table.plan.dtype()).is_ok() =>
+                        {
+                            answer.filters[i] = PushedDown::Yes;
+                            if !next.filters.contains(&p) {
+                                next.filters.push(p);
+                            }
+                        }
+                        TranslatedFilter::Inexact(p)
+                            if is_infallible(p.expr()) && p.bind(table.plan.dtype()).is_ok() =>
+                        {
+                            // Keep PushedDown::No so DataFusion retains FilterExec above us,
+                            // while attaching the sound over-approximation for zone pruning.
+                            let p = p.with_residual();
+                            if !next.filters.contains(&p) {
+                                next.filters.push(p);
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 continue;

@@ -39,6 +39,7 @@ extern "C" {
 typedef struct scandal_error scandal_error;
 typedef struct scandal_message scandal_message;
 typedef struct scandal_session scandal_session;
+typedef struct scandal_buffer_pool scandal_buffer_pool;
 typedef struct scandal_host scandal_host;
 typedef struct scandal_memory scandal_memory;
 typedef struct scandal_store scandal_store;
@@ -52,6 +53,8 @@ typedef struct scandal_dynamic scandal_dynamic;
 typedef struct scandal_join_keys scandal_join_keys;
 typedef struct scandal_scan scandal_scan;
 typedef struct scandal_worker scandal_worker;
+typedef struct scandal_gather scandal_gather;
+typedef struct scandal_gather_delivery scandal_gather_delivery;
 typedef struct scandal_read scandal_read;
 typedef struct scandal_batch scandal_batch;
 typedef struct scandal_merger scandal_merger;
@@ -103,6 +106,32 @@ typedef struct scandal_allocator {
 scandal_session *scandal_session_new(const scandal_allocator *, scandal_error **err);
 void scandal_session_free(scandal_session *);
 
+/* Optional integer interval lookup for Advice::with_integer_lookup on a session.
+ * Test an inclusive 128-bit signed interval [lo, hi]; return false only to prove
+ * no value in [lo, hi] can match, and NULL must never match.
+ * If bind returns true, ScanDAL takes ownership of out->context and calls
+ * out->release once after the last use (even if out->may_contain is NULL).
+ * Setting a lookup on a session that already has one fails with an error. */
+typedef struct scandal_i128 {
+    uint64_t lo;
+    int64_t hi;
+} scandal_i128;
+typedef bool (*scandal_may_contain_fn)(void *context, scandal_i128 lo, scandal_i128 hi);
+typedef struct scandal_interval_matcher {
+    void *context;
+    scandal_may_contain_fn may_contain;
+    void (*release)(void *context); /* optional */
+} scandal_interval_matcher;
+typedef bool (*scandal_integer_lookup_fn)(void *context, scandal_bytes expr,
+                                          scandal_interval_matcher *out);
+typedef struct scandal_integer_lookup {
+    void *context;
+    scandal_integer_lookup_fn bind;
+    void (*release)(void *context); /* optional */
+} scandal_integer_lookup;
+bool scandal_session_set_integer_lookup(scandal_session *, const scandal_integer_lookup *,
+                                        scandal_error **err);
+
 /* Wake callbacks signal and return. A shared host wakes every matching waiter across
  * all its scans and loads. A seat is a worker number within a scan. For separate
  * wakeups make one host per set of waiters.
@@ -132,6 +161,15 @@ typedef struct scandal_memory_account {
     void (*shrink)(void *context, size_t bytes);
     void (*release)(void *context); /* optional */
 } scandal_memory_account;
+
+/* A size-class buffer pool that retains idle host allocations up to capacity bytes.
+ * NULL allocator uses the library allocator. Optional account tracks idle bytes. */
+scandal_buffer_pool *scandal_buffer_pool_new(const scandal_allocator *, size_t capacity,
+                                             const scandal_memory_account *account,
+                                             scandal_error **err);
+void scandal_buffer_pool_trim(const scandal_buffer_pool *);
+void scandal_buffer_pool_free(scandal_buffer_pool *);
+scandal_session *scandal_session_new_with_pool(const scandal_buffer_pool *, scandal_error **err);
 scandal_memory *scandal_memory_new(size_t bytes, const scandal_memory_account *account,
                                    scandal_error **err);
 /* Changing capacity can wake waiters. Existing charges stay in force. */
@@ -140,11 +178,15 @@ typedef struct scandal_memory_usage {
     size_t capacity, drawn, peak;
 } scandal_memory_usage;
 scandal_memory_usage scandal_memory_get_usage(const scandal_memory *);
+size_t scandal_memory_debt(const scandal_memory *);
+size_t scandal_memory_available(const scandal_memory *);
 void scandal_memory_free(scandal_memory *);
 
 /* Cache parsed metadata and dictionaries across loads and scans. Set workers
  * to the number of concurrent users. Zero selects one. */
 scandal_store *scandal_store_new(size_t bytes, size_t workers);
+bool scandal_store_is_empty(const scandal_store *);
+uint64_t scandal_store_hits(const scandal_store *);
 void scandal_store_free(scandal_store *);
 
 /* An object is a file or blob. Equal names and equal nonempty revisions must identify
@@ -433,9 +475,8 @@ void scandal_join_keys_free(scandal_join_keys *);
  *
  * A partial is an aggregate state before finalization. accept_reordered lets the
  * scalar merger combine this measure's partials in arbitrary order even if that
- * can change rounding, transient overflow or the result. In unordered scans it also
- * permits regrouping additions for floating-point SUM and AVG. It is always
- * safe for the single partial of an ordered scan. */
+ * can change rounding, transient overflow or the result. It also permits
+ * regrouping additions for floating-point SUM and AVG regardless of scan order. */
 typedef struct scandal_agg_request {
     scandal_bytes input;
     scandal_bytes function;
@@ -766,6 +807,38 @@ bool scandal_merger_merge(scandal_merger *, const scandal_batch *, scandal_error
  * Checked overflow fails. Wrapping arithmetic follows the function's options. */
 scandal_batch *scandal_merger_finish(scandal_merger *, scandal_error **err);
 void scandal_merger_free(scandal_merger *);
+
+/* ==== Gather ==== */
+
+/* Point-lookup gather over a pinned plan. Pass field indices in columns.
+ * open_with_position adds a virtual position column at index equal to the
+ * plan's field count. */
+scandal_gather *scandal_gather_open(const scandal_plan *, const size_t *columns,
+                                    size_t columns_len, const scandal_config *,
+                                    scandal_error **err);
+scandal_gather *scandal_gather_open_with_position(const scandal_plan *, const size_t *columns,
+                                                  size_t columns_len, scandal_bytes position_name,
+                                                  const scandal_config *, scandal_error **err);
+bool scandal_gather_announce(const scandal_gather *, uint64_t id, const uint64_t *positions,
+                             size_t positions_len, scandal_error **err);
+void scandal_gather_end(const scandal_gather *);
+/* Returns SCANDAL_CONTINUE if work was done, SCANDAL_IDLE if idle, or SCANDAL_ERROR. */
+scandal_progress scandal_gather_turn(const scandal_gather *, scandal_error **err);
+/* Returns SCANDAL_OUTPUT (writing *out), SCANDAL_DONE, SCANDAL_IDLE, or SCANDAL_ERROR. */
+scandal_progress scandal_gather_pop(const scandal_gather *, scandal_gather_delivery **out,
+                                    scandal_error **err);
+uint64_t scandal_gather_delivery_id(const scandal_gather_delivery *);
+/* Borrowed ascending array of omitted request ordinals, valid until
+ * scandal_gather_delivery_free. Returns NULL and writes 0 when empty. */
+const uint32_t *scandal_gather_delivery_missing(const scandal_gather_delivery *, size_t *out_len);
+/* Returns a new owned scandal_batch sharing the delivery's buffers. Free independently. */
+scandal_batch *scandal_gather_delivery_batch(const scandal_gather_delivery *);
+void scandal_gather_delivery_free(scandal_gather_delivery *);
+void scandal_gather_cancel(const scandal_gather *, uint64_t id);
+void scandal_gather_abort(const scandal_gather *, scandal_bytes message);
+size_t scandal_gather_more_reads(const scandal_gather *);
+scandal_read *scandal_gather_next_read(const scandal_gather *);
+void scandal_gather_free(scandal_gather *);
 
 #ifdef __cplusplus
 }

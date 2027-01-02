@@ -73,6 +73,33 @@ pub fn bind_split(
     (filter, residual, guard)
 }
 
+fn is_non_negative_int_or_null(v: &Value) -> bool {
+    let Some(lit) = v.get("Literal") else {
+        return false;
+    };
+    if let Some(dyn_val) = lit.get("Dyn") {
+        return dyn_val
+            .get("Int")
+            .and_then(Value::as_i64)
+            .is_some_and(|n| n >= 0);
+    }
+    let Some(scalar) = lit.get("Scalar") else {
+        return false;
+    };
+    if scalar.as_str() == Some("Null") {
+        return true;
+    }
+    let Some((kind, val)) = variant(scalar) else {
+        return false;
+    };
+    match kind {
+        "Null" => true,
+        "Int8" | "Int16" | "Int32" | "Int64" => val.as_i64().is_some_and(|n| n >= 0),
+        "UInt8" | "UInt16" | "UInt32" | "UInt64" => val.as_u64().is_some(),
+        _ => false,
+    }
+}
+
 // Require a positive proof before suppressing rows under a residual.
 fn may_fail(v: &Value) -> bool {
     match variant(v) {
@@ -84,6 +111,43 @@ fn may_fail(v: &Value) -> bool {
             ) =>
         {
             may_fail(&e["left"]) || may_fail(&e["right"])
+        }
+        Some(("Function", f)) => {
+            let Some(args) = f.get("input").and_then(Value::as_array) else {
+                return true;
+            };
+            if args.iter().any(may_fail) {
+                return true;
+            }
+            let Some((kind, fun)) = f.get("function").and_then(variant) else {
+                return true;
+            };
+            !match kind {
+                "Boolean" => {
+                    matches!(
+                        fun.as_str(),
+                        Some("IsNull" | "IsNotNull" | "IsNan" | "IsNotNan" | "Not")
+                    ) || fun.get("IsIn").is_some()
+                        || fun.get("IsBetween").is_some()
+                }
+                "StringExpr" => {
+                    matches!(
+                        fun.as_str(),
+                        Some(
+                            "LenBytes"
+                                | "LenChars"
+                                | "ToLowercase"
+                                | "ToUppercase"
+                                | "StartsWith"
+                                | "EndsWith"
+                        )
+                    ) || (fun.as_str() == Some("Slice")
+                        && (args.len() == 2
+                            || (args.len() == 3 && is_non_negative_int_or_null(&args[2]))))
+                        || fun.pointer("/Contains/literal").and_then(Value::as_bool) == Some(true)
+                }
+                _ => false,
+            }
         }
         _ => true,
     }

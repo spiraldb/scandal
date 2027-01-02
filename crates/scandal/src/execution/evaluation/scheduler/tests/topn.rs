@@ -964,6 +964,52 @@ fn only_winning_groups_describe_lazy_payload() {
 }
 
 #[test]
+fn grouped_cutoff_does_not_publish_empty_morsels() {
+    // Split one decided selection across workers. Once the first morsel
+    // establishes a bound, later takes can lose every group at reduction.
+    let plan = table(vec![ColumnPlan::resident(
+        PrimitiveArray::from_iter(0..17i64).into_array(),
+    )]);
+    let key = col("a").bind(plan.dtype()).unwrap();
+    for descending in [false, true] {
+        let batches = Ask {
+            workers: 8,
+            plan: plan.clone(),
+            rows: Some(RowSet::from_range(3..12)),
+            filter: None,
+            wanted: Wanted::TopN(TopN {
+                keys: vec![OrderKey {
+                    expr: key.clone(),
+                    descending,
+                    nulls_first: false,
+                }],
+                limit: 1,
+                offset: 0,
+                complete: true,
+                float_order: FloatOrder::TotalOrder,
+            }),
+            emit: Some(
+                Emit::grouped_aggregate(vec![key.clone()], vec![AggRequest::row_count()]).unwrap(),
+            ),
+        }
+        .batches()
+        .unwrap();
+        let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+        let winner = if descending { 11 } else { 3 };
+        let mut count = 0;
+        for batch in batches {
+            assert!(!batch.array.is_empty());
+            for row in values(&batch.array, &mut ctx) {
+                if row[0] == Some(winner) {
+                    count += row[1].unwrap();
+                }
+            }
+        }
+        assert_eq!(count, 1);
+    }
+}
+
+#[test]
 fn grouped_prefix_counts_distinct_survivors_and_keeps_late_ties() {
     for workers in [1, 4] {
         let files = (0..96)

@@ -26,14 +26,18 @@ struct PlainByteArrays<'a> {
 }
 
 impl<'a> PlainByteArrays<'a> {
-    fn new(buffer: &'a [u8], check_utf8: bool) -> Self {
-        Self {
+    fn new(buffer: &'a [u8], check_utf8: bool) -> VortexResult<Self> {
+        vortex_ensure!(
+            u32::try_from(buffer.len()).is_ok(),
+            "BYTE_ARRAY offset > u32::MAX"
+        );
+        Ok(Self {
             buffer,
             offset: 0,
             run_start: 0,
             check_utf8,
             has_non_inlined: false,
-        }
+        })
     }
 
     fn validate_run(&mut self, end: usize) -> VortexResult<()> {
@@ -49,27 +53,27 @@ impl<'a> PlainByteArrays<'a> {
 
     #[inline(always)]
     fn advance(&mut self, validate: bool) -> VortexResult<(usize, u32)> {
-        let end = self
-            .offset
-            .checked_add(4)
-            .ok_or_else(|| vortex_err!("BYTE_ARRAY offset overflow"))?;
-        let len_bytes = self
-            .buffer
-            .get(self.offset..end)
-            .ok_or_else(|| vortex_err!("Truncated BYTE_ARRAY length at {}", self.offset))?;
-        let raw_len = u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]);
-        let size = usize::try_from(raw_len)
-            .map_err(|e| vortex_err!("BYTE_ARRAY item length overflow: {e}"))?;
-        let start = end;
-        let next = start
-            .checked_add(size)
-            .ok_or_else(|| vortex_err!("BYTE_ARRAY item end overflow"))?;
+        let remaining = self.buffer.len() - self.offset;
         vortex_ensure!(
-            next <= self.buffer.len(),
-            "Truncated BYTE_ARRAY payload at {start}..{next} (buf len = {})",
+            remaining >= 4,
+            "Truncated BYTE_ARRAY length at {}",
+            self.offset
+        );
+        let start = self.offset + 4;
+        let raw_len = u32::from_le_bytes([
+            self.buffer[self.offset],
+            self.buffer[self.offset + 1],
+            self.buffer[self.offset + 2],
+            self.buffer[self.offset + 3],
+        ]);
+        let size = raw_len as usize;
+        vortex_ensure!(
+            size <= remaining - 4,
+            "Truncated BYTE_ARRAY payload at {start}..{} (buf len = {})",
+            start.saturating_add(size),
             self.buffer.len()
         );
-        vortex_ensure!(u32::try_from(start).is_ok(), "BYTE_ARRAY offset > u32::MAX");
+        let next = start + size;
         if validate && self.check_utf8 && raw_len >= 128 {
             // Length prefix has non-ASCII bytes; flush prior ASCII-header run and coalesce this
             // string payload with the following run.
@@ -83,17 +87,24 @@ impl<'a> PlainByteArrays<'a> {
     #[inline(always)]
     fn next_view(&mut self, buf_index: u32) -> VortexResult<BinaryView> {
         let (start, raw_len) = self.advance(true)?;
-        let size = self.offset - start;
-        if size > BinaryView::MAX_INLINED_SIZE {
+        let size = raw_len as usize;
+        let slice = &self.buffer[start..start + size];
+        if size <= BinaryView::MAX_INLINED_SIZE {
+            Ok(BinaryView::make_view(slice, buf_index, 0))
+        } else {
             self.has_non_inlined = true;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "PlainByteArrays::new verified buffer.len() <= u32::MAX"
+            )]
+            let offset = start as u32;
+            Ok(BinaryView::new_ref(
+                raw_len,
+                [slice[0], slice[1], slice[2], slice[3]],
+                buf_index,
+                offset,
+            ))
         }
-        Ok(PlainDecoder::make_binary_view_inline(
-            self.buffer,
-            start,
-            size,
-            raw_len,
-            buf_index,
-        ))
     }
 }
 
@@ -145,27 +156,6 @@ impl PlainDecoder {
     }
 
     #[inline]
-    pub(crate) fn make_binary_view_inline(
-        buffer: &[u8],
-        start: usize,
-        size: usize,
-        raw_len: u32,
-        buf_index: u32,
-    ) -> BinaryView {
-        let slice = &buffer[start..start + size];
-        if size <= BinaryView::MAX_INLINED_SIZE {
-            BinaryView::make_view(slice, buf_index, 0)
-        } else {
-            BinaryView::new_ref(
-                raw_len,
-                [slice[0], slice[1], slice[2], slice[3]],
-                buf_index,
-                u32::try_from(start).unwrap_or(u32::MAX),
-            )
-        }
-    }
-
-    #[inline]
     pub(crate) fn is_valid_utf8_slice(slice: &[u8]) -> bool {
         parquet::utf8::check_valid_utf8(slice).is_ok()
     }
@@ -196,7 +186,7 @@ impl PlainDecoder {
         views: &mut BufferMut<BinaryView>,
         increasing: &mut Option<u64>,
     ) -> VortexResult<bool> {
-        let mut cursor = PlainByteArrays::new(buffer, check_utf8);
+        let mut cursor = PlainByteArrays::new(buffer, check_utf8)?;
         for _ in 0..start {
             cursor.advance(false)?;
         }
@@ -242,21 +232,36 @@ impl PlainDecoder {
                 return Ok(true);
             }
         }
-        // Strictly increasing big-endian prefixes suffice to prove binary
-        // order. A short or equal prefix leaves order unknown.
-        for slot in dst.iter_mut() {
-            let header = cursor.offset;
-            slot.write(cursor.next_view(buf_index)?);
-            if let Some(previous) = *increasing {
-                *increasing = buffer[header + 4..cursor.offset]
-                    .first_chunk()
-                    .map(|b| u64::from_be_bytes(*b))
-                    .filter(|&prefix| prefix > previous);
+        let next_increasing = if let Some(mut previous) = *increasing {
+            // Strictly increasing big-endian prefixes suffice to prove binary
+            // order. A short or equal prefix leaves order unknown.
+            let mut ordered = true;
+            for slot in dst.iter_mut() {
+                let header = cursor.offset;
+                slot.write(cursor.next_view(buf_index)?);
+                if ordered {
+                    if let Some(prefix) = buffer[header + 4..cursor.offset]
+                        .first_chunk()
+                        .map(|b| u64::from_be_bytes(*b))
+                        .filter(|&prefix| prefix > previous)
+                    {
+                        previous = prefix;
+                    } else {
+                        ordered = false;
+                    }
+                }
             }
-        }
+            ordered.then_some(previous)
+        } else {
+            for slot in dst.iter_mut() {
+                slot.write(cursor.next_view(buf_index)?);
+            }
+            None
+        };
+        cursor.validate_run(cursor.offset)?;
+        *increasing = next_increasing;
         // SAFETY: all `count` slots in `dst` were initialized above.
         unsafe { views.set_len(base + count) };
-        cursor.validate_run(cursor.offset)?;
         Ok(cursor.has_non_inlined)
     }
 
@@ -270,7 +275,7 @@ impl PlainDecoder {
         check_utf8: bool,
         views: &mut BufferMut<BinaryView>,
     ) -> VortexResult<bool> {
-        let mut cursor = PlainByteArrays::new(buffer, check_utf8);
+        let mut cursor = PlainByteArrays::new(buffer, check_utf8)?;
         match page_valid {
             PageValidity::NonNullable(n) | PageValidity::AllValid(n) => {
                 return Self::append_plain_range(
@@ -397,7 +402,7 @@ impl PlainDecoder {
             return Ok(true);
         }
         let decode = |views: &mut BufferMut<BinaryView>, include_gaps: bool| {
-            let mut cursor = PlainByteArrays::new(buffer, check_utf8);
+            let mut cursor = PlainByteArrays::new(buffer, check_utf8)?;
             let mut pos = 0;
             let advance = |row: usize, count: usize| -> VortexResult<()> {
                 let target = start + row;
@@ -445,7 +450,7 @@ impl PlainDecoder {
         views: &mut BufferMut<BinaryView>,
         out_valid: &mut vortex_buffer::BitBufferMut,
     ) -> VortexResult<bool> {
-        let mut cursor = PlainByteArrays::new(buffer, check_utf8);
+        let mut cursor = PlainByteArrays::new(buffer, check_utf8)?;
         let mut prior_logical = 0usize;
         let mut physical = 0usize;
         let mut cursor_phys = 0usize;
@@ -480,7 +485,7 @@ impl PlainDecoder {
     #[cfg(test)]
     /// Validates UTF-8 across `present_count` `PLAIN`-encoded `BYTE_ARRAY` items in `buffer`.
     pub fn validate_plain_utf8(buffer: &[u8], present_count: usize) -> VortexResult<()> {
-        let mut cursor = PlainByteArrays::new(buffer, true);
+        let mut cursor = PlainByteArrays::new(buffer, true)?;
         for _ in 0..present_count {
             cursor.advance(true)?;
         }
@@ -509,5 +514,73 @@ impl PlainDecoder {
         check_precision(values.as_slice(), &Mask::AllTrue(values.len()), dtype)?;
         // SAFETY: precision check above covers every slot (nulls are zero-filled).
         Ok(unsafe { DecimalArray::new_unchecked(values, dtype, validity) }.into_array())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_plain(items: &[&[u8]]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        for item in items {
+            let len = u32::try_from(item.len()).unwrap_or(u32::MAX);
+            buf.extend_from_slice(&len.to_le_bytes());
+            buf.extend_from_slice(item);
+        }
+        buf
+    }
+
+    #[test]
+    fn append_plain_range_start_long_utf8_truncation_and_increasing() -> VortexResult<()> {
+        let long_a = "a".repeat(140);
+        let long_b = "b".repeat(140);
+        let raw = encode_plain(&[b"skip_me", long_a.as_bytes(), long_b.as_bytes()]);
+
+        // start > 0, raw_len >= 128, strictly increasing prefixes
+        let mut views = BufferMut::<BinaryView>::empty();
+        let mut increasing = Some(0u64);
+        let has_non_inlined = PlainDecoder::append_plain_range(
+            &raw,
+            1,
+            2,
+            0,
+            true,
+            &mut views,
+            &mut increasing,
+        )?;
+        assert!(has_non_inlined);
+        assert_eq!(views.len(), 2);
+        assert!(increasing.is_some());
+        let bufs = [raw.as_slice()];
+        assert_eq!(views[0].bytes(&bufs), long_a.as_bytes());
+        assert_eq!(views[1].bytes(&bufs), long_b.as_bytes());
+
+        // Non-increasing clears `increasing` to None
+        let raw_dec = encode_plain(&[b"bbbbbbbb_long_1", b"aaaaaaaa_long_2"]);
+        let mut views_dec = BufferMut::<BinaryView>::empty();
+        let mut inc_dec = Some(0u64);
+        PlainDecoder::append_plain_range(&raw_dec, 0, 2, 0, true, &mut views_dec, &mut inc_dec)?;
+        assert!(inc_dec.is_none());
+
+        // Truncated payload returns error without publishing views
+        let truncated = &raw[..raw.len() - 5];
+        let mut views_err = BufferMut::<BinaryView>::empty();
+        let mut inc_err = Some(0u64);
+        assert!(
+            PlainDecoder::append_plain_range(
+                truncated,
+                1,
+                2,
+                0,
+                true,
+                &mut views_err,
+                &mut inc_err,
+            )
+            .is_err()
+        );
+        assert!(views_err.is_empty());
+        assert_eq!(inc_err, Some(0u64));
+        Ok(())
     }
 }

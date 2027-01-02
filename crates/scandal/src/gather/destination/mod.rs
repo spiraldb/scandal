@@ -77,7 +77,6 @@ impl<'a, T: Copy + 'static> Destination<'a, T> {
             "too many input rows"
         );
         let start = self.row;
-        self.row += input.len();
         let out = &mut *self.out;
         let len = out.len();
         let error = || vortex_err!("invalid selected value or dictionary index");
@@ -89,6 +88,7 @@ impl<'a, T: Copy + 'static> Destination<'a, T> {
                 || slots.len() >= selected(self.selection, start, input.len()),
             "insufficient output space for selected rows"
         );
+        self.row += input.len();
         let mut written = 0;
         let mut append = |value| -> VortexResult<()> {
             let converted = convert(value).ok_or_else(error)?;
@@ -133,6 +133,74 @@ impl<'a, T: Copy + 'static> Destination<'a, T> {
                     .iter()
                     .copied()
                     .try_for_each(append)?;
+            }
+        }
+        // SAFETY: only initialized slots are published, in selection order.
+        unsafe { out.set_len(len + written) };
+        Ok(())
+    }
+
+    #[inline]
+    pub fn append_infallible<U: Copy>(
+        &mut self,
+        input: &[U],
+        convert: impl Fn(U) -> T,
+    ) -> VortexResult<()> {
+        vortex_ensure!(
+            input.len() <= self.selection.len() - self.row,
+            "too many input rows"
+        );
+        let start = self.row;
+        let out = &mut *self.out;
+        let len = out.len();
+        let slots = out.spare_capacity_mut();
+        // A block cannot write more than its input length. Near the end,
+        // verify the actual bitmap count before trusting the remaining space.
+        vortex_ensure!(
+            slots.len() >= input.len()
+                || slots.len() >= selected(self.selection, start, input.len()),
+            "insufficient output space for selected rows"
+        );
+        self.row += input.len();
+        let mut written = 0;
+        let mut append = |value| {
+            // SAFETY: the capacity check covers one write per selected row.
+            unsafe { slots.get_unchecked_mut(written).write(convert(value)) };
+            written += 1;
+        };
+        match self.selection {
+            Mask::AllFalse(_) => (),
+            Mask::AllTrue(_) => {
+                for (slot, &value) in slots[..input.len()].iter_mut().zip(input) {
+                    slot.write(convert(value));
+                }
+                written = input.len();
+            }
+            Mask::Values(mask) => {
+                let bits = mask.bit_buffer().as_view().slice(start..self.row);
+                let mut full = 0;
+                for (i, mut word) in bits.chunks().iter_padded().enumerate() {
+                    if word == u64::MAX {
+                        full += 64;
+                        continue;
+                    }
+                    let first = i * 64;
+                    if full != 0 {
+                        for &value in &input[first - full..first] {
+                            append(value);
+                        }
+                        full = 0;
+                    }
+                    while word != 0 {
+                        let row = first + word.trailing_zeros() as usize;
+                        // SAFETY: the sliced bitmap has input.len() bits and zero padding.
+                        append(unsafe { *input.get_unchecked(row) });
+                        word &= word - 1;
+                    }
+                }
+                for &value in &input[input.len() - full..] {
+                    append(value);
+                }
             }
         }
         // SAFETY: only initialized slots are published, in selection order.

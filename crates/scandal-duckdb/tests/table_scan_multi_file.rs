@@ -2145,3 +2145,117 @@ fn position_equality_join_reads_only_requested_rows() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn suffix_filter_pushdown_matches_native() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let path = dir.path().join("suffix.parquet");
+    let path = path.display();
+    conn.query(
+        "CREATE TABLE native AS SELECT * FROM (VALUES
+            (1, 'alpha_end'),
+            (2, 'beta%end'),
+            (3, 'gamma\\end'),
+            (4, 'delta_END'),
+            (5, 'end_not_suffix'),
+            (6, 'café_λ'),
+            (7, ''),
+            (8, 'trailing%'),
+            (9, 'trailing\\'),
+            (10, NULL)
+        ) t(id, s)",
+    )?;
+    conn.query(&format!("COPY native TO '{path}' (FORMAT parquet)"))?;
+    let source = format!("scandal_parquet('{path}')");
+    for sql in [
+        "SELECT id, s FROM {t} WHERE suffix(s, '_end') ORDER BY id",
+        "SELECT id, s FROM {t} WHERE suffix(s, '%end') ORDER BY id",
+        "SELECT id, s FROM {t} WHERE suffix(s, '\\end') ORDER BY id",
+        "SELECT id, s FROM {t} WHERE suffix(s, 'end') ORDER BY id",
+        "SELECT id, s FROM {t} WHERE suffix(s, '') ORDER BY id",
+        "SELECT id, s FROM {t} WHERE suffix(s, '%') ORDER BY id",
+        "SELECT id, s FROM {t} WHERE suffix(s, '\\') ORDER BY id",
+        "SELECT id, s FROM {t} WHERE suffix(s, 'é_λ') ORDER BY id",
+    ] {
+        assert_same(&conn, &source, sql)?;
+    }
+    assert!(
+        rows(
+            &conn,
+            &format!("SELECT id, s FROM {source} WHERE suffix(s, NULL) ORDER BY id")
+        )?
+        .is_empty()
+    );
+    let plan = format!(
+        "{:?}",
+        rows(
+            &conn,
+            &format!("EXPLAIN SELECT id, s FROM {source} WHERE suffix(s, '_end')")
+        )?
+    );
+    assert!(
+        plan.contains("like") && !plan.contains("scandal.duckdb.scalar"),
+        "expected native like pushdown for suffix, got: {plan}"
+    );
+    Ok(())
+}
+
+#[test]
+fn date_join_prf_prunes_zones() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET threads=2")?;
+    let path = dir.path().join("date_prf.parquet");
+    let path = path.display();
+    // Span pre-1970 negative dates and post-1970 positive dates, plus NULLs.
+    conn.query(
+        "CREATE OR REPLACE TABLE native AS
+         SELECT i AS payload,
+                CASE WHEN i % 101 = 0 THEN NULL
+                     ELSE DATE '1965-01-01' + (i // 100)::INT END AS d
+         FROM range(200000) t(i)",
+    )?;
+    conn.query(&format!(
+        "COPY native TO '{path}' (FORMAT parquet, ROW_GROUP_SIZE 10000)"
+    ))?;
+    // Match only one pre-1970 zone and one post-1970 zone out of 20 row groups.
+    conn.query(
+        "CREATE OR REPLACE TABLE build AS
+         SELECT DATE '1965-01-01' + k::INT AS d FROM (VALUES (5), (1995)) t(k)",
+    )?;
+    let source = format!("scandal_parquet('{path}')");
+    let sql = "SELECT count(*), sum(payload) FROM {t} p JOIN build USING(d)";
+    assert_same(&conn, &source, sql)?;
+    let analyze = |q: &str| -> VortexResult<String> {
+        let plan = rows(&conn, &format!("EXPLAIN (ANALYZE, FORMAT JSON) {q}"))?;
+        let Some(ExtractedValue::Varchar(json)) = plan.first().and_then(|row| row.get(1)) else {
+            return Err(vortex_err!("missing analyzed plan: {plan:?}"));
+        };
+        Ok(json.as_str().to_owned())
+    };
+    let extract_u64 = |json: &str, key: &str| -> VortexResult<u64> {
+        let needle = format!("\"{key}\": \"");
+        let rest = json
+            .split_once(&needle)
+            .ok_or_else(|| vortex_err!("missing {key} in plan: {json}"))?
+            .1;
+        rest.split_once('"')
+            .and_then(|(v, _)| v.parse::<u64>().ok())
+            .ok_or_else(|| vortex_err!("invalid {key} in plan: {json}"))
+    };
+    let full_json = analyze(&format!("SELECT count(d), sum(payload) FROM {source}"))?;
+    let prf_json = analyze(&sql.replace("{t}", &source))?;
+    assert!(prf_json.contains(" IN PRF("), "{prf_json}");
+    let full_decoded = extract_u64(&full_json, "bytes_decoded")?;
+    let prf_decoded = extract_u64(&prf_json, "bytes_decoded")?;
+    assert!(
+        prf_decoded * 4 < full_decoded,
+        "expected DATE PRF to prune >75% of decoded bytes: prf={prf_decoded}, full={full_decoded}"
+    );
+    Ok(())
+}

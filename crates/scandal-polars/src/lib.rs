@@ -284,10 +284,19 @@ impl Table {
             config.batch_rows = rows;
         }
         config.notify = Arc::new(move || signal.notify_waiters());
+        let ordered = match &job {
+            Job::Scan(query) => query.ordered,
+            Job::Take(..) => true,
+        };
         let scan = Arc::new(job.open(plan, config)?);
         let remote = queue.is_some();
         let export = Field::new_struct("", schema.fields, false);
-        let (send, receive) = mpsc::channel(host.workers);
+        let capacity = if ordered {
+            host.workers
+        } else {
+            host.workers * 3
+        };
+        let (send, receive) = mpsc::channel(capacity);
         let mut tasks = JoinSet::new();
         for _ in 0..host.workers {
             let scan = Arc::clone(&scan);
@@ -313,11 +322,15 @@ impl Table {
                         if frame.null_count() != 0 {
                             return Err(vortex_err!("null struct rows in scan output"));
                         }
-                        // One outstanding export per seat also bounds the reorder buffer.
-                        let (consumed, ack) = oneshot::channel();
-                        if send.send((sequence, (frame, consumed))).await.is_err()
-                            || ack.await.is_err()
-                        {
+                        if ordered {
+                            // One outstanding export per seat also bounds the reorder buffer.
+                            let (consumed, ack) = oneshot::channel();
+                            if send.send((sequence, (frame, Some(consumed)))).await.is_err()
+                                || ack.await.is_err()
+                            {
+                                break;
+                            }
+                        } else if send.send((sequence, (frame, None))).await.is_err() {
                             break;
                         }
                     }
@@ -333,6 +346,7 @@ impl Table {
             tasks,
             checks,
             remote,
+            ordered,
             pending: BTreeMap::new(),
             sequence: 0,
             patience: 0,
@@ -343,7 +357,7 @@ impl Table {
     }
 }
 
-type Delivery = (ArrayRef, oneshot::Sender<()>);
+type Delivery = (ArrayRef, Option<oneshot::Sender<()>>);
 
 pub struct Batches {
     host: Arc<Host>,
@@ -352,6 +366,7 @@ pub struct Batches {
     tasks: JoinSet<VortexResult<()>>,
     checks: Vec<LocalCheck>,
     remote: bool,
+    ordered: bool,
     pending: BTreeMap<u64, Delivery>,
     sequence: u64,
     /// Rows the next group may wait for.
@@ -385,8 +400,12 @@ impl Batches {
         let mut chunks = Vec::new();
         let end = host.pools.for_input(self.remote).block_on(async {
             loop {
-                if let Some((frame, consumed)) = self.pending.remove(&self.sequence) {
-                    let _ = consumed.send(());
+                if self.ordered
+                    && let Some((frame, consumed)) = self.pending.remove(&self.sequence)
+                {
+                    if let Some(consumed) = consumed {
+                        let _ = consumed.send(());
+                    }
                     self.sequence += 1;
                     self.patience = self.patience.saturating_add(frame.len());
                     rows = rows.saturating_sub(frame.len());
@@ -400,8 +419,18 @@ impl Batches {
                     Some(result) = self.tasks.join_next(), if !self.tasks.is_empty() => {
                         result.map_err(|e| vortex_err!("scan worker: {e}"))??;
                     }
-                    Some((index, frame)) = self.receive.recv() => {
-                        self.pending.insert(index,frame);
+                    Some((index, delivery)) = self.receive.recv() => {
+                        if self.ordered {
+                            self.pending.insert(index, delivery);
+                        } else {
+                            let (frame, _permit) = delivery;
+                            self.patience = self.patience.saturating_add(frame.len());
+                            rows = rows.saturating_sub(frame.len());
+                            chunks.push(frame);
+                            if rows == 0 {
+                                return Ok(false);
+                            }
+                        }
                     }
                     else => {
                         if !self.pending.is_empty() {

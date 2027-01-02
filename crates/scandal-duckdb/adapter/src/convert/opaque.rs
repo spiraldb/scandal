@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A bound DuckDB scalar with one argument per distinct scan column.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::ptr;
 use std::sync::Arc;
@@ -26,6 +27,25 @@ use crate::duckdb::{
 };
 use crate::exporter::{ConversionCache, new_array_exporter};
 use crate::projection::DuckdbField;
+
+thread_local! {
+    static ACTIVE_CACHE: RefCell<Option<Arc<ConversionCache>>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct CacheScope(Option<Arc<ConversionCache>>);
+
+impl Drop for CacheScope {
+    fn drop(&mut self) {
+        ACTIVE_CACHE.with(|cell| {
+            *cell.borrow_mut() = self.0.take();
+        });
+    }
+}
+
+pub(crate) fn enter_cache(cache: &Arc<ConversionCache>) -> CacheScope {
+    let prev = ACTIVE_CACHE.with(|cell| cell.borrow_mut().replace(Arc::clone(cache)));
+    CacheScope(prev)
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct DuckScalar;
@@ -195,9 +215,17 @@ impl ScalarFnVTable for DuckScalar {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let len = args.row_count();
-        let cache = ConversionCache::default();
+        let cached = ACTIVE_CACHE.with(|cell| cell.borrow().clone());
+        let fallback;
+        let cache = match cached.as_deref() {
+            Some(cache) => cache,
+            None => {
+                fallback = ConversionCache::default();
+                &fallback
+            }
+        };
         let columns = (0..call.inputs.len())
-            .map(|i| new_array_exporter(args.get(i)?, &cache, ctx))
+            .map(|i| new_array_exporter(args.get(i)?, cache, ctx))
             .collect::<VortexResult<Vec<_>>>()?;
         let types = call
             .inputs

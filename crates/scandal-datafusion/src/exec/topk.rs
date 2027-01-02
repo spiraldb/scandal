@@ -56,6 +56,7 @@ fn attach(
     plan: &Plan,
     keys: &mut [PhysicalSortExpr],
     fetch: usize,
+    sort_dynamic_ids: &[u64],
     rule: &PushTopN,
     mut merged: bool,
 ) -> Result<Option<Plan>> {
@@ -89,6 +90,12 @@ fn attach(
                     })
                     .collect::<Vec<_>>();
                 if prefix.is_empty() {
+                    return Ok(None);
+                }
+                if scan.dynamic.iter().any(|e| {
+                    e.expression_id()
+                        .is_none_or(|id| !sort_dynamic_ids.contains(&id))
+                }) {
                     return Ok(None);
                 }
                 let mut next = scan.fresh();
@@ -186,7 +193,14 @@ fn attach(
         // In particular a residual filter must see every input.
         return Ok(None);
     }
-    attach(plan.children()[0], keys, fetch, rule, merged)?
+    attach(
+        plan.children()[0],
+        keys,
+        fetch,
+        sort_dynamic_ids,
+        rule,
+        merged,
+    )?
         .map(|c| replace(plan, c))
         .transpose()
 }
@@ -203,11 +217,17 @@ fn push(plan: &Plan, global: Option<usize>, rule: &PushTopN) -> Result<Option<Pl
         if global.is_some_and(|k| k > fetch) {
             return Ok(None);
         }
+        let sort_dynamic_ids: Vec<_> = sort
+            .dynamic_expressions_produced()
+            .iter()
+            .filter_map(|e| e.expression_id())
+            .collect();
         let mut keys = sort.expr().iter().cloned().collect::<Vec<_>>();
         attach(
             sort.input(),
             &mut keys,
             global.unwrap_or(fetch),
+            &sort_dynamic_ids,
             rule,
             false,
         )?

@@ -25,23 +25,95 @@ def _column(v, i):
     return expr.name
 
 
+def _literal(value, dtype):
+    if value is None:
+        raise Unsupported
+    if type(value) in (str, int, bool) or (type(value) is float and math.isfinite(value)):
+        return {"Literal": {"Scalar": {str(dtype): value}}}
+    if type(value).__name__ == "PySeries":
+        value = pl.Series._from_pyseries(value)
+    if (
+        isinstance(value, pl.Series)
+        or dtype == pl.Date
+        or isinstance(dtype, (pl.Datetime, pl.Decimal, pl.List))
+    ):
+        try:
+            expr = pl.lit(value) if isinstance(value, pl.Series) else pl.lit(value, dtype)
+            data = expr.meta.serialize(format="json")
+        except (ValueError, TypeError, pl.exceptions.PolarsError) as exc:
+            raise Unsupported from exc
+        return json.loads(
+            data,
+            parse_int=lambda n: int(n) if -(1 << 63) <= int(n) < 1 << 64 else n,
+        )
+    raise Unsupported
+
+
 def _expr(v, i):
     """Restore typed IR literals and operators understood by the IO predicate binder."""
     e = v.view_expression(i)
     if isinstance(e, ex.Column):
         return {"Column": e.name}
     if isinstance(e, ex.Literal):
-        value = e.value
-        if type(value) in (str, int, bool) or (type(value) is float and math.isfinite(value)):
-            return {"Literal": {"Scalar": {str(e.dtype): value}}}
+        return _literal(e.value, e.dtype)
+    if isinstance(e, ex.Cast):
+        opts = ("Strict", "NonStrict", "Overflowing")
+        simple = (
+            (e.dtype.is_numeric() and not e.dtype.is_decimal())
+            or e.dtype in (pl.Boolean, pl.String, pl.Binary, pl.Date)
+        )
+        if simple and 0 <= e.options < len(opts):
+            return {"Cast": {
+                "expr": _expr(v, e.expr),
+                "dtype": {"Literal": str(e.dtype)},
+                "options": opts[e.options],
+            }}
     if isinstance(e, ex.BinaryExpr):
         op = str(e.op).removeprefix("Operator.")
         return {"BinaryExpr": {"left": _expr(v, e.left), "op": op, "right": _expr(v, e.right)}}
-    if isinstance(e, ex.Function) and len(e.function_data) == 1:
-        name = str(e.function_data[0])
-        if name.startswith("BooleanFunction.") and len(e.input) == 1:
+    if isinstance(e, ex.Function) and e.function_data:
+        head = str(e.function_data[0])
+        if head.startswith("BooleanFunction."):
+            name = head.split(".")[1]
+            if len(e.function_data) == 1 and len(e.input) == 1:
+                return {"Function": {
+                    "function": {"Boolean": name},
+                    "input": [_expr(v, e.input[0])],
+                }}
+            if name == "IsBetween" and len(e.function_data) == 2 and len(e.input) == 3:
+                return {"Function": {
+                    "function": {"Boolean": {"IsBetween": {"closed": e.function_data[1].capitalize()}}},
+                    "input": [_expr(v, x) for x in e.input],
+                }}
+            if name == "IsIn" and len(e.function_data) == 2 and len(e.input) == 2:
+                return {"Function": {
+                    "function": {"Boolean": {"IsIn": {"nulls_equal": bool(e.function_data[1])}}},
+                    "input": [_expr(v, x) for x in e.input],
+                }}
+        elif head.startswith("StringFunction."):
+            name = head.split(".")[1]
+            if name in ("StartsWith", "EndsWith") and len(e.function_data) == 1 and len(e.input) == 2:
+                return {"Function": {
+                    "function": {"StringExpr": name},
+                    "input": [_expr(v, x) for x in e.input],
+                }}
+            if name == "Contains" and len(e.function_data) == 3 and len(e.input) == 2:
+                return {"Function": {
+                    "function": {"StringExpr": {"Contains": {
+                        "literal": bool(e.function_data[1]),
+                        "strict": bool(e.function_data[2]),
+                    }}},
+                    "input": [_expr(v, x) for x in e.input],
+                }}
+        elif head.startswith("TemporalFunction.") and len(e.function_data) == 1 and len(e.input) == 1:
             return {"Function": {
-                "function": {"Boolean": name.split(".")[1]}, "input": [_expr(v, e.input[0])]
+                "function": {"TemporalExpr": head.split(".")[1]},
+                "input": [_expr(v, e.input[0])],
+            }}
+        elif head == "StructFunction.FieldByName" and len(e.function_data) == 2 and len(e.input) == 1:
+            return {"Function": {
+                "function": {"StructExpr": {"FieldByName": e.function_data[1]}},
+                "input": [_expr(v, e.input[0])],
             }}
     raise Unsupported
 
@@ -71,7 +143,8 @@ def _batches(plan, advice=None):
     # The finish can project or slice the intermediate output.
     def source(columns, predicate, n_rows, batch_size):
         stream = plan.start(advice)
-        for batch in stream:
+        chunks = iter(lambda: stream.next_batch(batch_size or 65536), None)
+        for batch in chunks:
             df = pl.DataFrame(batch)
             if columns is not None:
                 df = df.select(pl.selectors.by_name(columns))
@@ -161,6 +234,7 @@ def _semi(v, node, schema):
 def _measure_argument(v, agg):
     i = agg.arguments[0]
     arg = v.view_expression(i)
+    expected_opts = None if agg.name in ("mean", "n_unique") else False
     if isinstance(arg, ex.Filter):
         value = _expr(v, arg.input)
         if not _has_column(value):
@@ -168,10 +242,10 @@ def _measure_argument(v, agg):
         if agg.name == "count" and agg.options is True and "Column" in value:
             # len includes nulls. Count a non-null literal on each matching row.
             value = {"Literal": {"Scalar": {"Int32": 1}}}
-        elif agg.options is not False:
+        elif agg.options is not expected_opts:
             raise Unsupported
         return {"Filter": {"input": value, "by": _expr(v, arg.by)}}
-    if agg.options is not False:
+    if agg.options is not expected_opts:
         raise Unsupported
     if isinstance(arg, ex.Ternary):
         other = v.view_expression(arg.falsy)
@@ -201,6 +275,16 @@ def _aggregate(v, node, schema, top=None):
     else:
         aggs = node.expr
 
+    if not keys and len(aggs) == 1:
+        e = v.view_expression(aggs[0].node)
+        if isinstance(e, ex.Agg) and e.name == "n_unique" and len(e.arguments) == 1:
+            argument = _measure_argument(v, e)
+            if not _has_column(argument):
+                raise Unsupported
+            dtype = schema[aggs[0].output_name]
+            frame = _batches(_prepare(v, node.input, {"Aggregate": dict(keys=[argument], measures=[])}))
+            return frame.select(pl.col("k0").n_unique().cast(dtype).alias(aggs[0].output_name))
+
     measures = []
     finish = []
 
@@ -218,19 +302,54 @@ def _aggregate(v, node, schema, top=None):
             argument = _measure_argument(v, e)
             if not _has_column(argument):
                 raise Unsupported
-            part = partial(e.name, argument)
-            if e.name == "count":
-                value = part.sum().cast(dtype)
-            elif e.name == "sum" and dtype.is_integer():
-                value = part.sum().cast(dtype, wrap_numerical=True)
-            elif e.name in ("min", "max") and not dtype.is_nested():
-                value = part.min() if e.name == "min" else part.max()
-                if dtype.is_float():
-                    # A group with only NaNs and nulls has no numeric extremum.
-                    present = partial("count", argument).sum() > 0
-                    value = value.fill_null(pl.when(present).then(pl.lit(float("nan"), dtype)))
+            if e.name == "mean" and dtype.is_float():
+                v.set_node(node.input)
+                arg_dtype = v.get_dtype(e.arguments[0])
+                sum_arg = argument
+                if arg_dtype.is_integer():
+                    if "Filter" in argument:
+                        sum_arg = {"Filter": {
+                            "input": {"Cast": {
+                                "expr": argument["Filter"]["input"],
+                                "dtype": {"Literal": "Float64"},
+                                "options": "Strict",
+                            }},
+                            "by": argument["Filter"]["by"],
+                        }}
+                    else:
+                        sum_arg = {"Cast": {
+                            "expr": argument,
+                            "dtype": {"Literal": "Float64"},
+                            "options": "Strict",
+                        }}
+                elif arg_dtype.is_decimal():
+                    if arg_dtype.precision is None or arg_dtype.precision > 18:
+                        raise Unsupported
+                elif not arg_dtype.is_float():
+                    raise Unsupported
+                s = partial("sum", sum_arg).sum()
+                if arg_dtype.is_decimal():
+                    s = s.cast(pl.Float64)
+                n = partial("count", argument).sum()
+                value = pl.when(n > 0).then((s / n).cast(dtype))
             else:
-                raise Unsupported
+                part = partial(e.name, argument)
+                if e.name == "count":
+                    value = part.sum().cast(dtype)
+                elif e.name == "sum" and dtype.is_integer():
+                    value = part.sum().cast(dtype, wrap_numerical=True)
+                elif e.name == "sum" and dtype.is_float():
+                    value = part.sum().cast(dtype)
+                elif e.name == "sum" and dtype.is_decimal():
+                    value = part.sum()
+                elif e.name in ("min", "max") and not dtype.is_nested():
+                    value = part.min() if e.name == "min" else part.max()
+                    if dtype.is_float():
+                        # A group with only NaNs and nulls has no numeric extremum.
+                        present = partial("count", argument).sum() > 0
+                        value = value.fill_null(pl.when(present).then(pl.lit(float("nan"), dtype)))
+                else:
+                    raise Unsupported
         else:
             raise Unsupported
         finish.append(value.alias(agg.output_name))
@@ -359,6 +478,16 @@ def _rewrite(v, *, top_only=False):
                 return _batches(_prepare(v, node.input, {"Explode": spec}))
             case _:
                 raise Unsupported
+    if isinstance(node, ir.Distinct):
+        keep, subset, maintain_order, sliced = node.options
+        if keep != "any" or subset is not None or maintain_order or sliced is not None:
+            raise Unsupported
+        if any(dtype.is_nested() for dtype in schema.values()):
+            raise Unsupported
+        keys = [{"Column": name} for name in schema]
+        frame = _batches(_prepare(v, node.input, {"Aggregate": dict(keys=keys, measures=[])}))
+        groups = [pl.col(f"k{i}").alias(name) for i, name in enumerate(schema)]
+        return frame.select(groups).unique()
     if isinstance(node, ir.GroupBy) or (
         isinstance(node, ir.Select) and all(
             isinstance(v.view_expression(e.node), (ex.Agg, ex.Len)) for e in node.expr

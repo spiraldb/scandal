@@ -8,6 +8,7 @@ use vortex_array::{IntoArray, dtype::DType};
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 use vortex_array::arrays::{Primitive, ScalarFn};
+use vortex_temporal::datetime::{Date, TimeUnit};
 use vortex_array::match_each_integer_ptype;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::{compare::Compare, operators::CompareOperator};
@@ -304,7 +305,26 @@ impl Domain {
     }
 
     pub(super) fn integer_bounds(&self) -> Option<(i128, i128)> {
-        let key = |bound: &Option<Scalar>| bound.as_ref()?.as_primitive_opt()?.pvalue()?.as_i128();
+        let key = |bound: &Option<Scalar>| {
+            let scalar = bound.as_ref()?;
+            if let Some(p) = scalar.as_primitive_opt() {
+                return p.pvalue()?.as_i128();
+            }
+            let ext = scalar.as_extension_opt()?;
+            let DType::Extension(ext_dtype) = scalar.dtype() else {
+                return None;
+            };
+            if !ext_dtype
+                .metadata_opt::<Date>()
+                .is_some_and(|u| *u == TimeUnit::Days)
+            {
+                return None;
+            }
+            ext.to_storage_scalar()
+                .as_primitive_opt()?
+                .pvalue()?
+                .as_i128()
+        };
         let (lo, hi) = (key(&self.lo)?, key(&self.hi)?);
         (lo <= hi).then_some((lo, hi))
     }

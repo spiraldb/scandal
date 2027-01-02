@@ -9,6 +9,8 @@ mod dynamic;
 pub mod ffi;
 mod format;
 mod free;
+#[cfg(feature = "gather")]
+mod gather;
 mod load;
 mod merger;
 mod plan;
@@ -27,6 +29,8 @@ pub use dynamic::*;
 pub use ffi::*;
 pub use format::*;
 pub use free::*;
+#[cfg(feature = "gather")]
+pub use gather::*;
 pub use load::*;
 pub use merger::*;
 pub use plan::*;

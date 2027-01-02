@@ -13,10 +13,10 @@ use vortex::array::match_each_integer_ptype;
 use vortex::array::scalar_fn::builtin::get_item::GetItem;
 use vortex::array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex::buffer::{BitBuffer, BitBufferMut};
-use vortex::dtype::{DType, Nullability};
+use vortex::dtype::{DType, Nullability, PType};
 use vortex::error::{VortexResult, vortex_ensure};
 use vortex::expr::{BoundExpression, Expression};
-use vortex::extension::datetime::Date;
+use vortex::extension::datetime::{Date, TimeUnit};
 use vortex::mask::Mask;
 use vortex::session::VortexSession;
 use vortex::session::registry::CachedId;
@@ -80,18 +80,28 @@ pub(super) fn bind(expr: &ExpressionRef, column: &Expression) -> Option<Expressi
 /// DuckDB marks a range only when the prefix bitmap excludes every key.
 /// The hash join checks all candidates if the handle or a cast is unavailable.
 pub(crate) fn bitmap(expr: &BoundExpression, _: &VortexSession) -> Option<MayContain> {
-    let &Options {
+    let Options {
         id,
-        key: DType::Primitive(key, _),
+        key,
         drop_nulls,
         supports_range,
-    } = expr.as_opt::<JoinFilter>()?
-    else {
-        return None;
-    };
+    } = expr.as_opt::<JoinFilter>()?;
     if !supports_range || (!drop_nulls && expr.child(0).dtype().is_nullable()) {
         return None;
     }
+    let key = match key {
+        DType::Primitive(key, _) => *key,
+        DType::Extension(ext)
+            if ext
+                .metadata_opt::<Date>()
+                .is_some_and(|u| *u == TimeUnit::Days)
+                && matches!(ext.storage_dtype(), DType::Primitive(PType::I32, _)) =>
+        {
+            PType::I32
+        }
+        _ => return None,
+    };
+    let id = *id;
     let lookup: MayContain = match_each_integer_ptype!(key, |T| {
         Box::new(move |lo: i128, hi: i128| {
             let (Ok(lo), Ok(hi)) = (T::try_from(lo), T::try_from(hi)) else {

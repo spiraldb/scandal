@@ -32,6 +32,7 @@ use crate::duckdb::duckdb_vector_size;
 use vortex::session::VortexSession;
 
 pub(crate) use self::readers::Reader;
+use crate::convert::opaque;
 use crate::cpp;
 use crate::duckdb::BindResultRef;
 use crate::duckdb::DataChunkRef;
@@ -264,6 +265,7 @@ pub(crate) fn table_scan_scan(
     let Some(worker) = &mut local.worker else {
         return Ok(ReaderScan::Finished);
     };
+    let _cache_scope = opaque::enter_cache(&global.cache);
     let result = match (&global.engine, worker) {
         (Engine::Metadata(state), LocalWorker::Metadata) => state.emit(chunk),
         (Engine::Scan(host), LocalWorker::Scan(worker)) => match &host.output {
