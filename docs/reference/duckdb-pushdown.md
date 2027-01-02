@@ -50,7 +50,7 @@ Natively translated expressions in [Projections](#projections) and [Filters](#fi
 | Comparisons and logic | `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] DISTINCT FROM`, `BETWEEN`, `IN`, `NOT IN`, `IS [NOT] NULL`, `NOT`, `AND`, `OR` |
 | Strings | Case-sensitive `LIKE`/`NOT LIKE`, `contains`, `prefix`, `strlen` |
 | Lists and structs | One-argument `len`, `length`, `array_length` on `LIST` or `ARRAY`, `struct_extract`, integer `list_count` and `list_sum` as described below |
-| Casts and spatial | Infallible integer-to-integer casts, decimal widening, decimal through precision 18 to `DOUBLE`, native Vortex spatial calls |
+| Casts and spatial | Infallible integer-to-integer casts, decimal widening, decimal up to precision 15 to `DOUBLE`, native Vortex spatial calls |
 
 `IN` and `NOT IN` require literal lists. `LIKE`, `NOT LIKE`, `contains`, and `prefix` require a constant pattern on `VARCHAR`.
 
