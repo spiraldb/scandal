@@ -2,6 +2,8 @@
 
 from collections import defaultdict
 from contextvars import ContextVar
+from datetime import date, datetime
+from decimal import Decimal
 from weakref import ref
 
 import polars as pl
@@ -84,21 +86,48 @@ def _local(v, index, *, grouped=False):
     if isinstance(expr, ex.Column):
         return True
     if isinstance(expr, ex.Literal):
-        return type(expr.value) in (int, float, str, bool)
+        return (
+            isinstance(expr.value, (int, float, str, bool, date, datetime, Decimal, list, pl.Series))
+            or type(expr.value).__name__ == "PySeries"
+        )
     if isinstance(expr, ex.Cast) and expr.options == 1 and expr.dtype == pl.Float64:
         return _local(v, expr.expr, grouped=grouped)
     if grouped:
         if isinstance(expr, ex.Len):
             return True
         if isinstance(expr, ex.Agg):
-            if expr.name not in ("sum", "min", "max", "count", "n_unique") or len(expr.arguments) != 1:
+            if expr.name not in ("sum", "min", "max", "count", "n_unique", "mean") or len(expr.arguments) != 1:
                 return False
             # A decimal sum reports overflow, also for a group no join needs.
             if expr.name == "sum" and v.get_dtype(expr.arguments[0]).is_decimal():
                 return False
             return _local(v, expr.arguments[0])
-    if isinstance(expr, ex.Function) and expr.function_data[0] == "dynamic_pred":
-        return all(_local(v, arg) for arg in expr.input)
+    if isinstance(expr, ex.Function) and expr.function_data:
+        head = str(expr.function_data[0])
+        if (
+            expr.function_data[0] == "dynamic_pred"
+            or head in (
+                "BooleanFunction.IsNull", "BooleanFunction.IsNotNull",
+                "BooleanFunction.IsNan", "BooleanFunction.IsNotNan",
+                "BooleanFunction.Not", "BooleanFunction.IsIn", "BooleanFunction.IsBetween",
+                "StringFunction.StartsWith", "StringFunction.EndsWith",
+                "StringFunction.LenBytes", "StringFunction.LenChars",
+                "StringFunction.ToLowercase", "StringFunction.ToUppercase",
+            )
+            or (
+                head == "StringFunction.Slice"
+                and (
+                    len(expr.input) == 2
+                    or (
+                        len(expr.input) == 3
+                        and isinstance((length := v.view_expression(expr.input[2])), ex.Literal)
+                        and (length.value is None or (type(length.value) is int and length.value >= 0))
+                    )
+                )
+            )
+            or (head == "StringFunction.Contains" and len(expr.function_data) == 3 and expr.function_data[1])
+        ):
+            return all(_local(v, arg, grouped=grouped) for arg in expr.input)
     if isinstance(expr, ex.BinaryExpr):
         op = str(expr.op).removeprefix("Operator.")
         if op in ("Eq", "NotEq", "Lt", "LtEq", "Gt", "GtEq", "And", "Or") or (
@@ -161,6 +190,11 @@ class _Graph:
             return fields if node.slice is None and all(_local(v, e.node) for e in node.by_column) else {}
         if isinstance(node, ir.Filter):
             return fields if _local(v, node.predicate.node) else {}
+        if isinstance(node, ir.HStack):
+            if not all(_local(v, e.node) for e in node.exprs):
+                return {}
+            overwritten = {e.output_name for e in node.exprs}
+            return {k: origin for k, origin in fields.items() if k not in overwritten}
         if isinstance(node, ir.GroupBy):
             if not _group(v, node):
                 return {}

@@ -115,6 +115,8 @@ class Pushdown(unittest.TestCase):
         self.compare(lambda q: q.head(30).sort("id", descending=True).head(7), pushed=False)
         self.compare(lambda q: q.sort(col("id") % 17, "id").head(9), pushed=False)
         self.compare(lambda q: q.filter(col("s").str.contains("d$")).sort("id").head(8),
+                     pushed=True)
+        self.compare(lambda q: q.filter(col("s").str.len_bytes() > 2).sort("id").head(8),
                      pushed=False)
 
     def test_partial_aggregates(self):
@@ -131,7 +133,12 @@ class Pushdown(unittest.TestCase):
             self.compare(lambda q: q.filter(pred).group_by("k").agg(aggs).sort("k"))
         self.compare(lambda q: q.group_by("s", "f").agg(col("i").sum()), ordered=False)
         self.compare(lambda q: q.group_by("s", maintain_order=True).len(), pushed=False)
-        self.compare(lambda q: q.select(col("f").sum()), pushed=False)
+        self.compare(lambda q: q.select(col("f").sum()), pushed=True)
+        self.compare(lambda q: q.select(col("f").mean()), pushed=True)
+        self.compare(lambda q: q.select(col("i").mean()), pushed=True)
+        self.compare(lambda q: q.select(col("k").n_unique()), pushed=True)
+        self.compare(lambda q: q.select("s").unique().sort("s"), pushed=True)
+        self.compare(lambda q: q.select(col("f").median()), pushed=False)
 
     def test_conditional_aggregates(self):
         test = col("k") > 1

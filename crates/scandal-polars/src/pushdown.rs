@@ -6,8 +6,8 @@ use scandal::condition::Advice;
 use scandal::fields::Path;
 use scandal::kernel::group_by::group_by_field_names;
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, Emit, FieldOrdinal, FloatOrder, IntegerSum, RowSet, SumWidth,
-    UnnestNullHandling, UnnestSpec,
+    AggRequest, AggregateFnVTableExt, Emit, FieldOrdinal, FloatOrder, IntegerSum, NullableSum,
+    RowSet, SumWidth, UnnestNullHandling, UnnestSpec,
 };
 use scandal::scan::{OrderKey, Query, TopN, Wanted};
 use serde::Deserialize;
@@ -249,6 +249,27 @@ impl Table {
                             "min" => Min.bind(NumericalAggregateOpts::skip_nans()),
                             "max" => Max.bind(NumericalAggregateOpts::skip_nans()),
                             "sum" if input.dtype().is_int() => IntegerSum.bind(SumWidth::Wrapping),
+                            "sum" if input.dtype().is_float() => {
+                                return Some(
+                                    AggRequest::expr(
+                                        input,
+                                        NullableSum.bind(NumericalAggregateOpts::include_nans()),
+                                    )
+                                    .with_float_reassociation(),
+                                );
+                            }
+                            "sum" if matches!(input.dtype(), DType::Decimal(d, _) if d.precision() <= 18) =>
+                            {
+                                let req = AggRequest::expr(
+                                    input,
+                                    NullableSum.bind(NumericalAggregateOpts::default()),
+                                );
+                                if !matches!(req.partial_dtype(), Some(DType::Decimal(d, _)) if d.precision() <= 38)
+                                {
+                                    return None;
+                                }
+                                return Some(req);
+                            }
                             _ => return None,
                         };
                         Some(AggRequest::expr(input, func))
