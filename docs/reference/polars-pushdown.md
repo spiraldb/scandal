@@ -72,7 +72,7 @@ INFO: parquet
 
 - The filter must be row-separable, with no window functions (`.over(...)`) or reductions (`.mean()`).
 - Supported literals: `String`, `Boolean`, integers up to 64 bits, `Float32`, `Float64`, `Date`, `Datetime` (`ms`, `us`, `ns`), and `Decimal` up to precision 38.
-- Comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) require compatible types, plus non-overflowing decimal widening casts against integer or decimal literals.
+- Comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) require compatible types, including decimal widening casts against integer or decimal literals. The adapter binds both sides at a common scale. Decimal casts to `Float64` push down for scales 0 through 22, where the power of ten is exact. [ScanDAL compiles the threshold](../internals/evidence.md#why-in-asks-for-more-proof) in the stored decimal type.
 - Boolean and range tests: `&`, `|`, `~`, `is_null`, `is_not_null`, `is_nan`, `is_not_nan`, and `is_between` in any `closed` mode.
 - Membership tests: `is_in` on a non-list column against a matching-type literal list or single-element imploded `Series`, with either `nulls_equal` setting.
 - Arithmetic and structs: same-type integer or float `+`, `-`, `*`, and `.struct.field("name")`.
