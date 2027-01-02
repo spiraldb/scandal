@@ -69,3 +69,23 @@ mod s3_test;
 mod spatial_pushdown_test;
 #[cfg(test)]
 mod vortex_scan_test;
+
+use crate::Connection;
+use vortex::error::VortexResult;
+
+fn explain_plan(conn: &Connection, sql: &str) -> VortexResult<String> {
+    let mut plan = String::new();
+    for chunk in conn.query(&format!("EXPLAIN {sql}"))? {
+        for i in 0..chunk.len() {
+            plan.push_str(
+                chunk
+                    .get_vector(1)
+                    .get_value(i, chunk.len())
+                    .unwrap()
+                    .as_string()
+                    .as_str(),
+            );
+        }
+    }
+    Ok(plan)
+}

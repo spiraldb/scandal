@@ -18,11 +18,11 @@ use vortex_spatial::extension::Dimension;
 use vortex_spatial::extension::Point;
 use vortex_spatial::extension::SpatialMetadata;
 
+use super::explain_plan;
 use super::load_spatial;
 use crate::DatabaseExt;
 use crate::RUNTIME;
 use crate::SESSION;
-use crate::cpp::duckdb_string_t;
 use crate::duckdb::Connection;
 use crate::duckdb::Database;
 
@@ -81,11 +81,10 @@ fn native_point_file(crs: Option<&str>) -> NamedTempFile {
     })
 }
 
-/// An in-memory database with the Vortex extension initialized, `spatial` loaded, and the
+/// An in-memory database with the ScanDAL extension initialized, `spatial` loaded, and the
 /// spatial overrides registered.
 fn spatial_database() -> (Database, Connection) {
     let db = Database::open_in_memory().unwrap();
-    db.register_vortex_scan_replacement().unwrap();
     crate::initialize(&db).unwrap();
     let conn = db.connect().unwrap();
     load_spatial(&conn).unwrap();
@@ -103,26 +102,6 @@ fn query_i64(conn: &Connection, query: &str) -> i64 {
         .as_slice_with_len::<i64>(chunk.len().as_())[0]
 }
 
-/// The `EXPLAIN` physical plan of `query` as one string.
-fn explain_plan(conn: &Connection, query: &str) -> String {
-    let explain = conn.query(&format!("EXPLAIN {query}")).unwrap();
-    let mut plan = String::new();
-    for mut chunk in explain {
-        let len = chunk.len().as_();
-        let vec = chunk.get_vector_mut(1);
-        for value in unsafe { vec.as_slice_mut::<duckdb_string_t>(len) } {
-            let slice: &[u8] = unsafe {
-                std::slice::from_raw_parts(
-                    crate::cpp::duckdb_string_t_data(&raw mut *value) as _,
-                    crate::cpp::duckdb_string_t_length(*value) as usize,
-                )
-            };
-            plan.push_str(&String::from_utf8_lossy(slice));
-        }
-    }
-    plan
-}
-
 /// Check for a standalone filter operator in the DuckDB plan, not a filter inside the scan.
 fn has_residual_filter(plan: &str) -> bool {
     plan.split_whitespace()
@@ -134,7 +113,7 @@ fn has_residual_filter(plan: &str) -> bool {
 fn assert_pushed(conn: &Connection, table: &str, filter: &str, expected: i64) {
     let query = format!("SELECT count(*) FROM {table} WHERE {filter}");
     assert_eq!(query_i64(conn, &query), expected);
-    let plan = explain_plan(conn, &query);
+    let plan = explain_plan(conn, &query).unwrap();
     assert!(
         !has_residual_filter(&plan),
         "filter was not pushed:\n{plan}"
@@ -151,7 +130,7 @@ fn assert_pushed(conn: &Connection, table: &str, filter: &str, expected: i64) {
 fn spatial_filter_pushes_on_file_scan(#[case] filter: &str, #[case] expected: i64) {
     let file = native_point_file(None);
     let (_db, conn) = spatial_database();
-    let table = format!("'{}'", file.path().to_string_lossy());
+    let table = format!("scandal_vortex('{}')", file.path().to_string_lossy());
     assert_pushed(&conn, &table, filter, expected);
 }
 
@@ -167,7 +146,7 @@ fn spatial_filter_pushes_through_view(#[case] filter: &str, #[case] expected: i6
     let file = native_point_file(None);
     let (_db, conn) = spatial_database();
     conn.query(&format!(
-        "CREATE VIEW points_v AS SELECT * FROM read_vortex('{}')",
+        "CREATE VIEW points_v AS SELECT * FROM scandal_vortex('{}')",
         file.path().to_string_lossy()
     ))
     .unwrap();
@@ -189,12 +168,12 @@ fn test_spatial_filter_respects_crs(
 ) {
     let file = native_point_file(Some(column_crs));
     let (_db, conn) = spatial_database();
-    let table = format!("'{}'", file.path().to_string_lossy());
+    let table = format!("scandal_vortex('{}')", file.path().to_string_lossy());
     let filter = format!("ST_Intersects(geometry, {point})");
     let query = format!("SELECT count(*) FROM {table} WHERE {filter}");
 
     assert_eq!(query_i64(&conn, &query), 1);
-    let plan = explain_plan(&conn, &query);
+    let plan = explain_plan(&conn, &query).unwrap();
     assert_eq!(
         has_residual_filter(&plan),
         expects_residual_filter,

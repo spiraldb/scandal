@@ -3,7 +3,7 @@
 use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS as IO;
 use std::sync::atomic::Ordering;
 
-use super::{Database, VortexResult, assert_same, rows, tempdir};
+use super::{Database, VortexResult, assert_same, fixture, rows, tempdir};
 
 #[test]
 fn limit_counts_matches_across_files_and_leaves_offset_to_duckdb() -> VortexResult<()> {
@@ -18,10 +18,11 @@ fn limit_counts_matches_across_files_and_leaves_offset_to_duckdb() -> VortexResu
     let path = dir.path().display();
     for format in ["parquet", "vortex"] {
         for n in 0..3 {
-            conn.query(&format!(
-                "COPY (SELECT * FROM native WHERE id // 40000 = {n}) \
-                 TO '{path}/{n}.{format}' (FORMAT {format})"
-            ))?;
+            fixture(
+                &conn,
+                &format!("SELECT * FROM native WHERE id // 40000 = {n}"),
+                &format!("{path}/{n}.{format}"),
+            )?;
         }
         let source = format!("scandal_{format}('{path}/*.{format}')");
         // Equal-valued matches make the answer independent of parallel delivery order.

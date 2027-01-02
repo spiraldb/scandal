@@ -2,8 +2,15 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use vortex::error::VortexExpect;
-#[cfg(test)]
+#[cfg(any(test, feature = "_test-harness"))]
 use vortex::error::VortexResult;
+
+#[cfg(feature = "_test-harness")]
+use crate::convert::{FromLogicalType, data_chunk_to_vortex};
+#[cfg(feature = "_test-harness")]
+use vortex::array::{ArrayRef, IntoArray, arrays::ChunkedArray};
+#[cfg(feature = "_test-harness")]
+use vortex::dtype::{DType, FieldName, Nullability, StructFields};
 
 use crate::cpp;
 use crate::cpp::DUCKDB_TYPE;
@@ -26,6 +33,30 @@ lifetime_wrapper! {
 }
 
 impl QueryResult {
+    /// Collect a test fixture, retaining the schema of empty results.
+    #[cfg(feature = "_test-harness")]
+    pub fn into_array(self) -> VortexResult<ArrayRef> {
+        let fields = (0..self.column_count())
+            .map(|i| {
+                // DuckDB returns an owned logical type for each result column.
+                let ty =
+                    unsafe { LogicalType::own(cpp::duckdb_column_logical_type(self.as_ptr(), i)) };
+                Ok((
+                    FieldName::from(self.column_name(usize::try_from(i)?)?),
+                    DType::from_logical_type(&ty, Nullability::Nullable)?,
+                ))
+            })
+            .collect::<VortexResult<StructFields>>()?;
+        let chunks = self
+            .into_iter()
+            .map(|chunk| data_chunk_to_vortex(fields.names(), &chunk))
+            .collect::<VortexResult<Vec<_>>>()?;
+        Ok(
+            ChunkedArray::try_new(chunks, DType::Struct(fields, Nullability::NonNullable))?
+                .into_array(),
+        )
+    }
+
     /// Create a new `QueryResult` from a `duckdb_result`.
     ///
     /// Takes ownership of the result and will destroy it on drop.
@@ -55,7 +86,7 @@ impl QueryResultRef {
     }
 
     /// Get the name of a column by index.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "_test-harness"))]
     pub fn column_name(&self, col_idx: usize) -> VortexResult<&str> {
         unsafe {
             use std::ffi::CStr;

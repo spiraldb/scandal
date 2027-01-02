@@ -11,7 +11,7 @@ mod scalar;
 mod table_filter;
 mod vector;
 
-#[cfg(any(test, feature = "_extension"))]
+#[cfg(any(test, any(feature = "_extension", feature = "_test-harness")))]
 pub use dtype::FromLogicalType;
 pub use expr::PushedAggregate;
 pub use expr::can_push_expression;
@@ -25,5 +25,5 @@ pub use table_filter::FilterConjuncts;
 pub use table_filter::try_from_table_filter;
 pub(crate) use table_filter::try_from_v2_virtual_column_filter;
 pub use table_filter::try_from_virtual_column_filter;
-#[cfg(feature = "_extension")]
+#[cfg(any(feature = "_extension", feature = "_test-harness"))]
 pub use vector::data_chunk_to_vortex;

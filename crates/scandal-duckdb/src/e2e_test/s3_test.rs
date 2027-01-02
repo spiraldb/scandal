@@ -1,41 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use crate::DatabaseExt;
+//! VORTEX_DUCKDB_S3_URI names a file with the rows of
+//! SELECT i AS id, i * 2 AS doubled FROM range(1000) t(i).
+
 use crate::duckdb::Connection;
 use crate::duckdb::Database;
 
 fn s3_uri() -> String {
-    std::env::var("VORTEX_DUCKDB_S3_URI")
-        .expect("VORTEX_DUCKDB_S3_URI must be set")
-        .trim_end_matches('/')
-        .to_string()
+    std::env::var("VORTEX_DUCKDB_S3_URI").expect("VORTEX_DUCKDB_S3_URI must be set")
 }
 
 fn database_connection() -> Connection {
     let db = Database::open_in_memory().unwrap();
-    db.register_vortex_scan_replacement().unwrap();
     crate::initialize(&db).unwrap();
-    db.connect().unwrap()
+    let conn = db.connect().unwrap();
+    conn.query("LOAD httpfs").unwrap();
+    conn
 }
 
 #[test]
 #[ignore = "requires an S3 endpoint"]
-fn s3_roundtrip() {
-    let uri = format!("{}/write_then_read.vortex", s3_uri());
-
-    let writer = database_connection();
-    writer
-        .query(&format!(
-            "COPY (SELECT i AS id, i * 2 AS doubled FROM range(1000) t(i)) \
-             TO '{uri}' (FORMAT VORTEX)"
-        ))
-        .expect("COPY TO s3 should succeed");
-
+fn s3_scan() {
+    let uri = s3_uri();
     let reader = database_connection();
     let mut actual = Vec::new();
     for chunk in reader
-        .query(&format!("SELECT id, doubled FROM '{uri}'"))
+        .query(&format!("SELECT id, doubled FROM scandal_vortex('{uri}')"))
         .unwrap()
     {
         let len = usize::try_from(chunk.len()).unwrap();
@@ -56,19 +47,12 @@ fn s3_roundtrip() {
 #[test]
 #[ignore = "requires an S3 endpoint"]
 fn s3_read_with_filter() {
-    let uri = format!("{}/read_with_filter.vortex", s3_uri());
-
+    let uri = s3_uri();
     let conn = database_connection();
-    conn.query(&format!(
-        "COPY (SELECT i AS id, i * 2 AS doubled FROM range(1000) t(i)) \
-         TO '{uri}' (FORMAT VORTEX)"
-    ))
-    .expect("COPY TO s3 should succeed");
-
     let mut actual = Vec::new();
     for chunk in conn
         .query(&format!(
-            "SELECT id FROM '{uri}' WHERE id >= 250 AND doubled = id * 2"
+            "SELECT id FROM scandal_vortex('{uri}') WHERE id >= 250 AND doubled = id * 2"
         ))
         .unwrap()
     {

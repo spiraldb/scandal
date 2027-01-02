@@ -48,6 +48,9 @@ mod cpp {
     pub use scandal_duckdb_adapter::extension::cpp::*;
     include!("cpp.rs");
 }
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
 mod copy;
 #[cfg(test)]
 mod e2e_test;
