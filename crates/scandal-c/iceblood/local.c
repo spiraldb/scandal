@@ -173,25 +173,20 @@ static bool listing_load(local *h, size_t i, uint64_t size, scandal_buffer *buf)
 #include "remote.h"
 #endif
 
-static void free_resources(ib_session *s) {
+void ibsc_free(ib_session *s) {
     scandal_memory_free(s->memory);
     scandal_host_free(s->host);
-}
-
-void ibsc_free(ib_session *s) {
-    free_resources(s);
     scandal_formats_free(s->formats);
     scandal_session_free(s->session);
     free(s);
 }
 
-static bool init_resources(ib_session *s, size_t budget) {
+static bool init_host(ib_session *s) {
     scandal_callbacks callbacks = {
         .context = &s->wake, .clock = now, .notify = wake_all, .reader = wake_all
     };
     s->host = scandal_host_new(&callbacks, NULL);
-    s->memory = scandal_memory_new(budget, NULL, NULL);
-    return s->host && s->memory;
+    return s->host != NULL;
 }
 
 ib_session *ibsc_session(size_t budget) {
@@ -206,7 +201,8 @@ ib_session *ibsc_session(size_t budget) {
     scandal_allocator allocator = {.allocate = allocate, .deallocate = release};
     s->session = scandal_session_new(&allocator, NULL);
     s->formats = scandal_iceblood_formats_default();
-    if (!s->session || !init_resources(s, budget) || !s->formats || ibq_register(s->session)) {
+    s->memory = scandal_memory_new(budget, NULL, NULL);
+    if (!s->session || !s->memory || !init_host(s) || !s->formats || ibq_register(s->session)) {
         ibsc_free(s);
         return NULL;
     }
@@ -341,7 +337,7 @@ void ibsc_close(local *h) {
     free(h->bound);
     free(h->name);
     if (h->execution) {
-        free_resources(h->execution);
+        scandal_host_free(h->execution->host);
         free(h->execution);
     }
     free(h);
@@ -416,28 +412,52 @@ fail:
     return NULL;
 }
 
-static bool discover(local *h);
+typedef struct {
+    ib_session *app;
+    scandal_memory *memory;
+} ib_run;
 
-// Published bindings have already been discovered. A late read can instead
-// supply a private, freshly opened file when the first occurrence changed.
-// Only the plan and the open file description are shared across scans.
-local *ibsc_scan(local *bound, size_t budget, uint64_t capacity, uint64_t files) {
-    if (!bound || !bound->app || !files || files > SCANDAL_MAX_FILES || !discover(bound))
+ib_run *ibsc_run(ib_session *app, size_t budget) {
+    if (!app) return NULL;
+    ib_run *run = malloc(sizeof(*run));
+    if (!run) return NULL;
+    run->app = app;
+    run->memory = scandal_memory_new(budget, NULL, NULL);
+    if (!run->memory) {
+        free(run);
         return NULL;
+    }
+    return run;
+}
+
+void ibsc_run_free(ib_run *run) {
+    scandal_memory_free(run->memory);
+    free(run);
+}
+
+// Blood joins all scans before releasing the run. Each execution has a
+// private wake target and transport, even when it borrows the same binding.
+local *ibsc_scan(local *bound, ib_run *run, uint64_t capacity, uint64_t files) {
+    if (!run || !files || files > SCANDAL_MAX_FILES) return NULL;
+    if (bound && (bound->app != run->app || !bound->plan)) return NULL;
     ib_session *s = calloc(1, sizeof(*s));
     if (!s) return NULL;
-    s->session = bound->app->session;
-    s->formats = bound->app->formats;
+    s->session = run->app->session;
+    s->formats = run->app->formats;
+    s->memory = run->memory;
     local *h = NULL;
-    if (init_resources(s, budget))
-        h = files > 1 ? ibsc_listing(s, capacity) : calloc(1, sizeof(*h));
+    if (init_host(s))
+        h = !bound || files > 1 ? ibsc_listing(s, capacity) : calloc(1, sizeof(*h));
     if (!h) {
-        free_resources(s);
+        scandal_host_free(s->host);
         free(s);
         return NULL;
     }
     h->execution = s;
     h->fd = -1;
+    // A late read can exclude the file used for binding. Submit all remaining
+    // occurrences together, including a singleton, through the listing driver.
+    if (!bound) return h;
     h->size = bound->size;
     h->pending = scandal_plan_clone(bound->plan);
     if (!h->pending) goto fail;

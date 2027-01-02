@@ -44,9 +44,12 @@ static void check_schema(ib_session *session, const char *path) {
     }
     assert(user && phrase && event);
     local *bound = h;
-    h = ibsc_scan(bound, 1 << 24, 1, 1);
-    local *other = ibsc_scan(bound, 1 << 24, 1, 1);
+    ib_run *run = ibsc_run(session, 1 << 24);
+    assert(run);
+    h = ibsc_scan(bound, run, 1, 1);
+    local *other = ibsc_scan(bound, run, 1, 1);
     assert(h && other && h->wake != other->wake && h->stats.reads == bound->stats.reads);
+    assert(h->config.resources.memory == other->config.resources.memory);
     assert(!ibsc_request(other, 1) && ibsc_next(other, 1) == -3);
     assert(!other->stats.reads && ibsc_whole(other) == ibsc_whole(bound));
     ibsc_cancel(other);
@@ -59,6 +62,7 @@ static void check_schema(ib_session *session, const char *path) {
     // ClickBench hits are from 2013.
     assert(value >= INT64_C(1356998400000000) && value < INT64_C(1388534400000000));
     ibsc_close(h);
+    ibsc_run_free(run);
 }
 
 // Compare merged EventDate extrema with the units exported by a flat scan.
@@ -116,9 +120,10 @@ static void check_shared_count(const char *path, uint64_t rows) {
     ib_session *s = ibsc_session(1 << 24);
     assert(s);
     local *bound = ibsc_open(s, path, strlen(path));
-    assert(bound);
+    ib_run *run = ibsc_run(s, 1 << 24);
+    assert(run && bound && discover(bound));
     for (int cancel = 0; cancel <= 1; ++cancel) {
-        local *h = ibsc_scan(bound, 1 << 24, 1, 3);
+        local *h = ibsc_scan(bound, run, 1, 3);
         assert(h && ibsc_whole(bound) == rows);
         for (int i = 1; i < 3; ++i) assert(!ibsc_add(h, path, strlen(path)));
         assert(!ibsc_finish(h) && !ibsc_request(h, 1) && !ibsc_workers(h, 2));
@@ -145,7 +150,7 @@ static void check_shared_count(const char *path, uint64_t rows) {
     }
     ibsc_close(bound);
     // A peer may see a stale bar after the leader tightens it.
-    local *h = ibsc_listing(s, 1);
+    local *h = ibsc_scan(NULL, run, 1, 1);
     assert(h && !ibsc_add(h, path, strlen(path)) && !ibsc_finish(h));
     assert(!ibsc_project(h, (const uint8_t *)"SearchPhrase", 12, NULL, 0));
     assert(!ibsc_workers(h, 2));
@@ -163,6 +168,7 @@ static void check_shared_count(const char *path, uint64_t rows) {
     ibsc_close(h);
     assert(ibsc_next(peer, 127) == -1 && ibsc_next(peer, 127) == -1);
     ibsc_close(peer);
+    ibsc_run_free(run);
     ibsc_free(s);
 }
 
