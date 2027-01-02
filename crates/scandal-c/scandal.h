@@ -413,6 +413,8 @@ scandal_cardinality scandal_estimate_distinct(const scandal_estimate *, size_t f
 bool scandal_estimate_rejects_null(const scandal_estimate *, size_t field);
 void scandal_estimate_free(scandal_estimate *);
 
+/* Retain the same plan and session in a new handle. Free each handle independently. */
+scandal_plan *scandal_plan_clone(const scandal_plan *);
 void scandal_plan_free(scandal_plan *);
 
 /* ==== The query ==== */

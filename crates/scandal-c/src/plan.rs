@@ -90,6 +90,12 @@ impl From<scandal_count> for Count {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn scandal_plan_clone(p: *const scandal_plan) -> *mut scandal_plan {
+    // SAFETY: The host lends a live plan for the duration of the clone.
+    unsafe { guard(|| owned(get(p).clone())) }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn scandal_plan_objects_len(p: *const scandal_plan) -> usize {
     // SAFETY: The host lends a live plan.
     unsafe { guard(|| get(p).plan.objects().len()) }
