@@ -108,9 +108,21 @@ mod tests {
         let session = new_scan_session();
         let stored = DecimalDType::new(9, 2);
         let ty = DType::Decimal(stored, Nullability::Nullable);
-        let root = DType::struct_([("x", ty.clone())], Nullability::NonNullable);
+        let root = DType::struct_(
+            [("x", ty.clone()), ("s", DType::Utf8(Nullability::Nullable))],
+            Nullability::NonNullable,
+        );
         let float = r#"{"Function":{"function":{"Boolean":"Not"},"input":[{"BinaryExpr":{"left":{"Cast":{"expr":{"Column":"x"},"dtype":{"Literal":"Float64"}}},"op":"GtEq","right":{"Literal":{"Scalar":{"Float64":-1.221}}}}}]}}"#;
-        for term in [term, float] {
+        let lex = r#"{"BinaryExpr":{
+            "left":{"BinaryExpr":{"left":{"Column":"x"},"op":"Lt","right":{"Literal":{"Scalar":{"Decimal":["-122",9,2]}}}}},
+            "op":"Or",
+            "right":{"BinaryExpr":{
+                "left":{"BinaryExpr":{"left":{"Column":"x"},"op":"Eq","right":{"Literal":{"Scalar":{"Decimal":["-122",9,2]}}}}},
+                "op":"And",
+                "right":{"Function":{"function":{"StringExpr":"StartsWith"},"input":[{"Column":"s"},{"Literal":{"Scalar":{"String":"ab"}}}]}}
+            }}
+        }}"#;
+        for (term, possible) in [(term, 2), (float, 2), (lex, 4)] {
             let (filter, residual) = bind(&[Some(term.into())], &root, &session, |_| None);
             assert!(residual.is_empty());
             let tests = Conditions::compile(&root, filter.as_ref(), &[])?;
@@ -131,7 +143,7 @@ mod tests {
                 .ok_or("missing decimal condition")?
                 .prove(0..6, &[(&FieldOrdinal(0).into(), &table)], &mut ctx)?;
             for row in 0..6 {
-                assert_eq!(proof.permits(row, true), row < 2);
+                assert_eq!(proof.permits(row, true), row < possible);
                 assert_eq!(proof.permits(row, false), row >= 2);
             }
         }
