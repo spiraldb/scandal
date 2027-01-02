@@ -1,8 +1,12 @@
 //! Expression safety and UTF-8 prefix comparisons.
 
+#[cfg(feature = "arrow")]
+mod rounded;
 pub mod utf8_prefix_in;
 
-pub use utf8_prefix_in::{Utf8PrefixIn, Utf8PrefixInOptions, next_utf8_prefix};
+#[cfg(feature = "arrow")]
+pub use rounded::RoundedFloat;
+pub use utf8_prefix_in::{Utf8PrefixIn, Utf8PrefixInOptions};
 
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar_fn::builtin::cast::{Cast, cast_is_infallible_for_values};

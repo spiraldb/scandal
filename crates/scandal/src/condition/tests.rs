@@ -1,3 +1,4 @@
+mod decimal;
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicI32, Ordering as Atomic};
 

@@ -7,7 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:vortex-arrow"]
+arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:vortex-arrow", "scandal-vortex-kernels/arrow"]
 gather = []
 audit = []
 counters = ["scandal-core/counts"]

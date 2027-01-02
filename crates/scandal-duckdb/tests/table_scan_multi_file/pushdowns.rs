@@ -5,6 +5,39 @@
 use super::{Database, VortexResult, assert_same, fixture, rows, tempdir};
 
 #[test]
+fn decimal_bounds_exclude_files_before_reading_values() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let path = dir.path().display();
+    conn.query("SET threads=1")?;
+    for i in 0..2 {
+        conn.query(&format!("COPY (SELECT (i + {i} * 100)::DECIMAL(8,2) AS d, i::VARCHAR AS s FROM range(16) t(i)) TO '{path}/{i}.parquet'"))?;
+    }
+    for predicate in [
+        "d::DECIMAL(12,3) > 50.001",
+        "d::DOUBLE > 50.001",
+        "d > 50 OR (d = 50 AND prefix(s, '1'))",
+    ] {
+        let sql = format!("SELECT d FROM scandal_parquet('{path}/*.parquet') WHERE {predicate}");
+        assert_eq!(rows(&conn, &sql)?.len(), 16);
+        let result = rows(&conn, &format!("EXPLAIN ANALYZE {sql}"))?;
+        let super::ExtractedValue::Varchar(plan) = &result[0][1] else {
+            return Err(super::vortex_err!("missing analyzed plan"));
+        };
+        for metric in ["files_excluded: 1 ", "rows_delivered: 16 "] {
+            assert!(plan.as_str().contains(metric), "{sql}: {}", plan.as_str());
+        }
+    }
+    let sql =
+        format!("SELECT d FROM scandal_parquet('{path}/*.parquet') WHERE d::DECIMAL(4,2) < 0");
+    let error = rows(&conn, &sql).unwrap_err().to_string();
+    assert!(error.contains("Conversion Error"), "{error}");
+    Ok(())
+}
+
+#[test]
 fn float_arithmetic_pushed_and_ilike_and_checked_int_arithmetic_stay_exact() -> VortexResult<()> {
     let dir = tempdir()?;
     let db = Database::open_in_memory()?;

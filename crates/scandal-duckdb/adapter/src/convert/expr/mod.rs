@@ -12,7 +12,7 @@ pub use self::functions::can_push_expression;
 pub use self::functions::try_from_projection_expression;
 pub(crate) use self::list::wide_list_sum;
 
-use self::functions::integer_cast;
+use self::functions::supported_cast;
 use self::functions::try_from_bound_function;
 
 use scandal::condition::membership::in_list_of;
@@ -246,9 +246,7 @@ fn try_from_expression_inner(
             // Group keys and measures are computed only after the filters.
             // A checked cast there (including DuckDB's key compression)
             // cannot run ahead of a guard. Filters must be infallible.
-            if (cast_inner.can_throw && !matches!(ctx, ConvertCtx::Measure(_)))
-                || !integer_cast(&cast_inner, target)
-            {
+            if !supported_cast(&cast_inner, target, matches!(ctx, ConvertCtx::Measure(_))) {
                 return Ok(None);
             }
             let Some(child) = try_from_expression_inner(cast_inner.child, ctx)? else {

@@ -3,12 +3,10 @@
 
 mod hash_lookup;
 pub(crate) use hash_lookup::bitmap;
-mod decimal;
 mod dynamic;
 mod membership;
 mod opaque;
 mod string_prefix;
-mod topk;
 
 #[cfg(test)]
 mod tests;
@@ -18,8 +16,8 @@ use arrow_schema::{DataType, Schema};
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, Result as DFResult, ScalarValue};
 use datafusion::execution::context::ExecutionProps;
+use datafusion::logical_expr::Expr;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion::logical_expr::{Expr, Operator};
 use datafusion::physical_expr::expressions::{
     Column as PhysicalColumn, Literal as PhysicalLiteral,
 };
@@ -35,7 +33,6 @@ use vortex_error::{VortexResult, vortex_bail};
 use vortex_expr::{Expression, and_collect};
 use vortex_session::VortexSession;
 
-use decimal::try_translate_decimal_cast_comparison;
 use dynamic::contains_dynamic_filter;
 pub use dynamic::{convert_dynamic_filter_to_vortex, dynamic_conjuncts};
 pub(crate) use membership::df_scalar_to_vortex_for_field;
@@ -243,13 +240,7 @@ fn translate_leaf(
         return substr_filter;
     }
     let Ok(Some(vx_expr)) = convert_table_expr(&remapped, table_schema, session) else {
-        return try_translate_decimal_cast_comparison(
-            &remapped,
-            table_schema,
-            table_dtype,
-            &ExpressionConverter::new(session.clone()),
-        )
-        .unwrap_or(TranslatedFilter::Unsupported);
+        return TranslatedFilter::Unsupported;
     };
     let Ok(bound) = vx_expr.bind(table_dtype) else {
         return TranslatedFilter::Unsupported;
@@ -353,18 +344,6 @@ const fn is_lossless_binary_cast(dt: &DataType) -> bool {
         dt,
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView
     )
-}
-
-const fn flip_operator(op: Operator) -> Option<Operator> {
-    match op {
-        Operator::Eq => Some(Operator::Eq),
-        Operator::NotEq => Some(Operator::NotEq),
-        Operator::Lt => Some(Operator::Gt),
-        Operator::LtEq => Some(Operator::GtEq),
-        Operator::Gt => Some(Operator::Lt),
-        Operator::GtEq => Some(Operator::LtEq),
-        _ => None,
-    }
 }
 
 /// Lower a physical expression whose columns refer to the table schema.

@@ -50,7 +50,7 @@ Natively translated expressions in [Projections](#projections) and [Filters](#fi
 | Comparisons and logic | `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] DISTINCT FROM`, `BETWEEN`, `IN`, `NOT IN`, `IS [NOT] NULL`, `NOT`, `AND`, `OR` |
 | Strings | Case-sensitive `LIKE`/`NOT LIKE`, `contains`, `prefix`, `strlen` |
 | Lists and structs | One-argument `len`, `length`, `array_length` on `LIST` or `ARRAY`, `struct_extract`, integer `list_count` and `list_sum` as described below |
-| Casts and spatial | Infallible integer-to-integer casts, native Vortex spatial calls |
+| Casts and spatial | Infallible integer-to-integer casts, decimal widening, decimal through precision 18 to `DOUBLE`, native Vortex spatial calls |
 
 `IN` and `NOT IN` require literal lists. `LIKE`, `NOT LIKE`, `contains`, and `prefix` require a constant pattern on `VARCHAR`.
 
@@ -73,11 +73,11 @@ SCANDAL_PARQUET
 `PROJECTION` stays above the scan even on success to preserve column aliases and bindings. Whole-projection pushdown shows `SELECT projections:` with `expr_N` slots starting at the source column count. Per-column pushdown keeps the original column name, such as `customer: cast(byte_length($.customer), i64)` for `strlen(customer)`. Plain column pruning lists needed columns under `Projections:`.
 
 - Column and struct-subfield pruning requires a row-emitting scan.
-- Per-column pushdown handles three cases on a physical non-struct column: `strlen` on strings, one-argument `len`, `length`, or `array_length` on `LIST` or `ARRAY`, or an infallible integer-to-integer cast.
+- Per-column pushdown handles three cases on a physical non-struct column: `strlen` on strings, one-argument `len`, `length`, or `array_length` on `LIST` or `ARRAY`, or an infallible cast listed above.
 - Whole-projection pushdown requires at least one computed output in a `PROJECTION` above a row-emitting `scandal_*` scan, looking through an intervening projection that only renames or reorders columns. That scan must have no `WITH ORDINALITY`, `UNNEST`, aggregate, or `DISTINCT`.
 - Every whole-projection output must use only [Native operations](#common-rules-and-native-operations) and match ScanDAL's emitted return type.
 
-When whole-projection pushdown fails, DuckDB can still push eligible `strlen`, list-length, and integer-cast columns individually under their original names. It can also push list reductions below expressions it evaluates itself, and below a retained aggregate directly over the scan or its key-compression projection.
+When whole-projection pushdown fails, DuckDB can still push eligible `strlen`, list-length, and cast columns individually under their original names. It can also push list reductions below expressions it evaluates itself, and below a retained aggregate directly over the scan or its key-compression projection.
 
 For variable-length lists of integers up to 64 bits, ScanDAL can return `list_count(v)` or `list_sum(v)` directly. It also sums the results of `list_transform(v, lambda x: x IS NOT NULL)` and comparisons of the form `x = 2` with an integer literal. An empty list has count zero and sum null. On a nonempty list of only nulls, the first predicate sums to zero and the comparison sums to null. DuckDB receives `BIGINT` counts and `HUGEINT` sums, so a surrounding division, cast or aggregate can keep its original semantics.
 

@@ -251,7 +251,12 @@ impl Binder<'_> {
         };
         let to = DType::Primitive(ptype, ty.nullability());
         // All three Polars cast modes agree where conversion is total.
-        if !(ty.is_boolean() || ty.is_int() || ty.is_float())
+        // Polars divides by the rounded integer power of ten. Vortex
+        // computes the power in f64. Up to 10^22 the factor is exact.
+        let decimal = ty
+            .as_decimal_opt()
+            .is_some_and(|d| (0..=22).contains(&d.scale()));
+        if !(ty.is_boolean() || ty.is_int() || ty.is_float() || decimal)
             || !cast_is_infallible_for_values(&ty, &to)
         {
             return None;

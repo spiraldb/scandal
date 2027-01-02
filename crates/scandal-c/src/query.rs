@@ -295,18 +295,72 @@ mod tests {
     use std::ptr;
 
     use prost::Message;
+    use scandal::FieldOrdinal;
+    use scandal::condition::{Conditions, InclusiveUpper, Zone, ZoneTable};
     use scandal::session::new_scan_session;
+    use vortex_array::ExecutionCtx;
     use vortex_array::aggregate_fn::combined::PairOptions;
     use vortex_array::aggregate_fn::fns::mean::Mean;
     use vortex_array::aggregate_fn::fns::sum::Sum;
     use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
+    use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::{DType, Nullability, PType};
+    use vortex_array::scalar::{DecimalValue, Scalar};
     use vortex_error::VortexResult;
     use vortex_expr::proto::ExprSerializeProtoExt;
     use vortex_expr::root;
+    use vortex_expr::{and, cast, col, eq, gt, lit, or};
+    use vortex_functions::expr::like;
 
     use crate::dynamic::Decoder;
     use crate::ffi::{SCANDAL_AGGREGATE, scandal_agg_request, scandal_emit};
+
+    #[test]
+    fn serialized_decimal_filter_prunes_stored_zones() -> VortexResult<()> {
+        let session = new_scan_session();
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let stored = DecimalDType::new(6, 2);
+        let wide = DecimalDType::new(9, 3);
+        let ty = DType::Decimal(stored, Nullability::Nullable);
+        let root = DType::struct_(
+            [("d", ty.clone()), ("s", DType::Utf8(Nullability::Nullable))],
+            Nullability::NonNullable,
+        );
+        let value = |n, ty| Scalar::decimal(DecimalValue::I32(n), ty, Nullability::NonNullable);
+        let x = cast(col("d"), DType::Decimal(wide, Nullability::Nullable));
+        let threshold = lit(value(1260, wide));
+        let tie = and(eq(x.clone(), threshold.clone()), like(col("s"), lit("ab%")));
+        let lex = or(gt(x.clone(), threshold), tie);
+        for (test, last_uncertain) in [(gt(x, lit(value(1255, wide))), 3), (lex, 7)] {
+            let bytes = test.serialize_proto()?.encode_to_vec();
+            // SAFETY: the request has no dynamic sources, and bytes outlive binding.
+            let filter = unsafe {
+                Decoder::new(&session, ptr::null(), 0).optional(bytes.as_slice().into(), &root)?
+            };
+            let tests = Conditions::compile(&root, filter.as_ref(), &[])?;
+            let table = ZoneTable::from_zones(
+                ty.clone(),
+                [3, 7, 9].into(),
+                &[125, 126, 127].map(|n| Zone {
+                    min: Some(value(n, stored)),
+                    upper: Some(InclusiveUpper(value(n, stored))),
+                    null_count: Some(0),
+                    ..Zone::default()
+                }),
+                &mut ctx,
+            )?;
+            let proof = tests
+                .iter()
+                .next()
+                .ok_or_else(|| vortex_error::vortex_err!("missing decimal filter"))?
+                .prove(0..9, &[(&FieldOrdinal(0).into(), &table)], &mut ctx)?;
+            for row in 0..9 {
+                assert_eq!(proof.permits(row, true), row >= 3);
+                assert_eq!(proof.permits(row, false), row < last_uncertain);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn float_reassociation_is_per_measure() -> VortexResult<()> {

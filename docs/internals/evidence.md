@@ -47,6 +47,10 @@ Because `WHERE` drops false and null, `out` only rules out true while `in` must 
 
 Floating-point bounds without a zero `NaN` count leave `NaN` possible, so proof depends on operator and float order. Under IEEE 754, non-null values all above 5 prove `x != 5` `in` because `NaN != 5` is true, while `x > 5` stays `maybe`.
 
+We invert a widening decimal cast when it preserves every integer and fractional digit. With two stored fractional digits, `x < -1.221` becomes `x <= -1.23`. Equality at that threshold is false on every value and remains null on null input. We leave casts that can overflow in place so pruning cannot hide a conversion error.
+
+A decimal-to-float cast is monotone even when adjacent decimals round to the same float. We cast the zone endpoints to bound the possible results, compare those bounds in the host's float order and evaluate the original comparison on undecided rows.
+
 Outward-rounded string bounds stay sound for ranges and `out` on equality, rarely prove `in` on equality, and cannot answer `MAX`.
 
 ## Filters that tighten

@@ -1,4 +1,5 @@
 //! Exact conjuncts and their conservative evaluation over possible values.
+mod decimal;
 mod domain;
 mod dynamic;
 mod intervals;

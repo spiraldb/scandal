@@ -2,14 +2,17 @@
 use std::cmp::Ordering;
 
 use super::keys::Keys;
-use scandal_vortex_kernels::expr::Utf8PrefixIn;
+#[cfg(feature = "arrow")]
+use scandal_vortex_kernels::expr::RoundedFloat;
+use scandal_vortex_kernels::expr::{Utf8PrefixIn, infallible_cast};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::{
     BooleanOperator, CompareOperator as Op, FloatOrder,
 };
 use vortex_array::scalar_fn::builtin::{
-    boolean::Boolean, compare::Compare, is_not_null::IsNotNull, literal::Literal, not::Not,
+    boolean::Boolean, cast::Cast, compare::Compare, is_not_null::IsNotNull, literal::Literal,
+    not::Not,
 };
 use vortex_functions::between::Between;
 use vortex_functions::is_null::IsNull;
@@ -130,16 +133,8 @@ pub(super) trait Reader {
         } else if let Some(b) = expr.as_opt::<Between>()
             && let Some(i) = self.column(expr.child(0))
         {
-            let lower = if b.lower_strict.is_strict() {
-                Op::Gt
-            } else {
-                Op::Gte
-            };
-            let upper = if b.upper_strict.is_strict() {
-                Op::Lt
-            } else {
-                Op::Lte
-            };
+            let lower = b.lower_strict.to_operator().swap();
+            let upper = b.upper_strict.to_operator();
             let lo = expr.child(1);
             let hi = expr.child(2);
             if let (Some(a), Some(b)) = (lo.as_opt::<Literal>(), hi.as_opt::<Literal>()) {
@@ -263,6 +258,18 @@ pub(super) trait Reader {
     fn operand(&mut self, e: &BoundExpression) -> Option<Domain> {
         if let Some(value) = e.as_opt::<Literal>() {
             return Some(Domain::point(value.clone()));
+        }
+        if e.dtype().is_float()
+            && let [child] = e.children()
+            && child.dtype().is_decimal()
+        {
+            let native = e.is::<Cast>() && infallible_cast(e);
+            #[cfg(feature = "arrow")]
+            let native = native || e.is::<RoundedFloat>();
+            if native {
+                let i = self.column(child)?;
+                return Some(self.domain(i).decimal_image(e));
+            }
         }
         let i = self.column(e)?;
         Some(self.domain(i).clone())

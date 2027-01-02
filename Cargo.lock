@@ -6921,10 +6921,13 @@ dependencies = [
 name = "scandal-vortex-kernels"
 version = "0.1.0"
 dependencies = [
+ "arrow-cast 60.2.0",
+ "arrow-schema 60.2.0",
  "num-traits",
  "rustc-hash",
  "smallvec",
  "vortex-array",
+ "vortex-arrow",
  "vortex-buffer",
  "vortex-error",
  "vortex-expr",

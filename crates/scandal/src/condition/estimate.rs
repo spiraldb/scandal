@@ -57,6 +57,7 @@ impl Cardinality {
             for predicate in predicates {
                 let part = match predicate.bind(dtype) {
                     Ok(expr) => {
+                        let expr = super::decimal::lower(expr);
                         required_fields(dtype, &expr, Some(true), &mut non_null);
                         estimator.read(&expr, None, false, false, &mut group)
                     }

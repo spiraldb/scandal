@@ -15,25 +15,24 @@ use scandal::plan::FieldOrdinal;
 use std::sync::Arc;
 use vortex_array::arrays::{ConstantArray, Dict, DictArray, PrimitiveArray, VarBinViewArray};
 use vortex_array::dtype::DType;
-use vortex_array::scalar::Scalar;
+use vortex_array::scalar::{DecimalValue, Scalar};
 use vortex_arrow::ArrowSessionExt;
 use vortex_buffer::Buffer;
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_session::VortexSession;
 
-use super::opaque::{HASH_LOOKUP_SAMPLE_ROWS, SelectivityGate};
 use super::{
     PushedPredicate, TranslatedFilter, convert_dynamic_filter_to_vortex, expr_any,
     translate_physical_expr, try_translate_pure_col_in_list,
 };
 use arrow_array::Int32Array;
-use scandal::condition::MembershipClause;
+use scandal::condition::{Advice, Conditions, InclusiveUpper, MembershipClause, Zone, ZoneTable};
 
 use vortex::VortexSessionDefault;
 use vortex::functions::dynamic_expression::DynamicExpression;
 use vortex::functions::list_contains::PreparedSet;
 use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::{BoolArray, StructArray};
+use vortex_array::arrays::{BoolArray, DecimalArray, StructArray};
 use vortex_array::builders::DecimalBuilder;
 use vortex_array::dtype::{DecimalDType, FieldNames, Nullability};
 use vortex_array::validity::Validity;
@@ -250,8 +249,9 @@ fn eval_decimal4_2_filter(
     )?
     .into_array();
     let mut ctx = session.create_execution_ctx();
+    let compiled = Conditions::compile(&root_dt, Some(&bound), &[])?;
     let mask = batch
-        .apply_bound(&bound)?
+        .apply_bound(compiled.iter().next().unwrap().expr())?
         .execute::<BoolArray>(&mut ctx)?
         .to_mask_fill_null_false(&mut ctx)?;
     Ok((0..values.len()).map(|i| mask.value(i)).collect())
@@ -271,42 +271,23 @@ fn decimal_cast_comparison_pushdown_edge_cases() -> VortexResult<()> {
         Arc::new(PhysicalBinaryExpr::new(cast, op, lit)) as Arc<dyn PhysicalExpr>
     };
 
-    // 1. NaN and ±inf are rejected.
-    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+    for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.065] {
         let e = mk_cast_cmp(
             DataType::Float64,
-            Operator::GtEq,
-            ScalarValue::Float64(Some(bad)),
+            Operator::Eq,
+            ScalarValue::Float64(Some(v)),
         );
+        let TranslatedFilter::Exact(pred) = translate_physical_expr(&e, &proj, &schema, &session)
+        else {
+            vortex_bail!("expected exact float comparison");
+        };
         assert_eq!(
-            translate_physical_expr(&e, &proj, &schema, &session),
-            TranslatedFilter::Unsupported
+            eval_decimal4_2_filter(&pred, &schema, &session, &[6, 7])?,
+            [false, false]
         );
     }
 
-    // 2. NotEq translates to Exact when a unique decimal value matches the float literal.
-    let neq = mk_cast_cmp(
-        DataType::Float64,
-        Operator::NotEq,
-        ScalarValue::Float64(Some(0.06)),
-    );
-    assert!(matches!(
-        translate_physical_expr(&neq, &proj, &schema, &session),
-        TranslatedFilter::Exact(_)
-    ));
-
-    // 3. Halfway non-representable equality (`= 0.065` on scale 2: `k_lo=7 > k_hi=6`) is rejected.
-    let halfway_eq = mk_cast_cmp(
-        DataType::Float64,
-        Operator::Eq,
-        ScalarValue::Float64(Some(0.065)),
-    );
-    assert_eq!(
-        translate_physical_expr(&halfway_eq, &proj, &schema, &session),
-        TranslatedFilter::Unsupported
-    );
-
-    // 4. Negative decimal `CAST(d AS Float64) <= -0.06`: `-0.07` & `-0.06` match, `-0.05` & `0.06` falsify.
+    // Negative decimal `CAST(d AS Float64) <= -0.06`: `-0.07` & `-0.06` match, `-0.05` & `0.06` falsify.
     let neg_le = mk_cast_cmp(
         DataType::Float64,
         Operator::LtEq,
@@ -322,23 +303,23 @@ fn decimal_cast_comparison_pushdown_edge_cases() -> VortexResult<()> {
         vec![true, true, false, false, false]
     );
 
-    // 5. Float32 cast `CAST(d AS Float32) >= 0.06_f32`: `0.05` falsifies, `0.06` & `0.07` match.
+    // Float32 cast `CAST(d AS Float32) >= 0.06_f32`: `0.05` falsifies, `0.06` & `0.07` match.
     let f32_ge = mk_cast_cmp(
         DataType::Float32,
         Operator::GtEq,
         ScalarValue::Float32(Some(0.06_f32)),
     );
-    let TranslatedFilter::Inexact(f32_pred) =
+    let TranslatedFilter::Exact(f32_pred) =
         translate_physical_expr(&f32_ge, &proj, &schema, &session)
     else {
-        vortex_bail!("Expected Inexact pushdown for Float32 cast");
+        vortex_bail!("Expected Exact pushdown for Float32 cast");
     };
     assert_eq!(
         eval_decimal4_2_filter(&f32_pred, &schema, &session, &[5, 6, 7])?,
         vec![false, true, true]
     );
 
-    // 6. Decimal128 scale widening `CAST(d AS Decimal128(15, 4)) >= 0.0625` (`625` -> exact `k >= 7`).
+    // Decimal128 scale widening `CAST(d AS Decimal128(15, 4)) >= 0.0625` (`625` -> exact `k >= 7`).
     let dec_wide = mk_cast_cmp(
         DataType::Decimal128(15, 4),
         Operator::GtEq,
@@ -354,7 +335,38 @@ fn decimal_cast_comparison_pushdown_edge_cases() -> VortexResult<()> {
         vec![false, true, true]
     );
 
-    // 7. Strict `>` / `<` and exact `=` on infallible Decimal128 scale widening.
+    let root = session.arrow().from_arrow_schema(&schema)?;
+    let mut ctx = session.create_execution_ctx();
+    let ty = DecimalDType::new(4, 2);
+    let zones = [5, 6, 7].map(|n| {
+        let v = Scalar::decimal(DecimalValue::I16(n), ty, Nullability::NonNullable);
+        Zone {
+            min: Some(v.clone()),
+            upper: Some(InclusiveUpper(v)),
+            null_count: Some(0),
+            ..Zone::default()
+        }
+    });
+    let table = ZoneTable::from_zones(
+        DType::Decimal(ty, Nullability::NonNullable),
+        [2, 4, 6].into(),
+        &zones,
+        &mut ctx,
+    )?;
+    for (predicate, first) in [(&wide_pred, 4), (&f32_pred, 2)] {
+        let tests = Conditions::compile(&root, Some(&predicate.bind(&root)?), &[])?;
+        let proof = tests.iter().next().unwrap().prove(
+            0..6,
+            &[(&FieldOrdinal(0).into(), &table)],
+            &mut ctx,
+        )?;
+        for row in 0..6 {
+            assert_eq!(proof.permits(row, true), row >= first);
+            assert_eq!(proof.permits(row, false), row < first);
+        }
+    }
+
+    // Strict `>` / `<` and exact `=` on infallible Decimal128 scale widening.
     let dec_gt = mk_cast_cmp(
         DataType::Decimal128(15, 4),
         Operator::Gt,
@@ -400,8 +412,7 @@ fn decimal_cast_comparison_pushdown_edge_cases() -> VortexResult<()> {
         vec![false, true, false]
     );
 
-    // Narrowing integer digits (`Decimal128(4, 2)` -> `Decimal128(5, 4)` has 1 int digit < 2)
-    // can overflow on cast, so it must remain `Inexact`.
+    // A cast with fewer integer digits may fail in DataFusion.
     let dec_narrow = mk_cast_cmp(
         DataType::Decimal128(5, 4),
         Operator::GtEq,
@@ -409,14 +420,13 @@ fn decimal_cast_comparison_pushdown_edge_cases() -> VortexResult<()> {
     );
     assert!(matches!(
         translate_physical_expr(&dec_narrow, &proj, &schema, &session),
-        TranslatedFilter::Inexact(_)
+        TranslatedFilter::Unsupported
     ));
-
     Ok(())
 }
 
 #[test]
-fn decimal_cast_float64_exact_and_inexact_verification() -> VortexResult<()> {
+fn decimal_cast_float64_rounds_once() -> VortexResult<()> {
     let session = VortexSession::default();
     let schema_15 = Arc::new(Schema::new(vec![Field::new(
         "l_discount",
@@ -447,48 +457,38 @@ fn decimal_cast_float64_exact_and_inexact_verification() -> VortexResult<()> {
         );
     }
 
-    // High-precision Decimal128(38, 2) near 1e20 exceeds f64 exact integer range (p > 15).
-    let schema_38 = Arc::new(Schema::new(vec![Field::new(
-        "d_hi",
+    // Dividing the rounded integer by 100 gives 90071992547409.92.
+    let schema = Schema::new(vec![Field::new(
+        "l_discount",
         DataType::Decimal128(38, 2),
         false,
-    )]));
-    let col_38: Arc<dyn PhysicalExpr> = Arc::new(PhysicalColumn::new("d_hi", 0));
-    let cast_38: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(col_38, DataType::Float64, None));
-    let lit_38: Arc<dyn PhysicalExpr> =
-        Arc::new(PhysicalLiteral::new(ScalarValue::Float64(Some(1e20))));
-    let expr_38: Arc<dyn PhysicalExpr> =
-        Arc::new(PhysicalBinaryExpr::new(cast_38, Operator::GtEq, lit_38));
-    assert!(matches!(
-        translate_physical_expr(&expr_38, &proj, &schema_38, &session),
-        TranslatedFilter::Inexact(_)
-    ));
+    )]);
+    let expr = mk_cmp(Operator::Eq, 90_071_992_547_409.94);
+    let TranslatedFilter::Exact(pred) = translate_physical_expr(&expr, &proj, &schema, &session)
+    else {
+        vortex_bail!("expected a decimal comparison");
+    };
+    let ty = DecimalDType::new(38, 2);
+    let n = 9_007_199_254_740_993_i128;
+    let array = DecimalArray::from_iter([n - 1, n], ty).into_array();
+    let rows = StructArray::try_new(
+        FieldNames::from(["l_discount"]),
+        vec![array],
+        2,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let root = session.arrow().from_arrow_schema(&schema)?;
+    let tests = Conditions::compile(&root, Some(&pred.bind(&root)?), &[])?;
+    let mut ctx = session.create_execution_ctx();
+    let hits = rows
+        .apply_bound(tests.iter().next().unwrap().expr())?
+        .execute::<BoolArray>(&mut ctx)?
+        .to_mask_fill_null_false(&mut ctx)?;
+    assert!(!hits.value(0));
+    assert!(hits.value(1));
 
     Ok(())
-}
-
-#[test]
-fn selectivity_gate_trips_for_non_selective_and_keeps_selective_active() {
-    // Selective probe (25% pass rate) stays active even well past the sample window.
-    let selective = SelectivityGate::default();
-    for _ in 0..4 {
-        selective.record(HASH_LOOKUP_SAMPLE_ROWS / 2, HASH_LOOKUP_SAMPLE_ROWS / 8);
-    }
-    assert!(!selective.is_disabled());
-
-    // Non-selective probe (60% pass rate) stays active until the sample window is
-    // reached, then trips permanently.
-    let non_selective = SelectivityGate::default();
-    non_selective.record(
-        HASH_LOOKUP_SAMPLE_ROWS / 2,
-        HASH_LOOKUP_SAMPLE_ROWS * 3 / 10,
-    );
-    assert!(!non_selective.is_disabled());
-    non_selective.record(
-        HASH_LOOKUP_SAMPLE_ROWS / 2,
-        HASH_LOOKUP_SAMPLE_ROWS * 3 / 10,
-    );
-    assert!(non_selective.is_disabled());
 }
 
 #[test]
@@ -719,7 +719,7 @@ fn substr_prefix_and_lossless_cast_and_multikey_topk_prefix_bound()
     let TranslatedFilter::Exact(pred) =
         translate_physical_expr(&in_list, &[0, 1, 2], &schema, &session)
     else {
-        return Err("expected Exact prefix range for substr IN list".into());
+        return Err("expected Exact prefix test for substr IN list".into());
     };
     let phones = VarBinViewArray::from_iter_nullable_str([
         Some("13-555"),
@@ -752,6 +752,29 @@ fn substr_prefix_and_lossless_cast_and_multikey_topk_prefix_bound()
         vec![true, false, true, true, true, false, false, false]
     );
 
+    let conditions = Conditions::compile(&root_dt, Some(&pred.bind(&root_dt)?), &[])?;
+    let zones = [("13", "13-9"), ("14", "28"), ("32", "33")].map(|(a, b)| Zone {
+        min: Some(a.into()),
+        upper: Some(InclusiveUpper(b.into())),
+        null_count: Some(0),
+        ..Zone::default()
+    });
+    let table = ZoneTable::from_zones(
+        DType::Utf8(Nullability::Nullable),
+        [2, 4, 6].into(),
+        &zones,
+        &mut ctx,
+    )?;
+    let proof = conditions.iter().next().unwrap().prove(
+        0..6,
+        &[(&FieldOrdinal(0).into(), &table)],
+        &mut ctx,
+    )?;
+    for row in 0..6 {
+        assert_eq!(proof.permits(row, true), row < 2);
+        assert_eq!(proof.permits(row, false), row >= 2);
+    }
+
     // 2. Lossless `CAST(phone AS Utf8) = '13-555'` unwraps cast into direct column comparison.
     let cast_eq: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
         Arc::new(CastExpr::new(
@@ -773,8 +796,7 @@ fn substr_prefix_and_lossless_cast_and_multikey_topk_prefix_bound()
     assert_eq!(clauses.len(), 1);
     assert_eq!(clauses[0].column, FieldOrdinal(0));
 
-    // 3. Multi-key TopK `(a > 500) OR (a = 500 AND b < 10)` emits relaxed `a >= 500`
-    //    alongside the exact `OR` predicate.
+    // Only the leading key has zones. A tie still needs the other key.
     let col_a: Arc<dyn PhysicalExpr> = Arc::new(PhysicalColumn::new("a", 1));
     let col_b: Arc<dyn PhysicalExpr> = Arc::new(PhysicalColumn::new("b", 2));
     let topk_or: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
@@ -804,26 +826,24 @@ fn substr_prefix_and_lossless_cast_and_multikey_topk_prefix_bound()
         convert_dynamic_filter_to_vortex(&dyn_expr, &[0, 1, 2], &schema, &schema, &session)
             .ok_or("expected dynamic filter")?;
     let bound_dyn = dyn_pred.bind(&root_dt)?;
-    let native_dyn = bound_dyn
-        .child(0)
-        .as_opt::<DynamicExpression>()
-        .ok_or("expected native DynamicExpression")?;
-    let scope = DType::Struct(
-        vortex_array::dtype::StructFields::new(
-            FieldNames::from(["0", "1"]),
-            vec![
-                DType::Primitive(vortex_array::dtype::PType::I64, Nullability::NonNullable),
-                DType::Primitive(vortex_array::dtype::PType::I64, Nullability::NonNullable),
-            ],
-        ),
-        Nullability::NonNullable,
-    );
-    let resolved = native_dyn.source().current(&scope)?;
-    let rendered = format!("{resolved}");
-    assert!(
-        rendered.contains(">=") && rendered.contains("or"),
-        "expected both relaxed `>=` prefix bound and exact `or`, got: {rendered}"
-    );
+    let conditions = Conditions::compile(&root_dt, None, &[Advice::new(bound_dyn)?])?;
+    let leading = conditions.iter().next().unwrap();
+    let table = ZoneTable::from_zones(
+        DType::Primitive(vortex_array::dtype::PType::I64, Nullability::NonNullable),
+        [2, 4, 6].into(),
+        &[499_i64, 500, 501].map(|v| Zone {
+            min: Some(v.into()),
+            upper: Some(InclusiveUpper(v.into())),
+            null_count: Some(0),
+            ..Zone::default()
+        }),
+        &mut ctx,
+    )?;
+    let proof = leading.prove(0..6, &[(&FieldOrdinal(1).into(), &table)], &mut ctx)?;
+    for row in 0..6 {
+        assert_eq!(proof.permits(row, true), row >= 2);
+        assert_eq!(proof.permits(row, false), row < 4);
+    }
     Ok(())
 }
 
@@ -1168,7 +1188,7 @@ fn utf8_prefix_in_single_pass_handles_ascii_multibyte_short_nulls_and_dict()
 }
 
 #[test]
-fn left_prefix_translates_to_exact_utf8_range() -> Result<(), Box<dyn std::error::Error>> {
+fn left_prefix_matches_unicode() -> Result<(), Box<dyn std::error::Error>> {
     let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8View, true)]));
     let session = crate::new_scandal_session();
     let left_fn = Arc::new(ScalarFunctionExpr::new(
@@ -1292,7 +1312,7 @@ fn decimal32_decimal64_and_not_eq_cast_comparison() -> Result<(), Box<dyn std::e
     };
     assert!(pred_d64.bind(&root_dt).is_ok());
 
-    // Float32 NotEq must NOT push an under-approximating `!=` predicate.
+    // Float32 inequality uses the rounded value.
     let cast_d32_f32: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
         Arc::new(PhysicalColumn::new("d32", 0)),
         DataType::Float32,
@@ -1305,10 +1325,7 @@ fn decimal32_decimal64_and_not_eq_cast_comparison() -> Result<(), Box<dyn std::e
             1.000_000_2_f32,
         )))),
     ));
-    assert_eq!(
-        translate_physical_expr(&neq_d32_f32, &[0, 1], &schema, &session),
-        TranslatedFilter::Unsupported
-    );
+    assert!(translate_physical_expr(&neq_d32_f32, &[0, 1], &schema, &session).is_exact());
     Ok(())
 }
 

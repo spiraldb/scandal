@@ -1,6 +1,7 @@
 //! Lossless string/binary cast unwrapping and `SUBSTRING(col, 1, k) = lit / IN (...)`
-//! exact UTF-8 prefix range rewriting for filter pushdown.
+//! UTF-8 prefix matching for filter pushdown.
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, Schema};
@@ -16,12 +17,10 @@ use datafusion::physical_expr::expressions::{
 };
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use scandal::plan::FieldOrdinal;
-use scandal_vortex_kernels::expr::{Utf8PrefixIn, Utf8PrefixInOptions, next_utf8_prefix};
+use scandal_vortex_kernels::expr::{Utf8PrefixIn, Utf8PrefixInOptions};
 use vortex_array::dtype::DType;
-use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator, FloatOrder};
 use vortex_expr::ScalarFnExprExt;
-use vortex_expr::{Expression, and, compare_with_mode, get_item, lit, or_collect, root};
+use vortex_expr::{get_item, root};
 
 use super::{
     PushedPredicate, TranslatedFilter, expr_any, extract_physical_lit, is_lossless_binary_cast,
@@ -249,36 +248,6 @@ fn extract_substr_prefix_call<'a>(
     Some((col_id, field, prefix_len))
 }
 
-fn prefix_range_expr(
-    col_expr: &Expression,
-    lower: &str,
-    upper: Option<&str>,
-    col_nullability: vortex_array::dtype::Nullability,
-) -> Expression {
-    let mode = CompareMode::new(FloatOrder::ZerosEqual);
-    let ge = compare_with_mode(
-        CompareOperator::Gte,
-        mode,
-        col_expr.clone(),
-        lit(Scalar::utf8(lower, col_nullability)),
-    );
-    match upper {
-        Some(hi) => and(
-            ge,
-            compare_with_mode(
-                CompareOperator::Lt,
-                mode,
-                col_expr.clone(),
-                lit(Scalar::utf8(hi, col_nullability)),
-            ),
-        ),
-        None => ge,
-    }
-}
-
-/// Rewrites `SUBSTRING(col, 1, k) = lit` and `SUBSTRING(col, 1, k) IN (lit_1, ...)` into exact
-/// UTF-8 lexicographical range predicates over `col` (`col >= p AND col < next_utf8_prefix(p)`),
-/// enabling 0-I/O zone/row-group pruning and avoiding per-row substring allocations (TPC-H Q22).
 pub(super) fn try_translate_substr_prefix(
     remapped: &Arc<dyn PhysicalExpr>,
     table_schema: &Schema,
@@ -323,76 +292,19 @@ pub(super) fn try_translate_substr_prefix(
     if !matches!(col_dtype, DType::Utf8(_)) {
         return None;
     }
-    let col_null = col_dtype.nullability();
-    let col_expr = get_item(field.name().as_str(), root());
-    let mode = CompareMode::new(FloatOrder::ZerosEqual);
-
-    // Partition needles into exact-length prefixes (range predicates) and shorter strings
-    // (exact equality `col = lit`). Reject strings longer than `prefix_len` so SQL handles
-    // them cleanly (rare edge case).
-    let mut raw_prefixes: Vec<&str> = Vec::new();
-    let mut ranges: Vec<(String, Option<String>)> = Vec::new();
-    let mut exact_eqs: Vec<&str> = Vec::new();
-    for s in needles {
-        let char_len = s.chars().count();
-        if char_len == prefix_len {
-            raw_prefixes.push(s);
-            ranges.push((s.to_owned(), next_utf8_prefix(s)));
-        } else if char_len < prefix_len {
-            exact_eqs.push(s);
-        } else {
-            return None;
+    let mut prefixes = Vec::new();
+    let mut exact = Vec::new();
+    for needle in needles {
+        match needle.chars().count().cmp(&prefix_len) {
+            Ordering::Equal => prefixes.push(needle),
+            Ordering::Less => exact.push(needle),
+            Ordering::Greater => return None,
         }
     }
-
-    // Sort and coalesce adjacent/overlapping prefix ranges (e.g. '30', '31' -> ['30', '32')).
-    ranges.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut merged: Vec<(String, Option<String>)> = Vec::with_capacity(ranges.len());
-    for (lo, hi) in ranges {
-        if let Some((_, prev_hi)) = merged.last_mut() {
-            match prev_hi.as_deref() {
-                None => continue, // previous range is already unbounded above
-                Some(p_hi) if lo.as_str() <= p_hi => {
-                    // Adjacent or overlapping: extend upper bound.
-                    match hi {
-                        None => *prev_hi = None,
-                        Some(new_hi) if new_hi.as_str() > p_hi => *prev_hi = Some(new_hi),
-                        Some(_) => {}
-                    }
-                    continue;
-                }
-                Some(_) => {}
-            }
-        }
-        merged.push((lo, hi));
-    }
-
-    exact_eqs.sort_unstable();
-    exact_eqs.dedup();
-    raw_prefixes.sort_unstable();
-    raw_prefixes.dedup();
-
-    // For <= 2 disjoint ranges/equalities, keep exact UTF-8 range/equality disjuncts so both
-    // zone pruning and compressed evaluation stay minimal. For >= 3 literals (e.g. TPC-H Q22's
-    // 7 phone prefixes), emit a single-pass native `Utf8PrefixIn` kernel.
-    let vx_expr = if merged.len() + exact_eqs.len() <= 2 {
-        let mut disjuncts: Vec<Expression> = Vec::with_capacity(merged.len() + exact_eqs.len());
-        for (lo, hi) in &merged {
-            disjuncts.push(prefix_range_expr(&col_expr, lo, hi.as_deref(), col_null));
-        }
-        for s in &exact_eqs {
-            disjuncts.push(compare_with_mode(
-                CompareOperator::Eq,
-                mode,
-                col_expr.clone(),
-                lit(Scalar::utf8(*s, col_null)),
-            ));
-        }
-        or_collect(disjuncts)?
-    } else {
-        let opts = Utf8PrefixInOptions::new(prefix_len, &raw_prefixes, &exact_eqs);
-        Utf8PrefixIn.new_expr(opts, [col_expr])
-    };
+    let vx_expr = Utf8PrefixIn.new_expr(
+        Utf8PrefixInOptions::new(prefix_len, &prefixes, &exact),
+        [get_item(field.name().as_str(), root())],
+    );
     let bound = vx_expr.bind(table_dtype).ok()?;
     if !matches!(bound.dtype(), DType::Bool(_)) {
         return None;

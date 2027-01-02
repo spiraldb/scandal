@@ -6,11 +6,17 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+arrow = ["dep:arrow-cast", "dep:arrow-schema", "dep:vortex-arrow"]
+
 [dependencies]
+arrow-cast = { workspace = true, optional = true }
+arrow-schema = { workspace = true, optional = true }
 num-traits = "0.2"
 rustc-hash.workspace = true
 smallvec.workspace = true
 vortex-array.workspace = true
+vortex-arrow = { workspace = true, optional = true }
 vortex-buffer.workspace = true
 vortex-error.workspace = true
 vortex-expr.workspace = true

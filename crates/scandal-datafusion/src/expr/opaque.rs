@@ -1,5 +1,4 @@
 use arrow_array::RecordBatch;
-use arrow_array::cast::AsArray;
 use arrow_schema::Schema;
 use arrow_schema::{FieldRef, SchemaRef};
 use datafusion::common::Result as DFResult;
@@ -9,17 +8,13 @@ use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_plan::joins::HashTableLookupExpr;
 use datafusion_functions::core::r#struct::StructFunc;
-use parking_lot::Mutex;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
-use vortex_array::arrays::ConstantArray;
 use vortex_array::dtype::DType;
 use vortex_array::kernel::SupportsFn;
-use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::{Arity, ChildName, ExecutionArgs, ScalarFnId, ScalarFnVTable};
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_arrow::{ArrowExportOptions, ArrowSessionExt, CompactBuffers, ExecuteArrowExt};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_expr::Expression;
@@ -30,43 +25,10 @@ use vortex_session::registry::CachedId;
 
 use super::expr_any;
 
-/// Probe rows evaluated before a non-selective dynamic `HashTableLookupExpr`
-/// short-circuits. Matches `vortex-datafusion` (`SAMPLE_ROWS = 1 << 20`).
-pub(super) const HASH_LOOKUP_SAMPLE_ROWS: usize = 1 << 20;
-
 /// Throwaway batches created to evaluate a DataFusion expression never need
 /// string buffer compaction.
 static OPAQUE_EXPORT_OPTS: LazyLock<ArrowExportOptions> =
     LazyLock::new(|| ArrowExportOptions::default().with(CompactBuffers(false)));
-
-/// Advisory selectivity circuit breaker shared across workers for one dynamic
-/// `HashTableLookupExpr` generation. Once tripped (>50% pass rate after
-/// `HASH_LOOKUP_SAMPLE_ROWS`), row-level hash probing stops so we don't double-probe
-/// alongside DataFusion's `HashJoinExec`.
-#[derive(Default)]
-pub(super) struct SelectivityGate {
-    counts: Mutex<(usize, usize)>,
-    disabled: AtomicBool,
-}
-
-impl SelectivityGate {
-    #[inline]
-    pub(super) fn is_disabled(&self) -> bool {
-        self.disabled.load(Ordering::Relaxed)
-    }
-
-    pub(super) fn record(&self, seen: usize, kept: usize) {
-        if self.is_disabled() || seen == 0 {
-            return;
-        }
-        let mut counts = self.counts.lock();
-        counts.0 = counts.0.saturating_add(seen);
-        counts.1 = counts.1.saturating_add(kept);
-        if counts.0 >= HASH_LOOKUP_SAMPLE_ROWS && counts.1 > counts.0 / 2 {
-            self.disabled.store(true, Ordering::Relaxed);
-        }
-    }
-}
 
 pub(crate) fn opaque_expr(
     expr: &Arc<dyn PhysicalExpr>,
@@ -110,8 +72,6 @@ pub(super) struct PhysicalExprOptions {
     dtype: DType,
     /// Only a positive dynamic join filter may discard hash collisions.
     pub(super) dynamic_hash_lookup: bool,
-    /// Optional selectivity circuit breaker for advisory `HashTableLookupExpr` probes.
-    pub(super) selectivity_gate: Option<Arc<SelectivityGate>>,
     /// Original `PhysicalExpr` retained alive for ABA-safe `Arc::ptr_eq` / `Hash` identity.
     orig_expr: Arc<dyn PhysicalExpr>,
     input_proj_indices: Arc<[usize]>,
@@ -136,8 +96,6 @@ impl PartialEq for PhysicalExprOptions {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.orig_expr, &other.orig_expr)
             && self.dynamic_hash_lookup == other.dynamic_hash_lookup
-            && self.selectivity_gate.as_ref().map(Arc::as_ptr)
-                == other.selectivity_gate.as_ref().map(Arc::as_ptr)
             && self.input_proj_indices == other.input_proj_indices
             && self.eval_schema == other.eval_schema
             && self.field == other.field
@@ -152,10 +110,6 @@ impl Hash for PhysicalExprOptions {
         (Arc::as_ptr(&self.orig_expr) as *const () as usize).hash(state);
         self.input_proj_indices.hash(state);
         self.dynamic_hash_lookup.hash(state);
-        self.selectivity_gate
-            .as_ref()
-            .map(|gate| Arc::as_ptr(gate) as usize)
-            .hash(state);
     }
 }
 
@@ -185,7 +139,6 @@ pub(super) fn physical_expr_options(
     valid.then(|| PhysicalExprOptions {
         expr: remapped.data,
         dynamic_hash_lookup: false,
-        selectivity_gate: None,
         eval_schema: Arc::clone(eval_schema),
         field,
         dtype,
@@ -263,14 +216,6 @@ impl ScalarFnVTable for DataFusionExprFn {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let len = args.row_count();
-        if let Some(gate) = &options.selectivity_gate
-            && gate.is_disabled()
-        {
-            return Ok(
-                ConstantArray::new(Scalar::bool(true, options.dtype.nullability()), len)
-                    .into_array(),
-            );
-        }
         let fields = options.eval_schema.fields();
         let mut columns: Vec<arrow_array::ArrayRef> = Vec::with_capacity(fields.len());
         for (arg_idx, target_field) in fields.iter().enumerate() {
@@ -292,11 +237,6 @@ impl ScalarFnVTable for DataFusionExprFn {
             .evaluate(&batch)
             .and_then(|value| value.into_array_of_size(len))
             .map_err(|e| vortex_err!("DataFusion expression evaluation failed: {e}"))?;
-        if let Some(gate) = &options.selectivity_gate
-            && let Some(bools) = result.as_boolean_opt()
-        {
-            gate.record(len, bools.true_count());
-        }
         ctx.session()
             .arrow()
             .from_arrow_array(result, options.field.as_ref())

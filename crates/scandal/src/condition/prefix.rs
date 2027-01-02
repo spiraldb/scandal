@@ -62,19 +62,20 @@ impl Domain {
 
     pub(super) fn prefixes(&self, options: &Utf8PrefixInOptions) -> Truth {
         self.strings(|lo, hi| {
-            let Some((lower, upper, prefix)) = options.bounding_envelope() else {
-                return if options.is_empty() {
-                    Truth::NO
-                } else {
-                    Truth::BOTH
-                };
+            let Some(needles) = options.needles() else {
+                return Truth::BOTH;
             };
-            let above = lo.is_some_and(|s| s > upper && !(prefix && s.starts_with(upper)));
-            if above || hi.is_some_and(|hi| hi < lower) {
-                Truth::NO
-            } else {
-                Truth::BOTH
+            let mut result = Truth::NO;
+            for (key, prefix) in needles {
+                let matches = |s: &str| if prefix { s.starts_with(key) } else { s == key };
+                if lo.is_some_and(matches) && hi.is_some_and(matches) {
+                    return Truth::YES;
+                }
+                if !lo.is_some_and(|s| s > key && !matches(s)) && !hi.is_some_and(|s| s < key) {
+                    result = Truth::BOTH;
+                }
             }
+            result
         })
     }
 }
