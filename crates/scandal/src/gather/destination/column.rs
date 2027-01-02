@@ -1,12 +1,12 @@
 //! One output allocation for adjacent plain and dictionary fragments.
 use super::Destination;
 use smallvec::{SmallVec, smallvec};
+#[cfg(feature = "arrow")]
+use vortex_array::arrays::VarBinView;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::decimal::DecimalArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::extension::ExtensionArrayExt;
-#[cfg(feature = "arrow")]
-use vortex_array::arrays::VarBinView;
 #[cfg(feature = "arrow")]
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::{
@@ -118,10 +118,7 @@ impl<'a> Column<'a> {
                 Source::Codes(entries, codes, selection) => {
                     let true_count = selection.true_count();
                     if true_count == 0 {
-                        vortex_ensure!(
-                            codes.len() == selection.len(),
-                            "wrong decoded page length"
-                        );
+                        vortex_ensure!(codes.len() == selection.len(), "wrong decoded page length");
                         return Ok(());
                     }
                     // Own the slice, so that writing a value cannot make its address stale.
@@ -164,9 +161,7 @@ impl<'a> Column<'a> {
         let Self(array, ctx) = *self;
         fn extract(a: &ArrayRef) -> Option<(Buffer<BinaryView>, Vec<ByteBuffer>)> {
             let v = a.as_opt::<VarBinView>()?;
-            if !v.views_handle().is_on_host()
-                || !v.data_buffers().iter().all(|b| b.is_on_host())
-            {
+            if !v.views_handle().is_on_host() || !v.data_buffers().iter().all(|b| b.is_on_host()) {
                 return None;
             }
             let views = Buffer::<BinaryView>::from_byte_buffer(v.views_handle().as_host().clone());
@@ -275,7 +270,10 @@ impl<'a> Column<'a> {
                         } else {
                             out.append_infallible(&codes, |i| {
                                 // SAFETY: `all_in_bounds` verified every code in `codes` is `< entries.len()`.
-                                remap_view(unsafe { *entries.get_unchecked(i as usize) }, buf_offset)
+                                remap_view(
+                                    unsafe { *entries.get_unchecked(i as usize) },
+                                    buf_offset,
+                                )
                             })
                         }
                     } else {

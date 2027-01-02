@@ -8,13 +8,13 @@ use vortex_array::{IntoArray, dtype::DType};
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 use vortex_array::arrays::{Primitive, ScalarFn};
-use vortex_temporal::datetime::{Date, TimeUnit};
 use vortex_array::match_each_integer_ptype;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::{compare::Compare, operators::CompareOperator};
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
+use vortex_temporal::datetime::{Date, TimeUnit};
 
 use super::truth::Truth;
 use super::{Condition, Path, Proofs, Zone, ZoneTable};

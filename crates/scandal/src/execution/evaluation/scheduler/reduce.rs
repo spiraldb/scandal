@@ -256,18 +256,7 @@ impl File {
             Output::Project(expr) => {
                 let expr = program.membership.as_ref().map_or(expr, |m| &m.residual);
                 let mut batch = self.positioned(&rows, batch)?;
-                let array = if program.projects_positions
-                    || program.query.live() && crate::kernel::project::expr_contains_row_idx(expr)
-                {
-                    crate::kernel::project::execute_with(
-                        batch.apply(expr, ctx.allocator())?,
-                        &mut ctx,
-                        &mut values,
-                    )
-                } else {
-                    crate::recipes::apply_with(&batch.array, expr, &mut ctx, &mut values)
-                };
-                let array = match array {
+                let array = match batch.apply_with(expr, &mut ctx, &mut values) {
                     Ok(array) => array,
                     Err(None) => return Ok(false),
                     Err(Some(error)) => return Err(error),

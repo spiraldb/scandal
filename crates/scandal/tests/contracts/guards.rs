@@ -1,10 +1,15 @@
 //! A failed optional proof, a guarded expression, and a required error.
 use super::*;
-use scandal::plan::{Span, Step};
+use scandal::plan::{AggRequest, IntegerSum, Span, Step, SumWidth, UnnestNullHandling, UnnestSpec};
 use scandal::scan::LinkEstimate;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::fns::{count::Count, max::Max};
+use vortex_array::dtype::FieldPath;
 use vortex_error::vortex_err;
-use vortex_expr::or;
+use vortex_expr::{or, pack};
+use vortex_functions::expr::case_when;
+use vortex_scan::row_idx::row_idx;
 
 #[test]
 fn a_failed_optional_table_leaves_the_filter_to_the_rows() {
@@ -53,6 +58,122 @@ fn only_unguarded_divisions_can_fail() {
         .err()
         .expect("division precedes the guard");
     assert!(error.to_string().to_lowercase().contains("zero"), "{error}");
+}
+
+/// Asking for the position beside it, or repeating the row, must not make a guarded division fail.
+#[test]
+fn a_guard_holds_with_row_positions_and_expansion() {
+    let (a, b) = (ints([0, 3, 4, 0]), ints([12, 12, 12, 12]));
+    let items = ints([1, 2, 3, 4]);
+    let list = DType::List(Arc::new(items.dtype().clone()), Nullability::NonNullable);
+    let schema = DType::struct_(
+        [
+            ("a", a.dtype().clone()),
+            ("b", b.dtype().clone()),
+            ("items", list.clone()),
+        ],
+        Nullability::NonNullable,
+    );
+    let items = ColumnPlan::list(list, ints([0, 1, 2, 3]), items, Some(ints([1, 1, 1, 1])));
+    let children = Children::resident(vec![a, b, Arc::new(items.unwrap())]);
+    let plan = Arc::new(Plan::group(4, schema, children).unwrap());
+    let ratio = binary(NumericOperator::Div, col("b"), col("a"));
+    let value = or(lt("a", 1), gt(ratio, lit(3i64)));
+    let want = |position: bool| {
+        let row = |(i, v): (usize, bool)| {
+            let mut row = vec![Scalar::from(v)];
+            row.extend(position.then(|| Scalar::from(i as u64)));
+            row
+        };
+        [true, true, false, true]
+            .into_iter()
+            .enumerate()
+            .map(row)
+            .collect::<Vec<_>>()
+    };
+    let mut wrong = vec![];
+    for (position, expand) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut fields = vec![("v", value.clone())];
+        if position {
+            fields.push(("i", row_idx()));
+        }
+        let fields = pack(fields, Nullability::NonNullable);
+        let emit = if expand {
+            let path = FieldPath::from_name("items");
+            let row = UnnestSpec::virtual_row_dtype(plan.dtype(), &path, UnnestNullHandling::Drop)
+                .unwrap();
+            Emit::unnest(UnnestSpec::new(path, fields.bind(&row).unwrap()))
+        } else {
+            Emit::Project(fields.bind(plan.dtype()).unwrap())
+        };
+        let query = Query {
+            rows: None,
+            filter: None,
+            emit,
+            ordered: true,
+            wanted: Wanted::All,
+        };
+        match image::scan(
+            plan.clone(),
+            query,
+            &SESSION,
+            Default::default(),
+            |_, _| unreachable!(),
+        ) {
+            Ok(answer) => assert_eq!(rows_of(answer), want(position), "{position} {expand}"),
+            Err(e) => wrong.push(format!("position {position}, expanded {expand}: {e}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Grouping keys and measures keep their guards too.
+#[test]
+fn a_guard_holds_in_keys_and_measures() {
+    let plan = group(vec![ints([0, 3, 4, 0]), ints([12, 12, 12, 12])]);
+    let ratio = binary(NumericOperator::Div, col("b"), col("a"));
+    let guarded = or(lt("a", 1), gt(ratio.clone(), lit(3i64)));
+    let value = case_when(guarded.clone(), lit(1i64), lit(0i64));
+    let bind = |e: &Expression| e.bind(plan.dtype()).unwrap();
+    let count = |e: &Expression| AggRequest::expr(bind(e), Count.bind(Default::default()));
+    let sum = |e: &Expression| AggRequest::expr(bind(e), IntegerSum.bind(SumWidth::Wrapping));
+    let max = |e: &Expression| AggRequest::expr(bind(e), Max.bind(Default::default()));
+    let grouped = |keys: &[&Expression], measures| {
+        Emit::grouped_aggregate(keys.iter().map(|e| bind(e)).collect(), measures).unwrap()
+    };
+    let cases = [
+        ("count", Emit::scalar_aggregate(vec![count(&guarded)])),
+        ("sum", Emit::scalar_aggregate(vec![sum(&value)])),
+        ("max", Emit::scalar_aggregate(vec![max(&value)])),
+        ("key", grouped(&[&guarded], vec![AggRequest::row_count()])),
+        ("case key", grouped(&[&value], vec![sum(&col("b"))])),
+        ("two keys", grouped(&[&guarded, &col("b")], vec![])),
+        ("grouped sum", grouped(&[&col("b")], vec![sum(&value)])),
+        (
+            "grouped count",
+            grouped(&[&col("b")], vec![count(&guarded), max(&value)]),
+        ),
+    ];
+    let mut wrong = vec![];
+    for (name, emit) in cases {
+        let query = Query {
+            rows: None,
+            filter: None,
+            emit,
+            ordered: false,
+            wanted: Wanted::All,
+        };
+        if let Err(e) = image::scan(
+            plan.clone(),
+            query,
+            &SESSION,
+            Default::default(),
+            |_, _| unreachable!(),
+        ) {
+            wrong.push(format!("{name}: {e}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]

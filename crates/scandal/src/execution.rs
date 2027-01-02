@@ -56,7 +56,6 @@ struct VisitKey {
 pub struct Program {
     plan: Arc<Plan>,
     query: BoundQuery,
-    projects_positions: bool,
     membership: Option<evaluation::Membership>,
     // An attained integer bound from a seat, in scalar request order.
     extrema: Vec<arc_swap::ArcSwapOption<vortex_array::scalar::Scalar>>,
@@ -77,7 +76,6 @@ impl Program {
         Ok(Self {
             rates: Book::default(),
             plan,
-            projects_positions: matches!(query.output(),Output::Project(e) if crate::kernel::project::expr_contains_row_idx(e)),
             query,
             membership,
             extrema,

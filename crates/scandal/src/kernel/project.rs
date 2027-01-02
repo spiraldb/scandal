@@ -9,11 +9,9 @@ use vortex_array::arrays::scalar_fn::{AnyScalarFn, ScalarFnArrayExt};
 use vortex_array::arrays::{
     Dict, FixedSizeList, List, ListView, RunEnd, ScalarFn, ScalarFnArray, Struct,
 };
-use vortex_array::expr::BoundExpression;
 use vortex_array::matcher::Matcher;
 use vortex_array::{ArrayEq, ArrayRef, ArraySlots, Canonical, EqMode, ExecutionCtx, IntoArray};
 use vortex_error::{VortexError, VortexResult};
-use vortex_expr::ArrayExprExt;
 use vortex_functions::list_transform::ListTransform;
 
 pub(crate) fn contains_scalar_fn(arr: &ArrayRef) -> bool {
@@ -178,38 +176,4 @@ fn selected<E: EvaluationError>(
         arr
     };
     execute_with(dict.execute::<Canonical>(ctx)?.into_array(), ctx, values)
-}
-
-pub(crate) fn expr_contains_row_idx(expr: &BoundExpression) -> bool {
-    if expr
-        .as_scalar()
-        .is_some_and(|sf| sf.id().as_ref() == "vortex.row_idx")
-    {
-        return true;
-    }
-    expr.children().iter().any(expr_contains_row_idx)
-}
-
-pub(crate) fn apply_bound_with_row_idx(
-    expr: &BoundExpression,
-    decoded: &ArrayRef,
-    row_ids: &ArrayRef,
-) -> VortexResult<ArrayRef> {
-    if expr
-        .as_scalar()
-        .is_some_and(|sf| sf.id().as_ref() == "vortex.row_idx")
-    {
-        return Ok(row_ids.clone());
-    }
-    if !expr_contains_row_idx(expr) {
-        return decoded.clone().apply_bound(expr);
-    }
-    if let Some(sf) = expr.as_scalar() {
-        let mut children = Vec::with_capacity(expr.children().len());
-        for child in expr.children() {
-            children.push(apply_bound_with_row_idx(child, decoded, row_ids)?);
-        }
-        return Ok(ScalarFnArray::try_new(sf.clone(), children)?.into_array());
-    }
-    decoded.clone().apply_bound(expr)
 }

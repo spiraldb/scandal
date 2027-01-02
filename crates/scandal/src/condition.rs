@@ -27,8 +27,8 @@ use truth::Truth;
 use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
-use vortex_temporal::datetime::{Date, TimeUnit};
 use vortex_array::scalar_fn::builtin::operators::FloatOrder;
+use vortex_temporal::datetime::{Date, TimeUnit};
 
 #[cfg(test)]
 use crate::FieldOrdinal;

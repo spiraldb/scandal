@@ -306,7 +306,7 @@ impl<W: Word> Inputs<W> {
                     source: Source::Literal,
                 })
         } else if expr.is_root() || expr.pure_field_path().is_some() {
-            Column::load(eval_expr_preserving_encoding(batch, expr)?, ctx)?
+            Column::load(eval_expr_preserving_encoding(batch, expr, ctx)?, ctx)?
         } else {
             return Ok(None);
         };

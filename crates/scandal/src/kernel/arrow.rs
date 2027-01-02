@@ -284,22 +284,18 @@ mod tests {
         ])
         .into_array();
 
-        let dict_vals_c = VarBinViewArray::from_iter_str([
-            "third buffer outlined string value",
-            "mid",
-        ])
-        .into_array();
+        let dict_vals_c =
+            VarBinViewArray::from_iter_str(["third buffer outlined string value", "mid"])
+                .into_array();
         let dict_c = DictArray::try_new(
             PrimitiveArray::from_iter([0u32, 1, 0, 0, 1]).into_array(),
             dict_vals_c,
         )?
         .into_array();
 
-        let mixed_utf8 = ChunkedArray::try_new(
-            [dict_a, plain_b, dict_c],
-            dict_vals_a.dtype().clone(),
-        )?
-        .into_array();
+        let mixed_utf8 =
+            ChunkedArray::try_new([dict_a, plain_b, dict_c], dict_vals_a.dtype().clone())?
+                .into_array();
 
         let bin_vals = VarBinViewArray::from_iter_bin([
             b"abc".as_slice(),
@@ -312,11 +308,8 @@ mod tests {
         )?
         .into_array();
 
-        let rows = Rows::from_fields(&[
-            ("mixed_utf8", mixed_utf8),
-            ("dict_bin", dict_bin),
-        ])?
-        .into_array();
+        let rows =
+            Rows::from_fields(&[("mixed_utf8", mixed_utf8), ("dict_bin", dict_bin)])?.into_array();
         let target = session.arrow().default_arrow_export_field(rows.dtype())?;
         let expected = rows
             .clone()
@@ -333,11 +326,9 @@ mod tests {
         let compact_opts = ArrowExportOptions::default().with(CompactBuffers(true));
 
         let big_unused = "x".repeat(4096);
-        let dict_vals = VarBinViewArray::from_iter_str([
-            big_unused.as_str(),
-            "kept outlined string payload",
-        ])
-        .into_array();
+        let dict_vals =
+            VarBinViewArray::from_iter_str([big_unused.as_str(), "kept outlined string payload"])
+                .into_array();
         let dict = DictArray::try_new(
             PrimitiveArray::from_iter([1u32, 1, 1]).into_array(),
             dict_vals,
@@ -345,9 +336,9 @@ mod tests {
         .into_array();
         let rows = Rows::from_fields(&[("s", dict)])?.into_array();
         let target = session.arrow().default_arrow_export_field(rows.dtype())?;
-        let expected = rows
-            .clone()
-            .execute_arrow_with_options(Some(&target), &compact_opts, &mut ctx)?;
+        let expected =
+            rows.clone()
+                .execute_arrow_with_options(Some(&target), &compact_opts, &mut ctx)?;
         let actual = rows.export_struct(&target, &compact_opts, &mut ctx)?;
         assert_eq!(actual.to_data(), expected.to_data());
 

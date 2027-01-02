@@ -14,14 +14,10 @@ use vortex_mask::Mask;
 
 use super::Expansion;
 use super::filter::{filter_virtual_row_preserving_run_end, materialize_gather_take};
-use crate::fields::{apply_bound_rebound, rebind_bound_expr};
-use crate::kernel::project::{
-    apply_bound_with_row_idx, execute_projected_array, expr_contains_row_idx,
-};
+use crate::kernel::project::execute_projected_array;
 use crate::scan::Batch;
 use scandal_list::{Kind, Resolved};
 use vortex_array::arrays::PrimitiveArray;
-use vortex_array::expr::BoundExpression;
 
 pub(super) fn build_ends_array(ends: &[u64], last: u64, alloc: &BufferAllocatorRef) -> ArrayRef {
     if last <= i32::MAX as u64 {
@@ -32,24 +28,15 @@ pub(super) fn build_ends_array(ends: &[u64], last: u64, alloc: &BufferAllocatorR
 }
 
 impl Batch {
-    pub(crate) fn apply(
-        &self,
-        expr: &BoundExpression,
-        alloc: &BufferAllocatorRef,
-    ) -> VortexResult<ArrayRef> {
-        if !expr_contains_row_idx(expr) {
-            return apply_bound_rebound(self.array.clone(), expr);
-        }
+    /// A position per output row, kept as one run per repeated parent.
+    pub(crate) fn position_array(&self, alloc: &BufferAllocatorRef) -> ArrayRef {
         let mut ids = alloc.with_capacity::<u64>(self.rows.len() as usize);
         self.rows.visit_runs(|run| ids.extend(run));
         let ids = PrimitiveArray::new(ids.freeze(), Validity::NonNullable).into_array();
-        let ids = if let Some(ends) = self.rows.ends() {
-            wrap_in_run_end(ends.clone(), ids, self.array.len())
-        } else {
-            ids
-        };
-        let rebound = rebind_bound_expr(expr, self.array.dtype())?;
-        apply_bound_with_row_idx(&rebound, &self.array, &ids)
+        match self.rows.ends() {
+            Some(ends) => wrap_in_run_end(ends.clone(), ids, self.array.len()),
+            None => ids,
+        }
     }
 }
 
@@ -280,10 +267,7 @@ fn finish_unnest_virtual_row(
 ) -> VortexResult<Option<Batch>> {
     batch.rows.repeat(ends_arr.clone());
     if let Some(post_expr) = &spec.post_filter {
-        let post = batch.apply(
-            post_expr.as_ref().map_err(Clone::clone)?,
-            exec_ctx.allocator(),
-        )?;
+        let post = batch.apply(post_expr.as_ref().map_err(Clone::clone)?, exec_ctx)?;
         let post_mask = post
             .execute::<BoolArray>(exec_ctx)?
             .to_mask_fill_null_false(exec_ctx)?;
@@ -317,8 +301,7 @@ fn finish_unnest_virtual_row(
     }
     let projection = spec.projection.as_ref().map_err(Clone::clone)?;
     if !projection.is_root() {
-        batch.array =
-            execute_projected_array(batch.apply(projection, exec_ctx.allocator())?, exec_ctx)?;
+        batch.array = batch.apply(projection, exec_ctx)?;
     }
     Ok(Some(batch))
 }
