@@ -60,9 +60,11 @@ pub(crate) fn selected(
         if wanted.len() <= batch {
             return Ok(None);
         }
-        if let Some(dict) = array.as_opt::<Dict>()
-            && !dict.codes().is_canonical()
-        {
+        if let Some(dict) = array.as_opt::<Dict>() {
+            // Canonical codes are already sliceable over the shared domain.
+            if dict.codes().is_canonical() {
+                return Ok(None);
+            }
             return selected_codes(dict, under.subset_positional_mask(wanted), ctx).map(Some);
         }
         if !matches!(
