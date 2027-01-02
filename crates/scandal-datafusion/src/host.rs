@@ -416,7 +416,8 @@ impl Partition {
             host.keep_reading(pull.then_some(&mut *left))?;
             match done {
                 Progress::Output(batch) => {
-                    worker.handoff(None);
+                    // The stream consumer polls again after exporting and consuming this batch.
+                    worker.handoff(Some(now()));
                     return Ok(Some(batch));
                 }
                 Progress::Done => break,
