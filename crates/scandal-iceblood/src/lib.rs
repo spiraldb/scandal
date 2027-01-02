@@ -228,6 +228,11 @@ unsafe extern "C" fn ibq_text_bound(
         let descending = desc != 0;
         if let Some(old) = b.cutoff {
             vortex_ensure!(old == (i, descending), "changed order key");
+        } else if matches!(b.wanted, Wanted::Top(key, desc, false, _) if key == i && desc == descending)
+        {
+            // This scan sees every candidate. Top-N already maintains the
+            // inclusive cutoff, including when the host tightens its bound.
+            return Ok(0);
         } else {
             vortex_ensure!(
                 i < b.names.len() && b.dtype.is_none(),
