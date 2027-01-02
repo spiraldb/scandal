@@ -22,6 +22,7 @@ vortex-error.workspace = true
 vortex-session.workspace = true
 
 [dev-dependencies]
+scandal-vortex-kernels = { path = "../scandal-vortex-kernels" }
 arrow-select.workspace = true
 arrow-row.workspace = true
 bytes.workspace = true

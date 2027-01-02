@@ -23,6 +23,7 @@ vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
 
 [dev-dependencies]
+scandal-vortex-kernels = { path = "../scandal-vortex-kernels" }
 scandal = { path = "../scandal", features = ["audit", "counters", "gather"] }
 parquet = { workspace = true }
 arrow-array = { workspace = true }

@@ -23,6 +23,7 @@ vortex-layout = { workspace = true }
 vortex-session = { workspace = true }
 
 [dev-dependencies]
+scandal-vortex-kernels = { path = "../scandal-vortex-kernels" }
 async-trait.workspace = true
 futures.workspace = true
 object_store.workspace = true
