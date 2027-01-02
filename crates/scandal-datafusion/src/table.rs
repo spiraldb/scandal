@@ -4,7 +4,6 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use crate::expr::is_infallible;
 use crate::{TranslatedFilter, default_scandal_session, translate_logical_expr};
 use arrow_schema::{DataType, Field, SchemaRef};
 use async_trait::async_trait;
@@ -395,7 +394,7 @@ impl TableProvider for ScandalTable {
                 }
             }
             let translated = self.translate(filter);
-            let safe = guarded || matches!(&translated, TranslatedFilter::Exact(p) | TranslatedFilter::Inexact(p) if is_infallible(p.expr()));
+            let safe = guarded || matches!(&translated, TranslatedFilter::Exact(p) | TranslatedFilter::Inexact(p) if p.is_infallible(self.0.plan.dtype()));
             let support = match translated {
                 TranslatedFilter::Exact(_) if safe => TableProviderFilterPushDown::Exact,
                 TranslatedFilter::Inexact(_) if safe => TableProviderFilterPushDown::Inexact,

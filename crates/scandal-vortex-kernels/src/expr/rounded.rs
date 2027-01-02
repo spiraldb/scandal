@@ -1,4 +1,5 @@
 //! Arrow rounds decimal inputs once, directly to the requested float.
+use super::rounds_once;
 use arrow_schema::DataType;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::kernel::SupportsFn;
@@ -14,17 +15,13 @@ use vortex_session::registry::CachedId;
 pub struct RoundedFloat;
 
 impl RoundedFloat {
-    /// Use the native cast when the integer and power of ten are both
-    /// exactly representable, so only the final division or product rounds.
+    /// Use the native cast where it rounds as Arrow does.
     pub fn cast(input: Expression, from: &DType, to: DType) -> Option<Expression> {
-        let from = from.as_decimal_opt()?;
+        let from = *from.as_decimal_opt()?;
         let DType::Primitive(pt @ (PType::F32 | PType::F64), _) = to else {
             return None;
         };
-        if pt == PType::F64
-            && u32::from(from.precision()) <= f64::DIGITS
-            && from.scale().unsigned_abs() <= 22
-        {
+        if pt == PType::F64 && rounds_once(from) {
             Some(cast(input, to))
         } else {
             Some(Self.new_expr(pt, [input]))

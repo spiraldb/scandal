@@ -1,6 +1,5 @@
 //! Physical filters are expressed in the output coordinates of this leaf.
 use super::*;
-use crate::expr::is_infallible;
 use crate::rules::aggregate::substitute_proj_expr;
 use crate::{TranslatedFilter, translate_physical_expr};
 
@@ -38,17 +37,13 @@ impl ScandalExec {
                         &table.schema,
                         &table.session,
                     ) {
-                        TranslatedFilter::Exact(p)
-                            if is_infallible(p.expr()) && p.bind(table.plan.dtype()).is_ok() =>
-                        {
+                        TranslatedFilter::Exact(p) if p.is_infallible(table.plan.dtype()) => {
                             answer.filters[i] = PushedDown::Yes;
                             if !next.filters.contains(&p) {
                                 next.filters.push(p);
                             }
                         }
-                        TranslatedFilter::Inexact(p)
-                            if is_infallible(p.expr()) && p.bind(table.plan.dtype()).is_ok() =>
-                        {
+                        TranslatedFilter::Inexact(p) if p.is_infallible(table.plan.dtype()) => {
                             // Keep PushedDown::No so DataFusion retains FilterExec above us,
                             // while attaching the sound over-approximation for zone pruning.
                             let p = p.with_residual();

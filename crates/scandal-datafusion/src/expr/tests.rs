@@ -492,6 +492,50 @@ fn decimal_cast_float64_rounds_once() -> VortexResult<()> {
 }
 
 #[test]
+fn a_cast_declared_without_nulls_still_passes_them_on() -> Result<(), Box<dyn std::error::Error>> {
+    let session = VortexSession::default();
+    for precision in [15, 38] {
+        let schema = Schema::new(vec![Field::new(
+            "d",
+            DataType::Decimal128(precision, 2),
+            true,
+        )]);
+        let target = Arc::new(Field::new("d", DataType::Float64, false));
+        let cast: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new_with_target_field(
+            Arc::new(PhysicalColumn::new("d", 0)),
+            target,
+            None,
+        ));
+        let limit: Arc<dyn PhysicalExpr> =
+            Arc::new(PhysicalLiteral::new(ScalarValue::Float64(Some(0.5))));
+        let expr: Arc<dyn PhysicalExpr> =
+            Arc::new(PhysicalBinaryExpr::new(cast, Operator::Gt, limit));
+        let TranslatedFilter::Exact(pred) = translate_physical_expr(&expr, &[0], &schema, &session)
+        else {
+            return Err("expected an exact filter".into());
+        };
+        let array =
+            DecimalArray::from_option_iter([None, Some(100_i128)], DecimalDType::new(precision, 2))
+                .into_array();
+        let rows = StructArray::try_new(
+            FieldNames::from(["d"]),
+            vec![array],
+            2,
+            Validity::NonNullable,
+        )?
+        .into_array();
+        let root = session.arrow().from_arrow_schema(&schema)?;
+        let mut ctx = session.create_execution_ctx();
+        let hits = rows
+            .apply_bound(&pred.bind(&root)?)?
+            .execute::<BoolArray>(&mut ctx)?
+            .to_mask_fill_null_false(&mut ctx)?;
+        assert!(!hits.value(0) && hits.value(1));
+    }
+    Ok(())
+}
+
+#[test]
 fn dynamic_filter_separates_native_bounds_from_opaque_conjunct()
 -> Result<(), Box<dyn std::error::Error>> {
     let schema = Arc::new(Schema::new(vec![

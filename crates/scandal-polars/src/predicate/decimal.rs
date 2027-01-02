@@ -102,6 +102,18 @@ mod tests {
     use vortex_array::ExecutionCtx;
 
     #[test]
+    fn doubles_past_exact_integers_stay_with_polars() {
+        let term = r#"{"BinaryExpr":{"left":{"Cast":{"expr":{"Column":"x"},"dtype":{"Literal":"Float64"}}},"op":"Eq","right":{"Literal":{"Scalar":{"Float64":90071992547409.94}}}}}"#;
+        let session = new_scan_session();
+        for (precision, kept) in [(15, 0), (16, 1)] {
+            let ty = DType::Decimal(DecimalDType::new(precision, 2), Nullability::Nullable);
+            let root = DType::struct_([("x", ty)], Nullability::NonNullable);
+            let (_, residual) = bind(&[Some(term.into())], &root, &session, |_| None);
+            assert_eq!(residual.len(), kept);
+        }
+    }
+
+    #[test]
     fn decimal_filter_keeps_fractional_threshold_and_nulls()
     -> Result<(), Box<dyn std::error::Error>> {
         let term = r#"{"Function":{"function":{"Boolean":"Not"},"input":[{"BinaryExpr":{"left":{"Cast":{"expr":{"Column":"x"},"dtype":{"Literal":{"Decimal":[12,3]}}}},"op":"GtEq","right":{"Literal":{"Scalar":{"Decimal":["-1221",38,3]}}}}}]}}"#;

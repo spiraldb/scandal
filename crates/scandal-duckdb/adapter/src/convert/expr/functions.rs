@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use scandal_vortex_kernels::decimal;
+use scandal_vortex_kernels::expr::rounds_once;
 use scandal_vortex_kernels::minute::{Minute, MinuteOp};
 use vortex::array::scalar_fn::builtin::cast::cast_is_infallible_for_values;
 use vortex::dtype::DType;
@@ -124,14 +125,13 @@ pub(super) fn supported_cast(
     if !source.is_decimal() {
         return false;
     }
+    let dtype = |t| DType::from_logical_type(t, Nullability::Nullable);
     if target.as_type_id() == DUCKDB_TYPE::DUCKDB_TYPE_DOUBLE {
-        // DuckDB uses the native integer conversion through BIGINT.
-        return source.as_decimal().0 <= 18;
+        return dtype(source).is_ok_and(|t| t.as_decimal_opt().is_some_and(|d| rounds_once(*d)));
     }
     if !target.is_decimal() {
         return false;
     }
-    let dtype = |t| DType::from_logical_type(t, Nullability::Nullable);
     matches!((dtype(source), dtype(target)), (Ok(from), Ok(to)) if cast_is_infallible_for_values(&from, &to))
 }
 

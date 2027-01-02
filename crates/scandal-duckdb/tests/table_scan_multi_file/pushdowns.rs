@@ -2,7 +2,9 @@
 //! GROUP BY constant + column (CB-Q34 pattern), Top-K ordering,
 //! zone proofs, ILIKE and checked integer arithmetic.
 
-use super::{Database, VortexResult, assert_same, fixture, rows, tempdir};
+use super::{
+    Database, ExtractedValue, VortexResult, assert_same, fixture, rows, tempdir, vortex_err,
+};
 
 #[test]
 fn decimal_bounds_exclude_files_before_reading_values() -> VortexResult<()> {
@@ -23,8 +25,8 @@ fn decimal_bounds_exclude_files_before_reading_values() -> VortexResult<()> {
         let sql = format!("SELECT d FROM scandal_parquet('{path}/*.parquet') WHERE {predicate}");
         assert_eq!(rows(&conn, &sql)?.len(), 16);
         let result = rows(&conn, &format!("EXPLAIN ANALYZE {sql}"))?;
-        let super::ExtractedValue::Varchar(plan) = &result[0][1] else {
-            return Err(super::vortex_err!("missing analyzed plan"));
+        let ExtractedValue::Varchar(plan) = &result[0][1] else {
+            return Err(vortex_err!("missing analyzed plan"));
         };
         for metric in ["files_excluded: 1 ", "rows_delivered: 16 "] {
             assert!(plan.as_str().contains(metric), "{sql}: {}", plan.as_str());
@@ -34,6 +36,53 @@ fn decimal_bounds_exclude_files_before_reading_values() -> VortexResult<()> {
         format!("SELECT d FROM scandal_parquet('{path}/*.parquet') WHERE d::DECIMAL(4,2) < 0");
     let error = rows(&conn, &sql).unwrap_err().to_string();
     assert!(error.contains("Conversion Error"), "{error}");
+    Ok(())
+}
+
+// Neighbours of 2^53 in the last decimal place round to different doubles.
+#[test]
+fn decimals_cast_to_double_as_duckdb_rounds_them() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    for (p, base) in [
+        (15, 999_999_999_999_990_i64),
+        (16, 9_007_199_254_740_990),
+        (18, 999_999_999_999_999_990),
+    ] {
+        for s in [2, 7] {
+            let path = dir.path().join(format!("{p}_{s}.parquet"));
+            let path = path.display();
+            conn.query(&format!(
+                "COPY (SELECT (text[:-{s} - 1] || '.' || right(text, {s}))::DECIMAL({p},{s}) AS d \
+                 FROM (SELECT ({base} + i)::VARCHAR AS text FROM range(10) t(i))) TO '{path}'"
+            ))?;
+            conn.query(&format!(
+                "CREATE OR REPLACE VIEW native AS FROM read_parquet('{path}')"
+            ))?;
+            let source = format!("scandal_parquet('{path}')");
+            for query in [
+                "SELECT d::DOUBLE FROM {t} ORDER BY d",
+                "SELECT d::DOUBLE AS k, count(*) FROM {t} GROUP BY k ORDER BY k",
+                "SELECT min(d::DOUBLE), max(d::DOUBLE) FROM {t}",
+                "SELECT d FROM {t} WHERE d::DOUBLE = (SELECT d::DOUBLE FROM native ORDER BY d LIMIT 1 OFFSET 3) ORDER BY d",
+            ] {
+                assert_same(&conn, &source, query)?;
+            }
+            for row in rows(&conn, "SELECT d::DOUBLE::VARCHAR FROM native")? {
+                let ExtractedValue::Varchar(x) = &row[0] else {
+                    return Err(vortex_err!("missing text"));
+                };
+                let x = x.as_str();
+                assert_same(
+                    &conn,
+                    &source,
+                    &format!("SELECT count(*) FROM {{t}} WHERE d::DOUBLE = {x}::DOUBLE"),
+                )?;
+            }
+        }
+    }
     Ok(())
 }
 

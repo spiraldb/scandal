@@ -8,6 +8,7 @@ use crate::DecodeList;
 use arrow_array::Array;
 use arrow_array::cast::AsArray;
 use scandal::plan::{NumericOperator, numeric};
+use scandal_vortex_kernels::expr::rounds_once;
 use scandal_vortex_kernels::wrapping_math::rewrite_wrapping_int_math;
 use serde_json::Value;
 use vortex_array::ExecutionCtx;
@@ -251,11 +252,7 @@ impl Binder<'_> {
         };
         let to = DType::Primitive(ptype, ty.nullability());
         // All three Polars cast modes agree where conversion is total.
-        // Polars divides by the rounded integer power of ten. Vortex
-        // computes the power in f64. Up to 10^22 the factor is exact.
-        let decimal = ty
-            .as_decimal_opt()
-            .is_some_and(|d| (0..=22).contains(&d.scale()));
+        let decimal = ptype == PType::F64 && ty.as_decimal_opt().is_some_and(|d| rounds_once(*d));
         if !(ty.is_boolean() || ty.is_int() || ty.is_float() || decimal)
             || !cast_is_infallible_for_values(&ty, &to)
         {

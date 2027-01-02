@@ -13,7 +13,7 @@ use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, Column, Liter
 use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr_common::physical_expr::is_volatile;
 use scandal_vortex_kernels::decimal::{self, DecimalMath, Output};
-use scandal_vortex_kernels::expr::RoundedFloat;
+use scandal_vortex_kernels::expr::{RoundedFloat, is_infallible_expr};
 use scandal_vortex_kernels::list_reduce::ListReduce;
 use vortex_array::VortexSessionExecute;
 use vortex_array::dtype::DecimalDType;
@@ -61,6 +61,12 @@ pub(crate) struct ExpressionConverter(VortexSession);
 impl ExpressionConverter {
     pub(crate) fn new(session: VortexSession) -> Self {
         Self(session)
+    }
+
+    /// Whether the scan may evaluate this on rows that DataFusion would skip.
+    pub(crate) fn is_infallible(&self, expr: &Expression, schema: &Schema) -> bool {
+        let dtype = self.0.arrow().from_arrow_schema(schema);
+        dtype.is_ok_and(|t| expr.bind(&t).is_ok_and(|e| is_infallible_expr(&e)))
     }
 
     /// Keep the precision and scale selected by the physical planner at
@@ -250,7 +256,10 @@ impl ExpressionConverter {
             let inner = self.basic(input, schema)?;
             let src = input.data_type(schema).ok()?;
             let field = expr.return_field(schema).ok()?;
+            // The declared field can hide the nulls that the cast passes on.
+            let nullable = expr.nullable(schema).ok()?;
             let target = self.0.arrow().from_arrow_field(&field).ok()?;
+            let target = target.with_nullability(nullable.into());
             let source = self
                 .0
                 .arrow()

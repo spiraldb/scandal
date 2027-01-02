@@ -40,6 +40,7 @@ use membership::try_translate_pure_col_in_list;
 use opaque::DataFusionExprFn;
 pub(crate) use opaque::expr_contains_opaque;
 pub(crate) use opaque::opaque_expr;
+use scandal_vortex_kernels::expr::is_infallible_expr;
 pub(crate) use scandal_vortex_kernels::wrapping_math::{
     WrappingIntMath, WrappingIntOp, rewrite_wrapping_int_math,
 };
@@ -92,6 +93,11 @@ impl PushedPredicate {
             );
         }
         Ok(bound)
+    }
+
+    /// Whether the scan may evaluate this on rows that DataFusion would skip.
+    pub(crate) fn is_infallible(&self, root_dtype: &DType) -> bool {
+        self.bind(root_dtype).is_ok_and(|e| is_infallible_expr(&e))
     }
 
     /// Binds a slice of [`PushedPredicate`]s as a conjunctive `Option<BoundExpression>` against `root_dtype`.
@@ -316,14 +322,6 @@ pub fn rebind_columns(
             Ok(Transformed::yes(remapped))
         })
         .map(|t| t.data)
-}
-
-/// Whether evaluating `expr` can never fail, so the scan may evaluate it on rows the host would
-/// skip (e.g. element filters hoisted ahead of an `UNNEST`, or advisory dynamic filters).
-pub fn is_infallible(expr: &Expression) -> bool {
-    expr.as_scalar()
-        .is_none_or(|scalar_fn| scalar_fn.signature().is_infallible())
-        && expr.children().iter().all(is_infallible)
 }
 
 fn extract_physical_lit(expr: &Arc<dyn PhysicalExpr>) -> Option<&ScalarValue> {

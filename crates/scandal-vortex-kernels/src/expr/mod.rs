@@ -8,6 +8,7 @@ pub mod utf8_prefix_in;
 pub use rounded::RoundedFloat;
 pub use utf8_prefix_in::{Utf8PrefixIn, Utf8PrefixInOptions};
 
+use vortex_array::dtype::DecimalDType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar_fn::builtin::cast::{Cast, cast_is_infallible_for_values};
 use vortex_array::scalar_fn::builtin::literal::Literal;
@@ -15,6 +16,13 @@ use vortex_array::scalar_fn::builtin::{boolean::Boolean, operators::BooleanOpera
 use vortex_functions::dynamic::DynamicComparison;
 use vortex_functions::dynamic_expression::DynamicExpression;
 use vortex_functions::list_transform::{ListTransform, ListTransformOptions};
+
+/// Whether the native cast rounds this decimal only once. The stored integer
+/// and the power of ten are then both exact, so every division or product by
+/// that power gives the nearest `f64`.
+pub fn rounds_once(decimal: DecimalDType) -> bool {
+    u32::from(decimal.precision()) <= f64::DIGITS && decimal.scale().unsigned_abs() <= 22
+}
 
 #[inline]
 pub fn is_infallible_node(node: &BoundExpression) -> bool {

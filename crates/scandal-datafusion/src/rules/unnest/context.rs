@@ -15,7 +15,7 @@ use vortex_expr::{Expression, get_item, root, transform::replace};
 use super::UnnestInput;
 use super::expr::{classify_virtual_expr_refs, extract_struct_field_chain, substitute_columns};
 use crate::convert::ExpressionConverter;
-use crate::expr::{PushedPredicate, is_infallible, remap_physical_expr_to_table};
+use crate::expr::{PushedPredicate, remap_physical_expr_to_table};
 
 pub(super) struct PreUnnestContext {
     pub cur_to_table: Vec<PhysicalExprRef>,
@@ -50,7 +50,7 @@ pub(super) fn extract_pre_unnest_context(
                 && !converter
                     .try_convert(&sub, table_schema)?
                     .as_ref()
-                    .is_some_and(is_infallible)
+                    .is_some_and(|e| converter.is_infallible(e, table_schema))
             {
                 return Ok(None);
             }
@@ -146,7 +146,7 @@ pub(super) fn partition_outer_filter_conjuncts(
 
         if !uses_elem {
             if let Some(vx_parent) = converter.try_convert(c, table_schema)? {
-                if is_infallible(&vx_parent) {
+                if converter.is_infallible(&vx_parent, table_schema) {
                     parent_predicates.push(PushedPredicate::new(vx_parent));
                 } else {
                     post_filter_exprs.push(vx_parent);
@@ -157,7 +157,9 @@ pub(super) fn partition_outer_filter_conjuncts(
         } else if !uses_parent {
             if let Some(vx_virt) = converter.try_convert(c, virtual_table_schema)? {
                 let vx_elem = replace(vx_virt.clone(), &elem_root_ref, root());
-                if effective_null_handling == UnnestNullHandling::Drop && is_infallible(&vx_elem) {
+                if effective_null_handling == UnnestNullHandling::Drop
+                    && converter.is_infallible(&vx_virt, virtual_table_schema)
+                {
                     element_filter_exprs.push(vx_elem);
                 } else {
                     post_filter_exprs.push(vx_virt);
