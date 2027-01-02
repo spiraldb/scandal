@@ -169,7 +169,7 @@ pub(crate) struct Strip {
 // Price only the work still divisible at this point.
 enum Remaining {
     Tests(u64),
-    Assembly(u64),
+    Assembly(u64, f64),
     Delivery,
 }
 
@@ -185,7 +185,7 @@ impl Scheduler {
         // clock can give every step within a turn the same timestamp.
         let (mut cpu, mut turns, assembly, saved) = match remaining {
             Remaining::Delivery => (0., 1, 0., 0.),
-            Remaining::Tests(setup) | Remaining::Assembly(setup) => {
+            Remaining::Tests(setup) | Remaining::Assembly(setup, _) => {
                 let groups = program.rates[&Work(Goal::Groups)].get(0);
                 let (rate, saved, _) = groups.filter();
                 let setup = if setup == 0 { movement } else { setup as f64 };
@@ -221,18 +221,17 @@ impl Scheduler {
         } else if program.query.is_aggregate() {
             (1. - saved, assembly + host)
         } else {
-            // Once measured per row, drain time is divisible work. Charging
-            // it again per new batch would penalize splitting a slow return.
             let rate = program.rates[&Work(Goal::Host)].get(0).filter().0;
-            cpu += rate.unwrap_or(program.query.input.columns.len() as f64);
-            (
-                1.,
-                if rate.is_some() {
-                    assembly
-                } else {
-                    assembly + host
-                },
-            )
+            let columns = program.query.input.columns.len().max(1) as f64;
+            let repeated = match remaining {
+                Remaining::Assembly(_, slots) => slots / columns,
+                _ => 0.,
+            };
+            // Apportion measured return time between rows and the domain
+            // exported once per batch. Initially price one unit per field.
+            let row = rate.map_or(columns, |ns| ns * host / (host + ns * repeated));
+            cpu += row;
+            (1., assembly + row * repeated + if rate.is_none() { host } else { 0. })
         };
         move |rows| {
             let work = rows as f64 * cpu;
@@ -1307,7 +1306,12 @@ impl File {
                         d.workers.saturating_sub(d.scan.stock()).max(1)
                     };
                     if lanes > 1 {
-                        let work = Remaining::Assembly(now().saturating_sub(fields.at));
+                        let slots = if matches!(out, Output::Project(_)) {
+                            self.repeated_slots(&live)
+                        } else {
+                            0.
+                        };
+                        let work = Remaining::Assembly(now().saturating_sub(fields.at), slots);
                         lanes = d.shares(lanes, work)(live.len());
                     }
                     // A completed histogram already reduced every row on this page.
@@ -1324,27 +1328,19 @@ impl File {
                     {
                         lanes = 1;
                     }
-                    let dictionary = if lanes > 1 && matches!(out, Output::Project(_)) {
-                        self.text_dictionary(&live)
-                    } else {
-                        None
-                    };
-                    let batch = if dictionary.is_some() {
-                        program.batch
-                    } else if matches!(out, Output::Project(_)) {
+                    let batch = if matches!(out, Output::Project(_)) {
                         d.batch(live.len(), lanes)
                     } else {
                         live.len().div_ceil(lanes as u64)
                     };
                     let spans = if live.len() > batch {
-                        let spans = self.spans(&live, batch, dictionary);
+                        let spans = self.spans(&live, batch);
                         lanes = lanes.min(spans.len());
                         if matches!(out, Output::Project(_)) {
                             self.compact(d, i, &live, Some(batch), &mut vec![])?;
                         }
                         spans
                     } else {
-                        lanes = 1;
                         Vec::new()
                     };
                     assert!(

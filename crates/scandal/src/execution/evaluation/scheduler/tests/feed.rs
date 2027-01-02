@@ -770,10 +770,10 @@ fn measured_demand_can_cover_later_footers_with_one_worker() {
 }
 
 #[test]
-fn parallel_projection_exports_a_text_dictionary_only_at_host_batch_boundaries() {
-    for batch_rows in [65536, 40000] {
-        let entries = VarBinArray::from_strs(vec!["east", "west"]).into_array();
-        let codes = PrimitiveArray::from_iter((0..65536u32).map(|i| i % 2)).into_array();
+fn parallel_projection_prices_repeated_domains_and_honors_host_limits() {
+    for (batch_rows, domain) in [(65536, 65536), (40000, 65536), (65536, 2)] {
+        let entries = VarBinArray::from_strs(vec!["an out of line string"; domain]).into_array();
+        let codes = PrimitiveArray::from_iter((0..65536u32).map(|i| i % domain as u32)).into_array();
         let dict = DictArray::try_new(codes, entries).unwrap().into_array();
         let plan = table(vec![
             ColumnPlan::resident(PrimitiveArray::from_iter(0..65536i64).into_array()),
@@ -805,8 +805,12 @@ fn parallel_projection_exports_a_text_dictionary_only_at_host_batch_boundaries()
         }
         lengths.sort_unstable();
         assert_eq!(lengths.iter().sum::<usize>(), 65536);
-        assert_eq!(lengths.len(), 65536usize.div_ceil(batch_rows));
-        assert_eq!(lengths.last(), Some(&batch_rows));
+        assert!(lengths.iter().all(|&n| n <= batch_rows));
+        if domain == 2 {
+            assert!(lengths.len() > 1);
+        } else {
+            assert_eq!(lengths.len(), 65536usize.div_ceil(batch_rows));
+        }
     }
 }
 

@@ -54,19 +54,27 @@ pub(crate) fn selected(
     batch: Option<u64>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
-    let compact = if let Some(batch) = batch {
-        // One or more workers will export several vectors from this page.
-        // Resolve encoded strings once before any worker takes a slice.
+    let full = wanted.len() == under.len();
+    if let Some(batch) = batch {
         if wanted.len() <= batch {
             return Ok(None);
         }
-        if let Some(dict) = array.as_opt::<Dict>() {
-            // Canonical codes are already sliceable over the shared domain.
-            if dict.codes().is_canonical() {
-                return Ok(None);
-            }
-            return selected_codes(dict, under.subset_positional_mask(wanted), ctx).map(Some);
+    } else if full || !array.dtype().is_primitive() {
+        return Ok(None);
+    }
+    if let Some(dict) = array.as_opt::<Dict>() {
+        let small = dict.values().len() as u64 <= wanted.len();
+        if small && full && dict.codes().is_canonical() {
+            return Ok(None);
         }
+        let compact = selected_codes(dict, under.subset_positional_mask(wanted), ctx)?;
+        return Ok(Some(if small {
+            compact
+        } else {
+            compact.execute::<Canonical>(ctx)?.into_array()
+        }));
+    }
+    let compact = if batch.is_some() {
         if !matches!(
             array.dtype(),
             DType::Utf8(_) | DType::Binary(_) | DType::Decimal(..)
@@ -76,27 +84,13 @@ pub(crate) fn selected(
         {
             return Ok(None);
         }
-        if wanted.len() == under.len() {
+        if full {
             array.clone()
         } else {
             array.filter(under.subset_positional_mask(wanted))?
         }
     } else {
-        if wanted.len() == under.len() || !array.dtype().is_primitive() {
-            return Ok(None);
-        }
         let mask = under.subset_positional_mask(wanted);
-        // Preserve the domain for subsequent tests and dictionary export
-        // when there is still at least one row per entry.
-        if let Some(dict) = array.as_opt::<Dict>() {
-            let small = dict.values().len() as u64 <= wanted.len();
-            let compact = selected_codes(dict, mask, ctx)?;
-            return Ok(Some(if small {
-                compact
-            } else {
-                compact.execute::<Canonical>(ctx)?.into_array()
-            }));
-        }
         // A contiguous filter can be a view pinning the entire page.
         // Gather that run explicitly. Otherwise pass the bitmap through.
         match (mask.first(), mask.last()) {
@@ -273,10 +267,15 @@ mod tests {
         let page = DictArray::try_new(codes, values)?.into_array();
         let under = RowSet::from_range(0..6);
         let sparse = RowSet::from_indices(vec![0, 2, 3, 5])?;
-        for wanted in [&under, &sparse] {
-            // None leaves the original page and its row mapping in the scheduler.
-            assert!(selected(&page, &under, wanted, Some(2), &mut ctx)?.is_none());
-        }
+        assert!(selected(&page, &under, &under, Some(2), &mut ctx)?.is_none());
+        let compact = selected(&page, &under, &sparse, Some(2), &mut ctx)?.unwrap();
+        let dict = compact.as_::<Dict>();
+        assert_eq!(dict.codes().as_::<Primitive>().as_slice::<u32>(), &[0, 1, 0, 0]);
+        let values = VarBinViewArray::from_iter_str(["a", "b", "c", "d", "e"]).into_array();
+        let page = DictArray::try_new(page.as_::<Dict>().codes().clone(), values)?.into_array();
+        let compact = selected(&page, &under, &sparse, Some(2), &mut ctx)?.unwrap();
+        assert!(compact.is_canonical());
+        assert_eq!(compact.len(), 4);
         Ok(())
     }
 
