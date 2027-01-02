@@ -295,18 +295,67 @@ mod tests {
     use std::ptr;
 
     use prost::Message;
+    use scandal::FieldOrdinal;
+    use scandal::condition::{Conditions, InclusiveUpper, Zone, ZoneTable};
     use scandal::session::new_scan_session;
+    use vortex_array::ExecutionCtx;
     use vortex_array::aggregate_fn::combined::PairOptions;
     use vortex_array::aggregate_fn::fns::mean::Mean;
     use vortex_array::aggregate_fn::fns::sum::Sum;
     use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
+    use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::{DType, Nullability, PType};
+    use vortex_array::scalar::{DecimalValue, Scalar};
     use vortex_error::VortexResult;
     use vortex_expr::proto::ExprSerializeProtoExt;
     use vortex_expr::root;
+    use vortex_expr::{cast, col, gt, lit};
 
     use crate::dynamic::Decoder;
     use crate::ffi::{SCANDAL_AGGREGATE, scandal_agg_request, scandal_emit};
+
+    #[test]
+    fn serialized_decimal_filter_prunes_stored_zones() -> VortexResult<()> {
+        let session = new_scan_session();
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let stored = DecimalDType::new(6, 2);
+        let wide = DecimalDType::new(9, 3);
+        let ty = DType::Decimal(stored, Nullability::Nullable);
+        let root = DType::struct_([("d", ty.clone())], Nullability::NonNullable);
+        let value = |n, ty| Scalar::decimal(DecimalValue::I32(n), ty, Nullability::NonNullable);
+        let bytes = gt(
+            cast(col("d"), DType::Decimal(wide, Nullability::Nullable)),
+            lit(value(1255, wide)),
+        )
+        .serialize_proto()?
+        .encode_to_vec();
+        // SAFETY: the request has no dynamic sources, and bytes outlive binding.
+        let filter = unsafe {
+            Decoder::new(&session, ptr::null(), 0).optional(bytes.as_slice().into(), &root)?
+        };
+        let tests = Conditions::compile(&root, filter.as_ref(), &[])?;
+        let table = ZoneTable::from_zones(
+            ty,
+            [3, 7].into(),
+            &[125, 126].map(|n| Zone {
+                min: Some(value(n, stored)),
+                upper: Some(InclusiveUpper(value(n, stored))),
+                null_count: Some(0),
+                ..Zone::default()
+            }),
+            &mut ctx,
+        )?;
+        let proof = tests.iter().next().unwrap().prove(
+            0..7,
+            &[(&FieldOrdinal(0).into(), &table)],
+            &mut ctx,
+        )?;
+        for row in 0..7 {
+            assert_eq!(proof.permits(row, true), row >= 3);
+            assert_eq!(proof.permits(row, false), row < 3);
+        }
+        Ok(())
+    }
 
     #[test]
     fn float_reassociation_is_per_measure() -> VortexResult<()> {

@@ -1,3 +1,4 @@
+mod decimal;
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicI32, Ordering as Atomic};
 
@@ -68,7 +69,9 @@ fn date_days_integer_lookup_prunes_zones() -> VortexResult<()> {
     )?;
     let path = Path::from(FieldOrdinal(0));
     let answer = cond.zones(&[(&path, &zones)], &mut ctx)?;
-    let rejected: Vec<u64> = (0..40).filter(|&r| answer.proven_false.contains(r)).collect();
+    let rejected: Vec<u64> = (0..40)
+        .filter(|&r| answer.proven_false.contains(r))
+        .collect();
     assert_eq!(rejected, (0..10).chain(20..30).collect::<Vec<_>>());
     Ok(())
 }

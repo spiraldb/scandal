@@ -458,19 +458,33 @@ fn decimal_cast_float64_rounds_once() -> VortexResult<()> {
     }
 
     // Dividing the rounded integer by 100 gives 90071992547409.92.
-    let schema = Schema::new(vec![Field::new("l_discount", DataType::Decimal128(38, 2), false)]);
+    let schema = Schema::new(vec![Field::new(
+        "l_discount",
+        DataType::Decimal128(38, 2),
+        false,
+    )]);
     let expr = mk_cmp(Operator::Eq, 90_071_992_547_409.94);
-    let TranslatedFilter::Exact(pred) = translate_physical_expr(&expr, &proj, &schema, &session) else {
+    let TranslatedFilter::Exact(pred) = translate_physical_expr(&expr, &proj, &schema, &session)
+    else {
         vortex_bail!("expected a decimal comparison");
     };
     let ty = DecimalDType::new(38, 2);
     let n = 9_007_199_254_740_993_i128;
-    let array = DecimalArray::from_iter([n-1, n], ty).into_array();
-    let rows = StructArray::try_new(FieldNames::from(["l_discount"]), vec![array], 2, Validity::NonNullable)?.into_array();
+    let array = DecimalArray::from_iter([n - 1, n], ty).into_array();
+    let rows = StructArray::try_new(
+        FieldNames::from(["l_discount"]),
+        vec![array],
+        2,
+        Validity::NonNullable,
+    )?
+    .into_array();
     let root = session.arrow().from_arrow_schema(&schema)?;
     let tests = Conditions::compile(&root, Some(&pred.bind(&root)?), &[])?;
     let mut ctx = session.create_execution_ctx();
-    let hits = rows.apply_bound(tests.iter().next().unwrap().expr())?.execute::<BoolArray>(&mut ctx)?.to_mask_fill_null_false(&mut ctx)?;
+    let hits = rows
+        .apply_bound(tests.iter().next().unwrap().expr())?
+        .execute::<BoolArray>(&mut ctx)?
+        .to_mask_fill_null_false(&mut ctx)?;
     assert!(!hits.value(0));
     assert!(hits.value(1));
 
