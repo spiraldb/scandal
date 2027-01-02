@@ -233,6 +233,15 @@ static bool submit(local *h, scandal_read *read) {
         scandal_read_fail(read, NULL, bytes("invalid S3 range"));
         return false;
     }
+    // The sole curl driver owns the suffix until the scan asks for it.
+    if (h->scan && h->listing) {
+        scandal_buffer *suffix = &h->listing->suffixes[span.object];
+        if (suffix->len == span.len && span.offset == size - span.len) {
+            scandal_read_complete(read, NULL, suffix);
+            *suffix = (scandal_buffer){0};
+            return false;
+        }
+    }
     if (!h->scan) {
         h->stats.reads++;
         h->stats.bytes += span.len;

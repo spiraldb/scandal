@@ -74,11 +74,14 @@ typedef struct listing {
 #ifdef IBSC_S3
     char **urls;
     uint64_t *sizes;
+    scandal_buffer *suffixes;
 #endif
     size_t len, capacity;
     scandal_object *objects;
-    scandal_load **loads;
-    scandal_plan **plans;
+    scandal_file **files;
+    size_t sample[2], samples;
+    scandal_load *loads[2];
+    scandal_plan *plans[2];
     ib_session *session;
 } listing;
 
