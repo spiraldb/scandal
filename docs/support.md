@@ -66,7 +66,7 @@ An Iceberg directory must contain a unique versioned `*.metadata.json[.gz]` file
 | [Runtime filters](reference/glossary.md#runtime-filter "A filter that a join or a Top-N produces while the scan is running.") | Dynamic join and Top-N filters | Int, string, date, decimal joins | Integer keys, semi-join bounds |
 | Aggregates | Scalar, grouped, `FILTER`, `DISTINCT` | Scalar, grouped, `FILTER`, `DISTINCT` | Opt-in, plus grouped under sliced sort |
 | Top-N | Supported leading sort keys | Stable infallible leading keys | `sort` slice, `top_k`, `bottom_k` |
-| `UNNEST` / `explode` | Single-column depth-1 list | Single-column `UNNEST` | Opt-in single-column `explode` |
+| `UNNEST` / `explode` | Depth-1 list, including side-by-side lists | Depth-1 `UNNEST`, including side-by-side lists | Opt-in single-column `explode` |
 | Positions | `take` and position inner joins | Position column, `take`, inner joins | Opt-in literal `gather` |
 | Custom formats | Rust `Formats` ([file](extend/file-format.md), [table](extend/table-format.md)) | Rust `register_formats` only | Rust `Host::new`, fixed in Python |
 | Pushdown reference | [DataFusion](reference/datafusion-pushdown.md) | [DuckDB](reference/duckdb-pushdown.md) | [Polars](reference/polars-pushdown.md) |

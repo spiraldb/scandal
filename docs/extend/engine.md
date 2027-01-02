@@ -433,7 +433,7 @@ batch 2: [39999, 7, 5, 4] -> customers [2000, 8, 6, 5]
 
 ## Pushdown recipes
 
-The join and Top-N recipes below use `refunds`, which filters only `status = "refunded"` across both days. Full eligibility and merge rules live in [Describing a query](../reference/host-api.md#describing-a-query) and [Runtime filters](../reference/host-api.md#runtime-filters).
+[Optimizer rules](optimizer-rules.md) lists the plan shapes and rewrite contracts that produce these requests in a query engine. The join and Top-N recipes below use `refunds`, which filters only `status = "refunded"` across both days. Full eligibility and merge rules live in [Describing a query](../reference/host-api.md#describing-a-query) and [Runtime filters](../reference/host-api.md#runtime-filters).
 
 ### Runtime filter from a join
 

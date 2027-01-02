@@ -4,7 +4,7 @@ Use this page for the [Rust host API](#describing-a-query) or [the C API](#the-c
 
 ## Describing a query
 
-Call [`Query::dtype(self, root)`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/query.rs) to validate a [`Query`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs) and get its output batch type without opening a scan. For unfiltered scalar aggregates, call [`query.metadata_partial(&plan, &mut ctx)`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/aggregate.rs) before opening a scan. Call [`Scan::open(plan, query, config)`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs) to bind `Query` against a non-nullable struct `plan.dtype()` and start execution.
+Call [`Query::dtype(self, root)`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/query.rs) to validate a [`Query`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs) and get its output batch type without opening a scan. For unfiltered scalar aggregates, call [`query.metadata_partial(&plan, &mut ctx)`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/aggregate.rs) before opening a scan. Call [`Scan::open(plan, query, config)`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs) to bind `Query` against a non-nullable struct `plan.dtype()` and start execution. See [Optimizer rules](../extend/optimizer-rules.md) for the query-engine rewrites that populate these fields.
 
 | Field of `Query` | Type | What you promise | What ScanDAL does | Example |
 | --- | --- | --- | --- | --- |
