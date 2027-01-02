@@ -93,3 +93,32 @@ fn unused_fallible_entries_and_sparse_domains_defer_to_take() -> VortexResult<()
     }
     Ok(())
 }
+
+#[test]
+fn sliced_runs_of_codes_transfer_weights_to_dictionary_entries() -> VortexResult<()> {
+    let mut ctx = new_scan_session().create_execution_ctx();
+    let codes = RunEnd::try_new_offset_length(
+        PrimitiveArray::from_iter([5_u16, 8, 14]).into_array(),
+        PrimitiveArray::from_option_iter([Some(1_u8), None, Some(0)]).into_array(),
+        2,
+        8,
+        &mut ctx,
+    )?
+    .into_array();
+    let entries = PrimitiveArray::from_iter([i64::MIN, i64::MAX]).into_array();
+    let input = DictArray::try_new(codes, entries)?.into_array();
+    check(
+        &input,
+        &[
+            Some(i64::MAX),
+            Some(i64::MAX),
+            Some(i64::MAX),
+            None,
+            None,
+            None,
+            Some(i64::MIN),
+            Some(i64::MIN),
+        ],
+        &mut ctx,
+    )
+}

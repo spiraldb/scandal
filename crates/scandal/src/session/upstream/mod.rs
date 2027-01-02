@@ -76,28 +76,17 @@ impl EncodedSum {
     ) -> VortexResult<Option<Option<i128>>> {
         let mut input = input.clone();
         let mut weights: Option<Vec<usize>> = None;
+        // Reduce encoded codes like any other integer input. At a leaf,
+        // each code transfers its weight to the pending dictionary domain.
+        let mut domains = Vec::new();
         loop {
             if let Some(dict) = input.as_opt::<Dict>() {
                 // A take needs less space than a histogram on a sparse slice.
                 if dict.values().len() > dict.codes().len() {
                     return Ok(None);
                 }
-                let codes = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
-                let valid = codes.as_ref().validity()?.execute_mask(codes.len(), ctx)?;
-                let mut counts = vec![0usize; dict.values().len()];
-                match_each_integer_ptype!(codes.ptype(), |C| {
-                    for (i, &code) in codes.as_slice::<C>().iter().enumerate() {
-                        let weight = weights.as_ref().map_or(1, |w| w[i]);
-                        if weight != 0 && valid.value(i) {
-                            let count = counts
-                                .get_mut(code as usize)
-                                .ok_or_else(|| vortex_err!("dictionary code out of bounds"))?;
-                            *count += weight;
-                        }
-                    }
-                });
-                weights = Some(counts);
-                input = dict.values().clone();
+                domains.push(dict.values().clone());
+                input = dict.codes().clone();
             } else if let Some(runs) = input.as_opt::<RunEnd>() {
                 let ends = runs.ends().clone().execute::<PrimitiveArray>(ctx)?;
                 let mut start = 0;
@@ -116,7 +105,25 @@ impl EncodedSum {
                 weights = Some(counts);
                 input = runs.values().clone();
             } else if input.is_canonical() || input.is::<Constant>() {
-                break;
+                let Some(domain) = domains.pop() else {
+                    break;
+                };
+                let codes = input.execute::<PrimitiveArray>(ctx)?;
+                let valid = codes.as_ref().validity()?.execute_mask(codes.len(), ctx)?;
+                let mut counts = vec![0usize; domain.len()];
+                match_each_integer_ptype!(codes.ptype(), |C| {
+                    for (i, &code) in codes.as_slice::<C>().iter().enumerate() {
+                        let weight = weights.as_ref().map_or(1, |w| w[i]);
+                        if weight != 0 && valid.value(i) {
+                            let count = counts
+                                .get_mut(code as usize)
+                                .ok_or_else(|| vortex_err!("dictionary code out of bounds"))?;
+                            *count += weight;
+                        }
+                    }
+                });
+                weights = Some(counts);
+                input = domain;
             } else {
                 // A single execution step can expose another dictionary or run.
                 input = input.execute::<ArrayRef>(ctx)?;
