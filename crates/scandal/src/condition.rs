@@ -27,6 +27,7 @@ use truth::Truth;
 use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
+use vortex_temporal::datetime::{Date, TimeUnit};
 use vortex_array::scalar_fn::builtin::operators::FloatOrder;
 
 #[cfg(test)]
@@ -643,7 +644,7 @@ impl Condition {
                     let [arg] = p.expr.children() else {
                         return None;
                     };
-                    if !field.dtype.is_int() || !field.matches(arg) {
+                    if !is_int_or_date_days(&field.dtype) || !field.matches(arg) {
                         return None;
                     }
                     bind(&p.expr, ctx.session())
@@ -984,6 +985,14 @@ pub(crate) fn may_fail(expr: &BoundExpression) -> bool {
         _ if expr.is::<DynamicExpression>() => true,
         _ => !crate::expr::is_infallible_expr(expr),
     }
+}
+
+fn is_int_or_date_days(dtype: &DType) -> bool {
+    dtype.is_int()
+        || dtype.as_extension_opt().is_some_and(|ext| {
+            ext.metadata_opt::<Date>()
+                .is_some_and(|u| *u == TimeUnit::Days)
+        })
 }
 
 fn is_true(expr: &BoundExpression) -> bool {

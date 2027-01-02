@@ -19,6 +19,61 @@ use vortex_functions::list_contains::{InList, ListContains};
 use super::*;
 
 #[test]
+fn date_days_integer_lookup_prunes_zones() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+    let date_dtype = DType::Extension(Date::new(TimeUnit::Days, Nullability::Nullable).erased());
+    let date_scalar = |days: i32| {
+        Scalar::extension::<Date>(
+            TimeUnit::Days,
+            Scalar::primitive(days, Nullability::Nullable),
+        )
+    };
+    let row_dtype = DType::Struct(
+        StructFields::new(FieldNames::from(["d"]), vec![date_dtype.clone()]),
+        Nullability::NonNullable,
+    );
+    // Single-argument predicate over `d` so `lookup` is bound to `d`;
+    // `null_count: None` prevents `is_null` from proving zones on its own.
+    let expr = is_null(col("d")).bind(&row_dtype)?;
+    let advice = Advice::new(expr)?.with_integer_lookup(|_, _| {
+        Some(Box::new(|lo: i128, hi: i128| {
+            (lo <= -40 && hi >= -50) || (lo <= 110 && hi >= 100)
+        }))
+    });
+    let conditions = Conditions::compile(&row_dtype, None, &[advice])?;
+    let cond = conditions
+        .iter()
+        .next()
+        .ok_or_else(|| vortex_error::vortex_err!("one condition"))?;
+    let zone = |lo: i32, hi: i32| Zone {
+        min: Some(date_scalar(lo)),
+        upper: Some(InclusiveUpper(date_scalar(hi))),
+        null_count: None,
+        ..Default::default()
+    };
+    let zones = ZoneTable::from_zones(
+        date_dtype,
+        [10, 20, 30, 40].into(),
+        &[
+            // Zone 0: [-100, -60] -> pruned (pre-1970 negative dates)
+            zone(-100, -60),
+            // Zone 1: [-50, -40] -> kept
+            zone(-50, -40),
+            // Zone 2: [0, 50] -> pruned
+            zone(0, 50),
+            // Zone 3: [100, 120] -> kept
+            zone(100, 120),
+        ],
+        &mut ctx,
+    )?;
+    let path = Path::from(FieldOrdinal(0));
+    let answer = cond.zones(&[(&path, &zones)], &mut ctx)?;
+    let rejected: Vec<u64> = (0..40).filter(|&r| answer.proven_false.contains(r)).collect();
+    assert_eq!(rejected, (0..10).chain(20..30).collect::<Vec<_>>());
+    Ok(())
+}
+
+#[test]
 fn between_with_present_nullable_bounds_preserves_validity() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
     let values = [0_i64, 1, 2, 3, 4];
